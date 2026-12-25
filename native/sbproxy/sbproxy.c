@@ -12,6 +12,7 @@
 #include <curl/curl.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <sys/time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -28,6 +29,14 @@
 #include "hls.h"
 #include "tls_diagnostics.h"
 #include "tls_policy.h"
+
+/** Legacy compatibility path: the first destination is the caller's choice,
+ * but redirect hops may not reach loopback, link-local, multicast or (when the
+ * origin was public) private addresses, and never the device's own service
+ * ports (SB-007). */
+static curl_socket_t legacy_socket(void *data,
+				   curlsocktype purpose,
+				   struct curl_sockaddr *address);
 
 /** Enforce opt-in public destinations on actual sockets, including redirects.
  */
@@ -64,7 +73,12 @@ static curl_socket_t public_image_socket(void *data,
 	return socket(address->family, address->socktype, address->protocol);
 }
 
-#define VERSION "0.7.3"
+/* SB_VERSION comes from the VERSION file via the build (SB-038). */
+#ifdef SB_VERSION
+#define VERSION SB_VERSION
+#else
+#define VERSION "0.7.9"
+#endif
 
 #define MAX_REQUEST 16384
 #define MAX_HEADERS 32768
@@ -90,6 +104,9 @@ typedef struct {
 	const char *artwork_source;
 	unsigned width, height, web_port;
 	int svg, svg_redirect, repository_fetch;
+	/* Legacy-path socket guard state (SB-007). */
+	int hops, initial_public;
+	long last_alive_check;
 } transfer_ctx;
 
 static pthread_mutex_t worker_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -777,6 +794,60 @@ static void configure_curl(CURL *curl,
 	}
 }
 
+static curl_socket_t legacy_socket(void *data,
+				   curlsocktype purpose,
+				   struct curl_sockaddr *address)
+{
+	transfer_ctx *ctx = data;
+	(void)purpose;
+	if (address->family != AF_INET)
+		return CURL_SOCKET_BAD;
+	struct sockaddr_in *in = (struct sockaddr_in *)&address->addr;
+	const unsigned char *ip = (const unsigned char *)&in->sin_addr;
+	unsigned port = ntohs(in->sin_port);
+	int first = ctx->hops++ == 0;
+#ifdef SB_PROXY_TESTING
+	const char *ports = getenv("SB_PROXY_TEST_PORTS");
+	unsigned one = 0, two = 0;
+	if (ports && sscanf(ports, "%u,%u", &one, &two) == 2 && ip[0] == 127 &&
+	    (port == one || port == two))
+		return socket(address->family, address->socktype, address->protocol);
+#endif
+	if (ip[0] == 127 && (port == 3483 || port == 8765 || port == 9000))
+		return CURL_SOCKET_BAD;
+	if (first) {
+		ctx->initial_public = sb_public_ipv4(ip);
+	} else if (!sb_public_ipv4(ip) &&
+		   (ctx->initial_public || ip[0] == 127 || ip[0] == 0 ||
+		    (ip[0] == 169 && ip[1] == 254) || ip[0] >= 224)) {
+		fprintf(stderr, "Refused redirect to non-public address\n");
+		return CURL_SOCKET_BAD;
+	}
+	return socket(address->family, address->socktype, address->protocol);
+}
+
+/** Abort transfers whose client has gone away, at most once a second. */
+static int client_alive_cb(void *data,
+			   curl_off_t dltotal,
+			   curl_off_t dlnow,
+			   curl_off_t ultotal,
+			   curl_off_t ulnow)
+{
+	transfer_ctx *ctx = data;
+	char probe;
+	(void)dltotal;
+	(void)dlnow;
+	(void)ultotal;
+	(void)ulnow;
+	long now = (long)time(NULL);
+	if (now == ctx->last_alive_check)
+		return 0;
+	ctx->last_alive_check = now;
+	ssize_t n = recv(ctx->fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+	return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+			  errno != EINTR);
+}
+
 /* -------------------------------------------------------------------------
  * Transfer logging
  * ------------------------------------------------------------------------- */
@@ -1070,6 +1141,30 @@ static void *worker_main(void *opaque)
 					 CURLOPT_MAXFILESIZE_LARGE,
 					 (curl_off_t)(firmware_fetch ? 24u * 1024u * 1024u :
 					 repository_package ? 16u * 1024u * 1024u : 1024u * 1024u));
+	} else {
+		/* Legacy streams: restrict redirect destinations and protocols
+		 * (SB-007) and detect stalled upstreams or departed clients so
+		 * workers are released (SB-015). */
+		curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, legacy_socket);
+		curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &transfer);
+		curl_easy_setopt(curl, CURLOPT_PROXY, "");
+#if LIBCURL_VERSION_NUM >= 0x075500
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+				 (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
+				 (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+		curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+		curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+		curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+		curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
+		curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
+		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, client_alive_cb);
+		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 	}
 
 	/*
@@ -1349,6 +1444,13 @@ int main(int argc, char **argv)
 
 			perror("accept");
 			continue;
+		}
+		/* A client that never sends its request must not hold one of the
+		 * few workers forever (SB-015). No send timeout: a paused player
+		 * may legitimately stop reading its stream. */
+		{
+			struct timeval rcv = {10, 0};
+			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
 		}
 
 		/*

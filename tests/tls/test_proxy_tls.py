@@ -27,6 +27,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             destination = f"http://127.0.0.1:{plain.server_port}/ok"
         elif self.path == "/redirect-tls":
             destination = f"https://127.0.0.1:{secure.server_port}/ok"
+        elif self.path == "/redirect-loopback":
+            destination = f"http://127.0.0.1:{trap.server_address[1]}/ok"
         else:
             destination = None
         self.send_response(302 if destination else 200)
@@ -62,6 +64,14 @@ class SilentServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+trap_hits = []
+
+
+class TrapHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        trap_hits.append(1)  # Any connection means a redirect reached loopback.
+
+
 def request(path, method="GET", cancel=False, timeout=20):
     connection = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=timeout)
     try:
@@ -86,7 +96,8 @@ with tempfile.TemporaryDirectory(prefix="sb-proxy-tls-") as folder:
     context.load_cert_chain(cert, key)
     secure.socket = context.wrap_socket(secure.socket, server_side=True)
     silent = SilentServer(("127.0.0.1", 0), SilentHandler)
-    servers = [plain, secure, silent]
+    trap = SilentServer(("127.0.0.1", 0), TrapHandler)
+    servers = [plain, secure, silent, trap]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     with socket.socket() as temporary:
@@ -114,6 +125,9 @@ with tempfile.TemporaryDirectory(prefix="sb-proxy-tls-") as folder:
         assert request(https + "/redirect-tls")[0] == 200
         assert request(plain_path + "/redirect-tls")[0] == 200
         assert request(https + "/redirect-http")[0] == 200
+        # A remote redirect must not pivot into other loopback services (SB-007).
+        assert request(https + "/redirect-loopback")[0] == 502
+        assert not trap_hits
         for _ in range(6):
             assert request(https + "/ok", "HEAD")[0] == 200
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:

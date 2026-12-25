@@ -7,7 +7,11 @@
 #define SB_MAX_SLIM_FRAME 65536
 #define SB_MAX_HTTP_HEADER 16384
 #define SB_MAX_HTTP_BODY 131072
+#ifdef SB_VERSION
+#define SBBASE_VERSION SB_VERSION
+#else
 #define SBBASE_VERSION "0.7.9"
+#endif
 #define SB_LMS_COMPAT_VERSION "7.999.999"
 
 typedef struct {

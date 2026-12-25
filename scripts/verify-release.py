@@ -75,7 +75,8 @@ def verify(root, directory, target):
                 assert "VFP registers" not in attrs
             assert "INTERP" not in subprocess.check_output(["readelf", "-l", str(path)], text=True)
             assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(path)], text=True)
-        assert version.encode() in members["sbbase"]
+        for daemon in ("sbbase", "sbproxy"):
+            assert version.encode() in members[daemon], daemon
         assert ("sbubifs-authorized.ko" in members) == (target == "baby")
         for name in names:
             source = root / "applet" / name if name.endswith(".lua") else None

@@ -24,6 +24,7 @@ fi
 out="$root/build-arm/rg35xxh"
 mkdir -p "$out"
 flags="-Os -march=armv8-a+crc -mtune=cortex-a53 -ffunction-sections -fdata-sections -DSB_TARGET_RG35XXH=1"
+flags="$flags -DSB_VERSION=\"$(tr -d '\r\n' < "$root/VERSION")\""
 
 "$cc" -static $flags -D_GNU_SOURCE -std=c99 -Wall -Wextra -Wpedantic -Wl,--gc-sections \
  "$root/native/sbterminal/helper.c" "$root/native/sbterminal/account.c" -o "$out/sb-terminal-helper"

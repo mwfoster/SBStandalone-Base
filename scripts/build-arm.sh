@@ -45,6 +45,8 @@ flags="-Os -marm -march=armv5te -mtune=arm926ej-s -mfloat-abi=soft -ffunction-se
 if [ "$platform" = fab4 ]; then
   flags="-Os -marm -march=armv6 -mtune=arm1136jf-s -mfloat-abi=soft -ffunction-sections -fdata-sections -DSB_TARGET_FAB4=1"
 fi
+# Single version source for native binaries (SB-038).
+flags="$flags -DSB_VERSION=\"$(tr -d '\r\n' < "$root/VERSION")\""
 
 test -x "$cc" || { echo "Missing ARM compiler: $cc" >&2; exit 1; }
 test -f "$tls_prefix/lib/libcurl.a" || { echo "Missing static libcurl in $tls_prefix" >&2; exit 1; }
