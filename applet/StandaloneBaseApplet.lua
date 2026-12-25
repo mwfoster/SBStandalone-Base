@@ -184,6 +184,26 @@ local function connectToLocalServer()
     return current == localServer
 end
 
+-- Service logs live in RAM (tmpfs); keep each bounded (SB-003).
+local LOG_ROTATE_BYTES=256*1024
+local LOG_TRUNCATE_BYTES=1024*1024
+local function logPath(s) return RUN.."/"..s.exe..".log" end
+local function rotateLog(s)
+    local size=lfs.attributes(logPath(s),"size")
+    if size and size>LOG_ROTATE_BYTES then
+        os.remove(logPath(s)..".1")
+        os.rename(logPath(s),logPath(s)..".1")
+    end
+end
+local function truncateLiveLog(s)
+    -- Daemons append with O_APPEND, so truncating in place is safe; renaming
+    -- would leave them writing to the unlinked inode.
+    local size=lfs.attributes(logPath(s),"size")
+    if size and size>LOG_TRUNCATE_BYTES then
+        local f=io.open(logPath(s),"w")
+        if f then f:write("-- truncated by supervisor at ",os.date("!%Y-%m-%dT%H:%M:%SZ")," --\n"); f:close() end
+    end
+end
 local function pidPath(s) return RUN.."/"..s.exe..".pid" end
 local function matchesProcess(s,pid)
     if type(pid)~="string" or not pid:match("^[1-9]%d*$") then return false end
@@ -223,11 +243,12 @@ local function launch(s)
     if running then return true end
     if ambiguous then return false end
     os.remove(pidPath(s))
-    os.execute("chmod 755 "..ROOT.."/"..s.exe.." >/dev/null 2>&1")
+    rotateLog(s)
+    -- No sleep/kill -0 handshake: it blocked the Jive UI thread for a second
+    -- per launch (SB-031). supervise() verifies liveness via alive().
     local env="SB_RUN_DIR="..RUN.." "..(s.env and (s.env.." ") or "")
-    local cmd="( "..env..ROOT.."/"..s.exe.." "..s.args.." >>"..RUN.."/"..s.exe..".log 2>&1 & pid=$!; "..
-        (s.once and ("echo $pid >"..pidPath(s).." )") or
-        ("sleep 1; if kill -0 $pid >/dev/null 2>&1; then echo $pid >"..pidPath(s).."; else rm -f "..pidPath(s).."; fi )"))
+    local cmd="( "..env..ROOT.."/"..s.exe.." "..s.args.." >>"..logPath(s).." 2>&1 & "..
+        "echo $! >"..pidPath(s)..".new && mv "..pidPath(s)..".new "..pidPath(s).." )"
     os.execute(cmd)
     return s.once or alive(s)
 end
@@ -319,8 +340,10 @@ function init(self)
     -- migrationLog line reaches jive.log (HttpTrace sets its own likewise).
     if migrationLog.setLevel then migrationLog:setLevel("info") end
     SERVICES=defaultServices()
+    self.startupError=nil
     if platform.name == "unknown" or not Platform.packageMatches(platform.name) then
         migrationLog:error("StandaloneBase: unsupported board; services not started")
+        self.startupError="Unsupported board or package; services not started."
         return
     end
     if platform.reap_orphans_at_init then reapOrphans() end
@@ -337,6 +360,7 @@ function init(self)
             migrationLog:error("StandaloneBase: ports occupied: ", table.concat(conflicts,", "),
                 platform.name=="rg35xxh" and "; stop the other local server, then retry"
                 or "; inspect TinySC via Settings > Advanced > Squeezebox Server, then retry")
+            self.startupError="Ports in use ("..table.concat(conflicts,", ").."). Stop the other server, then retry."
             return
         end
     end
@@ -354,7 +378,8 @@ function init(self)
         local version=firmware and firmware:read("*l")
         if firmware then firmware:close() end
         if platform.name~="fab4" or not arbitration or version~="7.7.3 r16676" then
-            migrationLog:error("Music qualification: firmware/arbitration refused");return
+            migrationLog:error("Music qualification: firmware/arbitration refused")
+            self.startupError="Music qualification refused by firmware/arbitration.";return
         end
         -- Capture function identities before loading any producer modules.
         -- Keeping the mutable Playback class itself would bless later hooks.
@@ -363,7 +388,7 @@ function init(self)
         self.musicStockPlayback=stockPlayback
         self.musicStockSend=require("jive.net.SlimProto").send
         local fence,reason=require("applets.StandaloneBase.MusicIdleFence").install()
-        if not fence then migrationLog:error("Music qualification: ",reason);return end
+        if not fence then migrationLog:error("Music qualification: ",reason);self.startupError="Music qualification fence unavailable.";return end
         self.musicFence=fence
         SERVICES={SERVICES[1],{name="Music qualification session",exe="sbmusic-session",once=true,
             args="--base "..ROOT.."/sbbase-music --web "..ROOT.."/sbwebserver-music --helper "..ROOT.."/sbmusic-metadata-helper "..
@@ -413,16 +438,20 @@ function init(self)
         os.remove("/var/run/standalonebase/heartbeat.stop")
     end
     os.execute("mkdir -p "..RUN.." "..paths.config_dir)
+    local executables=""
+    for _,s in ipairs(SERVICES) do executables=executables.." "..ROOT.."/"..s.exe end
+    os.execute("chmod 755"..executables.." >/dev/null 2>&1")
     os.execute("chmod 755 "..ROOT.."/sb-terminal-helper "..ROOT.."/svgpngrenderer "..ROOT.."/sb-storage-helper "..ROOT.."/storage-setup.sh "..ROOT.."/storage-boot.sh >/dev/null 2>&1")
     redirectBootstrapServer()
     patchArtworkRouting()
     HttpTrace.apply()
     InstallerCompat.apply()
     suppressRetiredCloudServer()
-    self.failures={}; self.backoff={}
+    self.failures={}; self.backoff={}; self.upSince={}; self.gaveUp={}
     launch(SERVICES[1])
     refreshConfig()
-    for i=2,#SERVICES do if not launch(SERVICES[i]) then self.failures[SERVICES[i].exe]=1 end end
+    -- A failed first start is retried by supervise(); failures counts relaunches.
+    for i=2,#SERVICES do launch(SERVICES[i]) end
     if upnp then self.networkMusic=require("applets.StandaloneBase.NetworkMusic").new(self) end
     self.timeSync=TimeSync.new(); self.timeSync:start()
     self.remoteBridge=RemoteBridge(); self.remoteBridge:init()
@@ -490,7 +519,21 @@ function init(self)
     end
 end
 function startServices(self)
-    for _,s in ipairs(SERVICES) do if not launch(s) then self.failures[s.exe]=1 end end
+    for _,s in ipairs(SERVICES) do launch(s) end
+end
+-- Five quick relaunches, then keep trying every five minutes; a service must
+-- stay up for five minutes before its attempt budget resets.
+local RESTART_BURST=5
+local RESTART_SLOW_MS=300000
+local RESTART_STABLE_SECONDS=300
+local function restartDelay(attempts)
+    if attempts<RESTART_BURST then return math.min(60000,(attempts+1)*5000) end
+    return RESTART_SLOW_MS
+end
+local function nowSeconds()
+    local ok,ticks=pcall(function() return Framework:getTicks() end)
+    if ok and type(ticks)=="number" then return math.floor(ticks/1000) end
+    return os.time()
 end
 function supervise(self)
     if self.firmwareUpdates and self.firmwareUpdates:busy() then return end
@@ -512,24 +555,66 @@ function supervise(self)
     suppressRetiredCloudServer()
     redirectLiveBootstrapServer()
     connectToLocalServer()
+    self.upSince=self.upSince or {}; self.gaveUp=self.gaveUp or {}
+    local now=nowSeconds()
     for _,s in ipairs(SERVICES) do
-        if not alive(s) then
-            local n=(self.failures[s.exe] or 0)+1; self.failures[s.exe]=n
-            if not s.once and n <= 5 and not self.backoff[s.exe] then
-                self.backoff[s.exe]=Timer(math.min(60000,n*5000),function() self.backoff[s.exe]=nil; launch(s) end,true)
+        if s.once then
+            -- one-shot sessions are never relaunched
+        elseif not alive(s) then
+            self.upSince[s.exe]=nil
+            if not self.backoff[s.exe] then
+                -- failures counts launch attempts, not supervision ticks (SB-002).
+                local n=self.failures[s.exe] or 0
+                if n>=RESTART_BURST and not self.gaveUp[s.exe] then
+                    self.gaveUp[s.exe]=true
+                    migrationLog:error("StandaloneBase: ",s.exe," keeps failing; retrying every ",RESTART_SLOW_MS/1000," s")
+                end
+                self.backoff[s.exe]=Timer(restartDelay(n),function()
+                    self.backoff[s.exe]=nil
+                    self.failures[s.exe]=(self.failures[s.exe] or 0)+1
+                    launch(s)
+                end,true)
                 self.backoff[s.exe]:start()
             end
-        else self.failures[s.exe]=0 end
+        else
+            truncateLiveLog(s)
+            self.upSince[s.exe]=self.upSince[s.exe] or now
+            if now-self.upSince[s.exe]>=RESTART_STABLE_SECONDS then
+                self.failures[s.exe]=0; self.gaveUp[s.exe]=nil
+            end
+        end
     end
+end
+function restartService(self,s)
+    if self.backoff[s.exe] then self.backoff[s.exe]:stop(); self.backoff[s.exe]=nil end
+    self.failures[s.exe]=0; self.gaveUp[s.exe]=nil; self.upSince[s.exe]=nil
+    launch(s)
 end
 function menu(self)
     -- Network Playback remains in the existing Standalone settings window.
     local window=Window("text_list","Standalone Base")
     local menu=SimpleMenu("menu")
-    for _,s in ipairs(SERVICES) do menu:addItem({text=s.name..": "..(alive(s) and "Running" or "Stopped")}) end
+    if self.startupError then
+        menu:addItem({text="Not started: "..self.startupError})
+        menu:addItem({text="Retry start",callback=function()
+            if self.remoteBridge and self.remoteBridge:isInjecting() then return end
+            window:hide(); self:init(); self:menu()
+        end})
+    end
+    for _,s in ipairs(SERVICES) do
+        if alive(s) or not started then
+            menu:addItem({text=s.name..": "..(alive(s) and "Running" or "Stopped")})
+        else
+            local attempts=self.failures and self.failures[s.exe] or 0
+            menu:addItem({text=s.name..": Stopped ("..attempts.." restarts) - select to restart",callback=function()
+                if self.remoteBridge and self.remoteBridge:isInjecting() then return end
+                self:restartService(s); window:hide(); self:menu()
+            end})
+        end
+    end
     if self.networkMusic then menu:addItem({text=self:string("NETWORK_MUSIC_NETWORK_PLAYBACK"),callback=function() self.networkMusic:settings() end}) end
     if platform.extended_storage then menu:addItem({text="Extended Storage",callback=function() self:storageMenu() end}) end
-    menu:addItem({text="Web Access",callback=function() if not self.remoteBridge:isInjecting() then self:webAccessMenu() end end})
+    menu:addItem({text="Web Access",callback=function() if self.remoteBridge and not self.remoteBridge:isInjecting() then self:webAccessMenu() end end})
     menu:addItem({text="Repair Installer Setup",callback=function() self:installerRepairMenu() end})
     if self.vpn then menu:addItem({text=self:string("VPN_TITLE"),callback=function()self.vpn:menu()end}) end
     if self.firmwareUpdates then menu:addItem({text="Custom Firmware Updates",callback=function() self.firmwareUpdates:menu() end}) end

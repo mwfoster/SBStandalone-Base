@@ -40,7 +40,7 @@ local function startup(board)
   ["loop.simple"]={class=noop},["jive.Applet"]={},
   ["jive.ui.Framework"]={constants=noop},
   ["jive.utils.log"]={logger=function()return logger end},
-  ["lfs"]={dir=function()return function()end end},
+  ["lfs"]={dir=function()return function()end end,attributes=function()return nil end},
   ["jive.slim.SlimServer"]={iterate=function()return function()end end},
   ["applets.StandaloneBase.Platform"]={detect=function()return {name=board,port_preflight=board=="fab4" and "tinysc" or "never"} end,
    detectJive=function()return {name=board,port_preflight=board=="fab4" and "tinysc" or "never"} end,
