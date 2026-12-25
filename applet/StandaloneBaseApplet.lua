@@ -119,17 +119,30 @@ local function redirectBootstrapServer()
             local original=f:read("*a"); f:close()
             local updated,changed=ServerMigration.migrateSettingsText(name,original)
             if changed then
+                -- Never rename a short or failed write over SqueezePlay's
+                -- settings, and flush before the rename (SB-030).
                 local backup=path..".pre-standalonebase"
-                local b=io.open(backup,"r")
-                if b then b:close() else
-                    b=io.open(backup,"w")
-                    if b then b:write(original); b:close() end
+                -- Keep the first original forever; only a missing or empty
+                -- (failed) backup is written.
+                local backupSize=lfs.attributes(backup,"size")
+                if not backupSize or backupSize==0 then
+                    local b=io.open(backup,"w")
+                    local written=b and b:write(original); local closed=b and b:close()
+                    if not (written and closed and lfs.attributes(backup,"size")==#original) then
+                        os.remove(backup)
+                        migrationLog:error("StandaloneBase: cannot back up ",path,"; not migrated")
+                        return
+                    end
                 end
                 local tmp=path..".standalonebase.tmp"
                 local out=io.open(tmp,"w")
-                if out then
-                    out:write(updated); out:close()
+                local written=out and out:write(updated); local closed=out and out:close()
+                if written and closed and lfs.attributes(tmp,"size")==#updated then
+                    os.execute("sync")
                     os.rename(tmp,path)
+                else
+                    os.remove(tmp)
+                    migrationLog:error("StandaloneBase: cannot write ",path,"; left unchanged")
                 end
             end
         end

@@ -41,6 +41,10 @@ def verify(root, directory, target):
         assert all("/" not in n and "\\" not in n and n not in (".", "..") for n in names)
         assert not any(n.endswith((".ovpn", ".key")) or n in (
             "credentials", "device.crt", "session.json", "settings.json", "entropy.seed") for n in names)
+        # Research/diagnostic modules are never shipped (SB-043).
+        denied = {"SbCapture.lua", "RadioStop.lua", "PlaybackFence.lua",
+                  "PlaybackFenceV4.lua", "PlaybackFenceV5.lua", "MusicStorage.lua"}
+        assert not denied.intersection(names), sorted(denied.intersection(names))
         members = {name: z.read(name) for name in names}
         verify_lua_dependencies(members)
         defaults=json.loads(members['terminal-defaults.json'])
