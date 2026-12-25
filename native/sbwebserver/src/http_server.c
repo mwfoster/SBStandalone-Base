@@ -607,7 +607,9 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 	if (is(m->uri, "/api/catalog/refresh") && is(m->method, "POST")) {
 		if (!writable(s, c, m))
 			return;
-		if (!catalog_sync_request())
+		if (!x.catalog_sync_enabled)
+			error(c, 409, "Catalog refresh is disabled (enable it in Settings)");
+		else if (!catalog_sync_request())
 			error(c, 409, "Catalog refresh is already running");
 		else
 			reply(c, 202, "{\"ok\":true}");
@@ -687,15 +689,16 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 	}
 	if (is(m->uri, "/webserver-settings")) {
 		if (is(m->method, "GET")) {
-			snprintf(b,
+			mg_snprintf(b,
 				 sizeof b,
 				 "{\"port\":%d,\"enabled\":%s,\"autostart\":%s,"
-				 "\"readonly\":%s,\"name\":\"%s\"}",
+				 "\"readonly\":%s,\"catalogSync\":%s,\"name\":%m}",
 				 x.port,
 				 x.enabled ? "true" : "false",
 				 x.autostart ? "true" : "false",
 				 x.readonly ? "true" : "false",
-				 x.name);
+				 x.catalog_sync_enabled ? "true" : "false",
+				 MG_ESC(x.name));
 			reply(c, 200, b);
 			return;
 		}
@@ -709,10 +712,20 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 				x.port = (int)port;
 			if (mg_json_get_bool(m->body, "$.readonly", &v))
 				x.readonly = v;
+			if (mg_json_get_bool(m->body, "$.catalogSync", &v))
+				x.catalog_sync_enabled = v;
 			n = mg_json_get_str(m->body, "$.name");
 			if (n) {
-				snprintf(x.name, sizeof x.name, "%s", n);
+				int bad = !*n || strlen(n) >= sizeof x.name;
+				for (const unsigned char *p = (const unsigned char *)n; *p && !bad; p++)
+					bad = *p < 0x20 || *p == 0x7f;
+				if (!bad)
+					snprintf(x.name, sizeof x.name, "%s", n);
 				free(n);
+				if (bad) {
+					error(c, 400, "Display name must be 1-63 printable characters");
+					return;
+				}
 			}
 			if (x.port < 1 || x.port > 65535 || settings_save(&x)) {
 				error(c,
