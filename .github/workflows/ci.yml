@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host build and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc make pkg-config lua5.1 python3 python3-pip nodejs openssl \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev libpng-dev libjpeg-dev
+          python3 -m pip install --break-system-packages lupa
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          -DSB_REQUIRE_ALL_TESTS=ON
+          -DCMAKE_C_FLAGS="-Wall -Wextra -Wno-unused-parameter"
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      # Several integration tests still bind fixed ports (SB-040), so run serially.
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j1 --timeout 300
+
+  sanitizers:
+    name: AddressSanitizer / UBSan
+    runs-on: ubuntu-24.04
+    # Informational until the existing suite is known to be sanitizer-clean.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc make pkg-config lua5.1 python3 nodejs openssl \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev libpng-dev libjpeg-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build-asan -j"$(nproc)"
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: ctest --test-dir build-asan --output-on-failure -j1 --timeout 600
