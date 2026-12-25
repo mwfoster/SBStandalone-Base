@@ -93,7 +93,7 @@ class Fixture:
         c.request(method,path,json.dumps(body) if body is not None else None,h);r=c.getresponse();data=r.read();out=r.status,data,dict(r.getheaders());c.close();return out
 
     def start(self,transition=False,ttl=None):
-        env=os.environ|{'SB_TERMINAL_TEST_ROOT':str(self.root),'SB_TERMINAL_TEST_HELPER':str(self.args.helper),'SB_CATALOG_SYNC_DISABLED':'1'}
+        env=os.environ|{'SB_TERMINAL_TEST_ROOT':str(self.root),'SB_TERMINAL_TEST_HELPER':str(self.args.helper),'SB_CATALOG_SYNC_DISABLED':'1','SB_WEB_ENTROPY_DIR':str(self.root/'entropy')}
         if transition:env['SB_TERMINAL_TEST_TRANSITION_FAIL']='1'
         if ttl:env['SB_TERMINAL_TEST_SESSION_LIFE']=str(ttl)
         command=[str(self.args.music or self.args.web),'--port',str(self.hp),'--https-port',str(self.tp),'--config-dir',str(self.config),'--web-root',str(self.args.assets)]
