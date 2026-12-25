@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ownership_bridge.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,12 @@ int main(void)
 	     reply[SB_OB_REPLY];
 	assert(mkdtemp(dir));
 	snprintf(path, sizeof path, "%s/token", dir);
+	if (getenv("SB_OB_TEST_STALE_TOKEN")) {
+		/* A token left by a crashed instance must not block startup. */
+		int stale = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+		assert(stale >= 0 && write(stale, "stale", 5) == 5);
+		close(stale);
+	}
 	sb_ownership_bridge bridge;
 	assert(sb_owner_init(&owner, 1));
 	assert(sb_ob_open(&bridge, &owner, path));
@@ -98,6 +105,9 @@ int main(void)
 	}
 	sb_ob_close(&bridge);
 	assert(access(path, F_OK));
+	char lock[300];
+	snprintf(lock, sizeof lock, "%s.lock", path);
+	unlink(lock);
 	assert(!rmdir(dir));
 	return 0;
 }

@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <unistd.h>
 #include <poll.h>
+#include <sys/socket.h>
 
 struct sb_music_playback {
 	sb_music_async *async;
@@ -104,6 +105,17 @@ static void fail(sb_music_playback *p, const char *error)
 	sb_queue_abort(p->queue, p->operation);
 	p->staged = 0;
 	p->existing = 0;
+}
+
+/* Drop a sent-but-unanswered message so later loads are not BUSY forever;
+ * the next issue() advances the sequence, so a late ACK cannot match
+ * (SB-006). */
+static void ipc_abandon(sb_music_playback *p)
+{
+	if (p->message.fd >= 0)
+		close(p->message.fd);
+	p->message.fd = -1;
+	p->ipc_pending = p->ipc_sent = 0;
 }
 
 static int issue(sb_music_playback *p, unsigned operation)
@@ -300,6 +312,37 @@ int sb_playback_poll_fd(const sb_music_playback *p, unsigned which)
 	       : which == 0 ? p->ipc
 	       : which == 1 ? sb_music_file_fd(p->file)
 			    : -1;
+}
+
+/* Called with the poll result for the resource IPC socket. A closed peer
+ * leaves the socket permanently readable; without this the main loop spun at
+ * 100% CPU after an sbwebserver restart (SB-005). */
+void sb_playback_ipc_check(sb_music_playback *p, short revents)
+{
+	if (!p || p->ipc < 0 || !revents)
+		return;
+	if (!(revents & (POLLHUP | POLLERR | POLLNVAL))) {
+		char probe;
+		ssize_t n;
+		if (p->ipc_pending || !(revents & POLLIN))
+			return; /* ipc_tick() reads replies to pending messages */
+		n = recv(p->ipc, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+		if (n != 0) {
+			if (n > 0) { /* unsolicited (late) message: consume it */
+				sb_resource_message stale;
+				if (sb_resource_receive(p->ipc, &stale) > 0 &&
+				    stale.fd >= 0)
+					close(stale.fd);
+			}
+			return;
+		}
+	}
+	fprintf(stderr, "MUSIC_IPC_PEER_LOST\n");
+	close(p->ipc);
+	p->ipc = -1;
+	ipc_abandon(p);
+	fail(p, "resource_ipc_closed");
+	publish(p);
 }
 
 short sb_playback_ipc_events(const sb_music_playback *p)
@@ -686,10 +729,18 @@ static int ipc_tick(sb_music_playback *p)
 	int got = sb_resource_receive(p->ipc, &ack);
 	if (!got)
 		return 0;
+	if (got > 0 && ack.operation == SB_RESOURCE_ACK &&
+	    ack.sequence < p->message.sequence) {
+		/* Late ACK for an abandoned message: discard. */
+		if (ack.fd >= 0)
+			close(ack.fd);
+		return 0;
+	}
 	if (got < 0 || ack.operation != SB_RESOURCE_ACK ||
 	    ack.sequence != p->message.sequence) {
 		if (got > 0 && ack.fd >= 0)
 			close(ack.fd);
+		ipc_abandon(p);
 		fail(p, "invalid_resource_ack");
 		return -1;
 	}
@@ -729,6 +780,8 @@ void sb_playback_tick(sb_music_playback *p, uint64_t now)
 			(unsigned long long)p->context, p->error);
 	}
 	if (p->ipc_probe_required && !p->ipc_verified && now >= p->ipc_probe_deadline) {
+		/* Report once; the unverified probe keeps playback fail-closed. */
+		p->ipc_probe_deadline = UINT64_MAX;
 		fail(p, "resource_startup_timeout");
 		return;
 	}
@@ -831,6 +884,7 @@ void sb_playback_tick(sb_music_playback *p, uint64_t now)
 			(unsigned long long)p->message.sequence,
 			(unsigned long long)now,
 			(unsigned long long)p->ipc_sent_ms);
+		ipc_abandon(p);
 		fail(p, "resource_ack_timeout");
 		publish(p);
 		return;

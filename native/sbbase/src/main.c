@@ -2732,6 +2732,9 @@ int main(int argc, char **argv)
 #endif
 
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
+#ifdef SB_MUSIC_BROWSE_INTEGRATION
+		sb_playback_ipc_check(local_music, pf[4 + CLIENTS].revents);
+#endif
 		playback_service();
 #endif
 		if (np_expire(nowplaying))
