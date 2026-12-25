@@ -170,27 +170,21 @@ a 20-second overall watchdog. The watchdog kills the entire worker process
 group and removes temporary files. These are safety ceilings, not expected
 resident-memory consumption or device latency guarantees.
 
-The cache is `/mnt/sbdata/cache/svg-render/` only when that mount is UBI/UBIFS.
-Otherwise rendering proceeds without a persistent cache. It never falls back
-to the small original firmware writable partition. Private temporary files
-use a random mode-0700 directory under `/tmp` and are removed after the job.
+Persistent artwork caching has been removed (0.7.9). Each completed request
+fetches and converts its source again. Concurrent identical requests can still
+share an active worker; this does not retain images for subsequent requests.
+Private mode-0700 job directories use `/tmp` (RAM on Baby/Fab4) and are removed
+when the job completes or times out. Compressed remote input is capped at
+512 KiB, matching the existing path without extended storage; larger sources
+can use the configured bounded external fallback when eligible. No artwork or
+conversion scratch files are written to extended storage. Existing old cache
+files are not read or automatically deleted by this change.
 
-SHA-256 keys include normalized source (scheme/host case and default ports),
-dimensions, source kind and a renderer-options revision. POST uses the SVG
-content hash. TTL is one day from file modification; hits do not refresh
-it. Changing renderer semantics requires incrementing the key revision.
-Hits read the PNG without downloading or invoking the renderer. The disk
-budget is 20 MiB and at most 256 entries. Oldest entries are removed before
-new PNG publication. Expired entries are reclaimed on misses. There is no
-background eviction or persistent access log. A private pending file and
-same-directory rename prevent partial publication; a pending file left by a
-crash is reclaimed after 60 seconds on a later miss. Cache write failures
-still permit uncached responses.
-
-Local overrides `SB_IMAGE_RENDERER`, `SB_IMAGE_CACHE_ROOT` and
+Local overrides `SB_IMAGE_RENDERER` and
 `SB_IMAGE_PROXY_URL` support host testing/operator configuration. Keep actual
 deployment values in ignored local configuration. `SB_IMAGE_DIAGNOSTICS=1`
-adds per-job result/cache information; normal hits are quiet. Download
+adds per-job result information. The compatibility response header
+`X-SB-Image-Cache` reports `disabled`. `SB_IMAGE_CACHE_ROOT` is ignored. Download
 start/completion, input byte count, conversion errors, output dimensions,
 render duration, PNG size and renderer peak RSS are logged without URLs or
 query secrets. Peak RSS is the process high-water mark and can include an

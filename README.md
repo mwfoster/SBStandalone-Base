@@ -94,6 +94,15 @@ refresh, local merge rules, and the Applets page's manual update check.
 For older installations showing stale Applet Installer versions, follow the
 [0.7.8 upgrade procedure](docs/RELEASE_0.7.8.md#updating-an-affected-older-installation).
 
+## Installer setup repair (0.7.9)
+
+The physical device menu **Standalone Base > Repair Installer Setup** can archive
+abandoned setup files left by an early installation failure, including the
+`Missing previous installer receipt` case. It preserves installed applets and
+rollback backups. Archiving frees the installer slot, not disk space; no restart
+is needed. See [installer recovery](docs/APPLET_ROLLBACK_RECOVERY.md#built-in-setup-repair-079)
+for the checks and limitations. Included in 0.7.9; see the [release notes](docs/RELEASE_0.7.9.md).
+
 ## Artwork routing
 
 See [local artwork routing](docs/ARTWORK_ROUTING.md) for the HTTP/HTTPS loopback

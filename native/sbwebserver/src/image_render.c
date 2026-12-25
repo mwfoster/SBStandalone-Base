@@ -1,5 +1,5 @@
 /*
- * Generic cached SVG artwork endpoint for Jive applets and paired browsers.
+ * Generic SVG artwork endpoint for Jive applets and paired browsers.
  * A bounded short-lived worker uses Mongoose for HTTP, the running sbproxy for
  * HTTPS, and the separate svgpngrenderer executable for local-file conversion.
  * The management server event loop only accepts jobs and delivers their
@@ -34,8 +34,6 @@
 #define IMAGE_LIMIT (8u * 1024u * 1024u)
 #define PNG_LIMIT (2u * 1024u * 1024u)
 #define URL_LIMIT 4096
-#define CACHE_LIMIT (20u * 1024u * 1024u)
-#define CACHE_TTL (1 * 86400)
 #define WAITER_LIMIT 2
 
 typedef struct {
@@ -48,7 +46,7 @@ typedef struct {
 static int firmware_fetch;
 
 typedef struct {
-	unsigned status, size, cached, fallback_failed;
+	unsigned status, size, fallback_failed;
 } Result;
 
 static struct { char key[65]; uint64_t until; } fallback_backoff[16];
@@ -520,49 +518,7 @@ int sb_fetch_firmware_file(const char *url, const char *path, unsigned *received
 	return (int)result.status;
 }
 
-/** Select extended storage only, with an explicit host-test override. */
-static int cache_directory(char *path, size_t capacity)
-{
-	const char *override = getenv("SB_IMAGE_CACHE_ROOT");
-	if (override && *override) {
-		if (strlen(override) >= capacity)
-			return 0;
-		strcpy(path, override);
-	} else {
-		FILE *f = fopen("/proc/mounts", "r");
-		char line[512], dev[128], mount[128], type[32];
-		int found = 0;
-		if (!f)
-			return 0;
-		while (fgets(line, sizeof line, f))
-			if (sscanf(line,
-				   "%127s %127s %31s",
-				   dev,
-				   mount,
-				   type) == 3 &&
-			    !strcmp(mount, "/mnt/sbdata") &&
-			    (!strcmp(dev, "ubi0:sbdata") || !strcmp(dev, "/dev/ubi0_5")) &&
-			    (!strcmp(type, "ubifs") ||
-			     !strcmp(type, "sbubifs")))
-				found = 1;
-		fclose(f);
-		if (!found)
-			return 0;
-		if (mkdir("/mnt/sbdata/cache", 0700) && errno != EEXIST)
-			return 0;
-		struct stat parent;
-		if (lstat("/mnt/sbdata/cache", &parent) ||
-		    !S_ISDIR(parent.st_mode))
-			return 0;
-		snprintf(path, capacity, "/mnt/sbdata/cache/svg-render");
-	}
-	if (mkdir(path, 0700) && errno != EEXIST)
-		return 0;
-	struct stat st;
-	return !lstat(path, &st) && S_ISDIR(st.st_mode);
-}
-
-/** Read a bounded regular PNG file; never follow a cached symlink. */
+/** Read a bounded regular PNG file; never follow a symlink. */
 static unsigned char *read_png(const char *path, size_t *size)
 {
 	struct stat st;
@@ -593,91 +549,6 @@ static unsigned char *read_png(const char *path, size_t *size)
 done:
 	close(fd);
 	return data;
-}
-
-typedef struct {
-	char name[69];
-	time_t time;
-	off_t size;
-} CacheEntry;
-
-/** Sort cached PNGs oldest-first without touching their access timestamps. */
-static int oldest_first(const void *a, const void *b)
-{
-	const CacheEntry *x = a, *y = b;
-	return x->time < y->time ? -1 : x->time > y->time;
-}
-
-/** Evict oldest entries before atomic publication; cache failures are nonfatal.
- */
-static void cache_publish(const char *directory,
-			  const char *target,
-			  const unsigned char *data,
-			  size_t size)
-{
-	CacheEntry entries[256];
-	unsigned count = 0;
-	size_t total = 0;
-	char path[1024], pending[1024];
-	struct dirent *entry;
-	DIR *dir = opendir(directory);
-	if (!dir)
-		return;
-	while ((entry = readdir(dir))) {
-		struct stat st;
-		if (strlen(entry->d_name) != 68 ||
-		    strcmp(entry->d_name + 64, ".png") ||
-		    strspn(entry->d_name, "0123456789abcdef") != 64)
-			continue;
-		if (count == 256) {
-			closedir(dir);
-			return;
-		}
-		snprintf(path, sizeof path, "%s/%s", directory, entry->d_name);
-		if (lstat(path, &st) || !S_ISREG(st.st_mode))
-			continue;
-		strcpy(entries[count].name, entry->d_name);
-		entries[count].time = st.st_mtime;
-		entries[count].size = st.st_size;
-		total += (size_t)st.st_size;
-		count++;
-	}
-	closedir(dir);
-	qsort(entries, count, sizeof entries[0], oldest_first);
-	for (unsigned i = 0; i < count; i++) {
-		if (total + size <= CACHE_LIMIT && count - i < 256 &&
-		    time(NULL) - entries[i].time <= CACHE_TTL)
-			break;
-		snprintf(path,
-			 sizeof path,
-			 "%s/%.68s",
-			 directory,
-			 entries[i].name);
-		if (!unlink(path))
-			total -= (size_t)entries[i].size;
-	}
-	if (total + size > CACHE_LIMIT)
-		return;
-	snprintf(pending, sizeof pending, "%s/.pending", directory);
-	struct stat pending_stat;
-	if (!lstat(pending, &pending_stat) && S_ISREG(pending_stat.st_mode) &&
-	    time(NULL) - pending_stat.st_mtime > 60)
-		unlink(pending);
-	int fd = open(pending, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-	if (fd < 0)
-		return;
-	size_t written = 0;
-	while (written < size) {
-		ssize_t n = write(fd, data + written, size - written);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			break;
-		written += (size_t)n;
-	}
-	int closed = close(fd);
-	if (written != size || closed || rename(pending, target))
-		unlink(pending);
 }
 
 /** Write a complete pipe/file payload, retrying interrupted system calls. */
@@ -823,7 +694,7 @@ static int raster_signature(const char *file) {
     return n!=8 ? 0 : !memcmp(bytes,"\211PNG\r\n\032\n",8) ? 1 : (bytes[0]==255 && bytes[1]==216) ? 2 : 0;
 }
 
-/** Run all blocking download, filesystem, cache and conversion work off-loop.
+/** Run all blocking download, filesystem and conversion work off-loop.
  */
 static void worker(int pipe_fd,
 		   ImageUrl *source,
@@ -832,35 +703,24 @@ static void worker(int pipe_fd,
 		   int width,
 		   int height)
 {
-	Result result = {200, 0, 0, 0};
+	Result result = {200, 0, 0};
     Settings settings; settings_load(&settings);
     int renderer_exit=-1,eligible=0,external=0;
     unsigned local_status=200;
     const char *local_reason="success";
-	char directory[768] = "", target[1024], input[180], output[180];
+	char input[180], output[180];
 	unsigned char *png = NULL;
 	size_t png_size = 0;
-	struct stat st;
 	Fetch fetched = {0};
     sb_http_trace trace;
     char trace_url[URL_LIMIT+300];
     if (body) snprintf(trace_url,sizeof trace_url,"local-upload");
     else snprintf(trace_url,sizeof trace_url,"%s://%s%s",source->https ? "https" : "http",source->host,source->path);
     sb_trace_begin(&trace,"image-render","RENDER",trace_url,job.trace_parent);
-	int cache = cache_directory(directory, sizeof directory);
-	snprintf(target, sizeof target, "%s/%s.png", directory, job.key);
 	snprintf(input, sizeof input, "%s/input.svg", job.directory);
 	snprintf(output, sizeof output, "%s/output.png", job.directory);
-	if (cache && !lstat(target, &st) && S_ISREG(st.st_mode) &&
-	    time(NULL) >= st.st_mtime && time(NULL) - st.st_mtime < CACHE_TTL) {
-		png = read_png(target, &png_size);
-		if (png) {
-			result.cached = 1;
-			goto send;
-		}
-	}
 	fprintf(stderr,
-		"[image] cache miss; %s host=%s requested=%dx%d input_limit=%u\n",
+		"[image] rendering; %s host=%s requested=%dx%d input_limit=%u\n",
 		body ? "local" : "remote",
 		body ? "upload" : source->host,
 		width,
@@ -936,19 +796,16 @@ local_done:
         result.fallback_failed=external;
 		goto send;
 	}
-	if (cache)
-		cache_publish(directory, target, png, png_size);
 send:
 	result.size = png ? (unsigned)png_size : 0;
-    sb_trace_log("event=image_result id=%s status=%u cache=%u input_bytes=%zu output_bytes=%u source=%s",trace.id,result.status,result.cached,body_size,result.size,result.cached ? "cache" : external ? "external_fallback" : "local");
+    sb_trace_log("event=image_result id=%s status=%u input_bytes=%zu output_bytes=%u source=%s",trace.id,result.status,body_size,result.size,external ? "external_fallback" : "local");
     sb_trace_end(&trace,(int)result.status,result.size,result.status>=400 ? "image fetch or decode failed" : NULL);
 	if (write_all(pipe_fd, &result, sizeof result) && png)
 		write_all(pipe_fd, png, png_size);
 	if (result.status != 200 || getenv("SB_IMAGE_DIAGNOSTICS"))
 		fprintf(stderr,
-			"[svg-image] result=%u cache=%u bytes=%u\n",
+			"[svg-image] result=%u bytes=%u\n",
 			result.status,
-			result.cached,
 			result.size);
 	free(fetched.body);
 	free(png);
@@ -1088,16 +945,9 @@ int image_render_handle(struct mg_connection *c, struct mg_http_message *m)
 			image_error(c, 503);
 			return 1;
 		}
-		/* Large compressed originals must not occupy the Radio's ramfs.
-		 * Use the existing verified extended-storage cache for private jobs. */
-		char scratch[128];
+		/* Temporary conversion files stay in RAM, never persistent storage. */
 		job.input_limit=512u*1024u;
 		strcpy(job.directory, "/tmp/sb-svg.XXXXXX");
-		if (cache_directory(scratch,sizeof scratch) &&
-		    strlen(scratch)+sizeof "/job.XXXXXX" < sizeof job.directory) {
-			snprintf(job.directory,sizeof job.directory,"%s/job.XXXXXX",scratch);
-			job.input_limit=IMAGE_LIMIT;
-		}
 		if (!mkdtemp(job.directory)) {
 			free(job.data);
 			job.data = NULL;
@@ -1206,7 +1056,7 @@ void image_render_tick(struct mg_mgr *mgr)
 	int status;
 	if (waitpid(job.pid, &status, WNOHANG) == 0)
 		return;
-	Result result = {timed_out ? 504u : 503u, 0, 0, 0};
+	Result result = {timed_out ? 504u : 503u, 0, 0};
 	if (!timed_out && job.received >= sizeof result) {
 		memcpy(&result, job.data, sizeof result);
 		if (result.size > PNG_LIMIT ||
@@ -1241,7 +1091,7 @@ void image_render_tick(struct mg_mgr *mgr)
 					  "no-referrer\r\nConnection: "
 					  "close\r\n\r\n",
 					  result.size,
-					  result.cached ? "hit" : "miss");
+					  "disabled");
 				if (!job.head[i])
 					mg_send(c,
 						job.data + sizeof result,

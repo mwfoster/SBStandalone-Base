@@ -39,13 +39,11 @@ oo.class(_M, Applet)
 local ROOT = paths.root
 local RUN = paths.run
 local CONFIG = paths.config
--- rg35xxh keeps the artwork cache RAM-backed; baby/fab4 keep sbdata.
-local imageCacheEnv=platform.name=="rg35xxh" and "SB_IMAGE_CACHE_ROOT="..RUN.."/image-cache" or nil
 local function defaultServices()
  local services={
     { name="HTTPS Proxy", exe="sbproxy", args="--listen 127.0.0.1:8765" },
     { name="Bootstrap service", exe="sbbase", args="--config "..CONFIG },
-    { name="Webserver", exe="sbwebserver", args="--web-root "..ROOT.." --config-dir "..paths.config_dir, env=imageCacheEnv },
+    { name="Webserver", exe="sbwebserver", args="--web-root "..ROOT.." --config-dir "..paths.config_dir },
  }
  local vpn=io.open(ROOT.."/sbvpn","rb")
  if vpn then vpn:close();services[#services+1]={name="VPN Manager",exe="sbvpn",
@@ -397,8 +395,7 @@ function init(self)
                     self.networkFence=fence
                     self.networkFenceMarker=not previousMarker
                     SERVICES[2]={name="Bootstrap and music",exe="sbbase-network",args="--music-network --ownership-token /var/run/sb-music-owner/token --music-http-port 80 --config "..CONFIG..(arbitration and " --tinysc-arbitration" or "")}
-                    SERVICES[3]={name="Webserver",exe="sbwebserver-network",args="--web-root "..ROOT.." --config-dir "..paths.config_dir,
-                        env=imageCacheEnv}
+                    SERVICES[3]={name="Webserver",exe="sbwebserver-network",args="--web-root "..ROOT.." --config-dir "..paths.config_dir}
                 else
                     if not previousMarker then os.remove("/var/run/standalonebase/music-fence.enabled") end
                     migrationLog:error("Network decoder fence unavailable: ",reason)
@@ -533,13 +530,45 @@ function menu(self)
     if self.networkMusic then menu:addItem({text=self:string("NETWORK_MUSIC_NETWORK_PLAYBACK"),callback=function() self.networkMusic:settings() end}) end
     if platform.extended_storage then menu:addItem({text="Extended Storage",callback=function() self:storageMenu() end}) end
     menu:addItem({text="Web Access",callback=function() if not self.remoteBridge:isInjecting() then self:webAccessMenu() end end})
+    menu:addItem({text="Repair Installer Setup",callback=function() self:installerRepairMenu() end})
     if self.vpn then menu:addItem({text=self:string("VPN_TITLE"),callback=function()self.vpn:menu()end}) end
     if self.firmwareUpdates then menu:addItem({text="Custom Firmware Updates",callback=function() self.firmwareUpdates:menu() end}) end
-	local version="0.7.5";local versionFile=io.open(ROOT.."/build-version","r")
+	local version="0.7.9";local versionFile=io.open(ROOT.."/build-version","r")
 	if versionFile then local value=versionFile:read(64);versionFile:close();if value then version=value:gsub("[\r\n].*","") end end
 	menu:addItem({text="Version: "..version})
     window:addWidget(menu); window:show()
 end
+function installerRepairMenu(self)
+    if self.remoteBridge and self.remoteBridge:isInjecting() then return end
+    local transaction=require("applets.StandaloneBase.InstallerTransaction")
+    local parent=ROOT:match("^(.*)/[^/]+$")
+    local options={fs=lfs,io=io}
+    local ok,state=pcall(transaction.inspectSetup,parent,options)
+    local message
+    if not ok then message="Setup cannot be repaired automatically: "..tostring(state)
+    elseif state.state=="clear" then message="No abandoned installer setup was found."
+    elseif state.state=="busy" then message="Installer setup is active. Wait for it to finish."
+    elseif state.state=="journaled" then message="A recorded installer transaction exists. It is being preserved; this action cannot remove rollback backups or unfinished transactions."
+    else message="Archive abandoned installer setup so you can retry installation. Installed applets and rollback backups are preserved. The archive remains on the device and still uses storage. No restart is performed." end
+    local window=Window("text_list","Repair Installer Setup")
+    local menu=SimpleMenu("menu");menu:setHeaderWidget(Textarea("help_text",message))
+    menu:addItem({text="Cancel",callback=function() window:hide() end})
+    if ok and state.repairable then
+        menu:addItem({text="Archive incomplete setup",callback=function()
+            if self.remoteBridge and self.remoteBridge:isInjecting() then return end
+            -- Reinspect at confirmation time; the menu snapshot is not authority.
+            local repaired,result=pcall(transaction.repairSetup,parent,options)
+            window:hide()
+            local done=Window("text_list","Installer Setup")
+            local resultMenu=SimpleMenu("menu")
+            resultMenu:setHeaderWidget(Textarea("help_text",repaired and "Incomplete setup archived. Retry the applet installation. Installed applets and rollback backups were preserved." or ("Installer repair stopped: "..tostring(result))))
+            resultMenu:addItem({text="OK",callback=function() done:hide() end})
+            done:addWidget(resultMenu);done:show()
+        end})
+    end
+    window:addWidget(menu);window:show()
+end
+
 function webAccessMenu(self)
     local window=Window("text_list","Web Access")
     local menu=SimpleMenu("menu")

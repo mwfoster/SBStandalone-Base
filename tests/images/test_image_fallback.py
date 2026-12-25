@@ -104,7 +104,7 @@ def main():
                 source='http://image.test/unsupported?size=large&v=1%202'
                 assert request(source)[0]==200
                 assert Origin.fallback[-1][1]==source,Origin.fallback[-1]
-                before=len(Origin.fallback);assert request(source)[2]['X-SB-Image-Cache']=='hit';assert len(Origin.fallback)==before
+                before=len(Origin.fallback);assert request(source)[2]['X-SB-Image-Cache']=='disabled';assert len(Origin.fallback)==before+1
                 for mode in ['invalid','oversize','missing','slow','unsafe','loop','chunk-error']:
                     settings(mode)
                     source='http://image.test/unsupported?v='+mode
@@ -129,12 +129,12 @@ def main():
                     assert a.result()[0]==200 and b.result()[0]==200
                 settings('slow',timeout=5);Origin.slow.clear()
                 # Disconnect the only waiter while fallback is active.
-                sock=socket.create_connection(('127.0.0.1',port));sock.sendall(('GET '+path('http://image.test/unsupported?v=cancel')+' HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n').encode())
+                sock=socket.create_connection(('127.0.0.1',port));sock.sendall(('GET '+path('http://image.test/unsupported?v=cancel')+f' HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n').encode())
                 assert Origin.slow.wait(4);sock.close();time.sleep(.5)
                 settings();assert request('http://image.test/png?v=aftercancel')[0]==200
                 assert 'reason=backoff' in (root/'server.log').read_text()
                 assert 'source=external_fallback' in (root/'server.log').read_text()
-                print('artwork fallback: local codecs, eligibility, JPEG/PNG signatures, bounds, errors, privacy, encoding, cache, backoff, concurrency and cancellation passed')
+                print('artwork fallback: local codecs, eligibility, JPEG/PNG signatures, bounds, errors, privacy, encoding, backoff, concurrency and cancellation passed')
             except Exception:
                 print((root/'server.log').read_text(),file=sys.stderr);raise
             finally:process.terminate();process.wait(timeout=5)

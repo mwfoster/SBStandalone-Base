@@ -55,10 +55,9 @@ On device, `JIVE_HOME_DIR=/opt/squeezebox-go/config/jive-home`
 `userpath/applets/` and settings live in `userpath/settings/`.
 The SqueezeboxGo launcher runs Jive as root, so supervised daemons
 inherit a writable `/var/run` and can create the audio-owner state
-directory. The applet exports `SB_RUN_DIR` (plus `SB_IMAGE_CACHE_ROOT`
-for the webserver on rg35xxh) to every daemon, and passes sbvpn
+directory. The applet exports `SB_RUN_DIR` to every daemon, and passes sbvpn
 explicit `--config`/`--runtime` paths, so pidfiles, logs, sockets,
-transient state and the artwork cache all resolve under the run
+transient state all resolve under the run
 directory; native defaults stay `/tmp/standalonebase` when unset.
 
 Overrides: `SB_APPLET_DIR`, `SB_CONFIG_DIR`, `SB_SETTINGS_DIR`,

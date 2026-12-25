@@ -2,8 +2,9 @@
 -- Download/ZIP handling and the normal firmware completion lifecycle stay in
 -- InstallerCompat. Native images are renamed, never overwritten in place.
 local M={}
+local constructing=false
 local function safeName(name) return type(name)=="string" and name:match("^[%w_]+$") and #name<=64 end
-function M.new(parent,names,options)
+local function create(parent,names,options,context)
     local fs,files,system=options.fs,options.io,options.os or os
     local json=options.json or require("json")
     local hasher=options.hasher or function()return require("sha1"):new()end
@@ -126,7 +127,10 @@ function M.new(parent,names,options)
             assert(system.rename(self.root,parent.."/.standalone-previous"))
         end
     end
-    if not recovered then assert(fs.mkdir(self.root),"Installer transaction already active") end
+    if not recovered then
+        assert(fs.mkdir(self.root),"Installer transaction already active")
+        context.created=true
+    end
     local function quote(path)return "'"..path:gsub("'","'\\''").."'"end
     local function setMode(path,mode,kind)
         local result=(system.execute or os.execute)("chmod "..mode.." "..quote(path))
@@ -315,6 +319,125 @@ function M.new(parent,names,options)
     end
     return self
 end
+
+-- Repair only abandoned setup, never a transaction whose journal may describe
+-- moved applets. Runs on Jive's single Lua thread, shared with the installer.
+local function inspectSetup(parent,options,owned)
+    local fs=options.fs
+    local attr=assert(fs.symlinkattributes or fs.attributes,"Filesystem inspection unavailable")
+    assert(type(parent)=="string" and parent:sub(1,1)=="/" and not parent:find("[%z\r\n]")
+        and not parent:find("/../",1,true),"Invalid applet directory")
+    local part=""
+    for name in parent:gmatch("[^/]+") do
+        assert(name~="." and name~="..","Invalid applet directory")
+        part=part.."/"..name
+        assert(attr(part) and attr(part).mode=="directory","Unsafe applet directory")
+    end
+    if constructing then return {state="busy",repairable=false} end
+    local root=parent.."/.standalone-install"
+    local value=attr(root)
+    if not value then return {state="clear",repairable=false} end
+    assert(value.mode=="directory","Unsafe installer setup directory")
+    if attr(root.."/receipt.json") and not owned then
+        return {state="journaled",repairable=false}
+    end
+    if not fs.symlinkattributes then
+        -- Official Baby LFS 1.2 has stat but no lstat. Audit links/special
+        -- files without following them before using its attributes(). A
+        -- successful marker, not pclose's unreliable status, is authority.
+        local function quote(path)return "'"..path:gsub("'","'\\''").."'"end
+        local commands={"set -eu"};local prefix=""
+        for name in parent:gmatch("[^/]+") do
+            prefix=prefix.."/"..name
+            commands[#commands+1]="test -d "..quote(prefix).." && test ! -L "..quote(prefix)
+        end
+        commands[#commands+1]="test ! -L "..quote(root)
+        commands[#commands+1]="bad=$(find "..quote(root).." ! -type d ! -type f -print) || exit 1"
+        commands[#commands+1]='test -z "$bad" || exit 1'
+        commands[#commands+1]="echo SB_INSTALLER_REPAIR_SAFE"
+        local file=assert((options.io or io).popen(table.concat(commands,"\n"),"r"),"Cannot safely inspect installer setup")
+        local marker=file:read(64);file:close()
+        assert(marker=="SB_INSTALLER_REPAIR_SAFE\n","Cannot safely inspect installer setup")
+    end
+    local count,bytes=0,0
+    local function scan(path,depth)
+        assert(depth<=16,"Installer setup is too deep")
+        for name in fs.dir(path) do if name~="." and name~=".." then
+            count=count+1;assert(count<=4096,"Too many installer setup entries")
+            assert(not name:find("[/%z\r\n]"),"Unsafe installer setup member")
+            local child=path.."/"..name;local entry=assert(attr(child))
+            if entry.mode=="directory" then scan(child,depth+1)
+            else
+                assert(entry.mode=="file","Installer setup contains a symlink or special file")
+                bytes=bytes+(entry.size or 0);assert(bytes<=67108864,"Installer setup exceeds 64 MiB")
+            end
+        end end
+    end
+    for name in fs.dir(root) do if name~="." and name~=".." then
+        local child=root.."/"..name;local entry=assert(attr(child))
+        if name=="old" then
+            assert(entry.mode=="directory","Unsafe installer backup directory")
+            for member in fs.dir(child) do
+                assert(member=="." or member=="..","Installer backups require expert recovery")
+            end
+        elseif name=="new" then
+            assert(entry.mode=="directory","Unsafe installer staging directory");scan(child,1)
+        elseif name=="receipt.json.new" or (owned and name=="receipt.json") then
+            assert(entry.mode=="file" and entry.size<=262144,"Unsafe partial installer receipt")
+        else error("Unknown installer setup member requires review") end
+    end end
+    local archives=0
+    for name in fs.dir(parent) do
+        if name:match("^%.standalone%-orphan%-") then archives=archives+1 end
+    end
+    assert(archives<16,"Installer archive limit reached; preserve and review existing archives first")
+    return {state="incomplete",repairable=true,entries=count,bytes=bytes,root=root}
+end
+
+function M.inspectSetup(parent,options)
+    return inspectSetup(parent,options,false)
+end
+
+local function archiveSetup(parent,options,owned)
+    local state=inspectSetup(parent,options,owned)
+    assert(state.repairable,"Installer setup cannot be safely repaired: "..state.state)
+    local system=options.os or os
+    local stamp=tostring(os.time())
+    for index=1,100 do
+        local target=parent.."/.standalone-orphan-"..stamp.."-"..index
+        if not (options.fs.symlinkattributes or options.fs.attributes)(target) then
+            assert(system.rename(state.root,target),"Cannot archive incomplete installer setup")
+            return {state="archived",archive=target,bytes=state.bytes}
+        end
+    end
+    error("Cannot allocate installer archive name")
+end
+
+function M.repairSetup(parent,options)
+    return archiveSetup(parent,options,false)
+end
+
+local function protectedCreate(parent,names,options,context)
+    constructing=true
+    return create(parent,names,options,context)
+end
+
+function M.new(parent,names,options)
+    assert(not constructing,"Another installer setup is active")
+    local context={created=false}
+    local ok,value=pcall(protectedCreate,parent,names,options,context)
+    constructing=false
+    if not ok then
+        -- No active applet is replaced by create(). If setup failed after its
+        -- directory was made, preserve that directory outside the active slot.
+        -- A second allocation failure can prevent this best-effort repair;
+        -- the menu can then repair it once memory has recovered.
+        if context.created then pcall(archiveSetup,parent,options,true) end
+        error(value,0)
+    end
+    return value
+end
+
 function M.recover(parent,options)
     local attr=options.fs.symlinkattributes or options.fs.attributes
     assert(attr(parent.."/.standalone-install"),"No installer transaction to recover")
