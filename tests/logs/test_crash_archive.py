@@ -38,6 +38,14 @@ class Archive(unittest.TestCase):
    (self.source/'crashlog.same').write_text(value)
    result=self.run_archive();self.assertEqual(result.returncode,0,result.stderr)
   self.assertEqual(sorted(p.read_text() for p in self.archive.iterdir()),['first','second'])
+ def test_retention_keeps_newest_reports(self):
+  # A reboot loop must not fill flash (SB-029): at most 20 archived reports.
+  for index in range(25):
+   path=self.source/f'crashlog.r{index:02d}';path.write_text(f'report {index}')
+   os.utime(path,(1700000000+index,1700000000+index))
+  result=self.run_archive();self.assertEqual(result.returncode,0,result.stderr)
+  kept=sorted(p.read_text() for p in self.archive.iterdir())
+  self.assertEqual(kept,sorted(f'report {index}' for index in range(5,25)))
  def test_large_report_uses_bounded_memory(self):
   import resource
   (self.source/'crashlog.large').write_bytes(b'x'*(8*1024*1024))
