@@ -575,8 +575,11 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		is(m->uri, "/overview-information") ||
 		is(m->uri, "/installed-applets") ||
 		is(m->uri, "/webserver-settings") ||
+		/* The on-device Applet Installer downloads uploaded packages
+		 * over loopback without a browser session (SB-036). */
 		(m->uri.len >= 18 &&
-		 !memcmp(m->uri.buf, "/applets/packages/", 18));
+		 !memcmp(m->uri.buf, "/applets/packages/", 18) &&
+		 (c->rem.is_ip6 || c->rem.ip[0] != 127));
 	if (protected_route && !auth_session_ok(c, m, NULL)) {
 		error(c, 401, "Browser pairing required");
 		return;

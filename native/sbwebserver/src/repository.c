@@ -897,11 +897,12 @@ static int save_all(char *original, RepoApplet *items, int count)
 	}
 	fputc(']', f);
 	fputs(ae + 1, f);
-	if (fflush(f)
+	int bad = fflush(f)
 #ifndef _WIN32
-	    || fsync(fileno(f))
+		  || fsync(fileno(f))
 #endif
-	    || fclose(f)) {
+		  ;
+	if (fclose(f) || bad) {
 		unlink(tmp);
 		return -1;
 	}

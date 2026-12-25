@@ -223,6 +223,11 @@ static int valid_url(const char *s, int optional)
 {
 	if (!s || !*s)
 		return optional;
+	/* CR/LF or other controls would reach the player's HTTP request
+	 * (SB-073). */
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+		if (*p < 0x20 || *p == 0x7f)
+			return 0;
 	return (!strncmp(s, "http://", 7) && s[7]) ||
 	       (!strncmp(s, "https://", 8) && s[8]);
 }
@@ -886,7 +891,8 @@ static int persist(Config *c, char *e, size_t en)
 #ifndef _WIN32
 	bad = bad || fsync(fileno(f));
 #endif
-	bad = bad || fclose(f);
+	if (fclose(f))
+		bad = 1;
 	free(b);
 	if (bad || rename(tmp, final)) {
 		unlink(tmp);
@@ -1242,14 +1248,16 @@ static void upload_logo(struct mg_connection *c, struct mg_http_message *m)
 	snprintf(final, sizeof final, "%s/logo-%s.%s", dir, id, ext);
 	snprintf(tmp, sizeof tmp, "%s.tmp.%ld", final, (long)getpid());
 	FILE *f = fopen(tmp, "wb");
-	if (!f || fwrite(part.body.buf, 1, part.body.len, f) != part.body.len ||
-	    fflush(f)
+	int bad = !f || fwrite(part.body.buf, 1, part.body.len, f) != part.body.len ||
+		  fflush(f)
 #ifndef _WIN32
-	    || fsync(fileno(f))
+		  || fsync(fileno(f))
 #endif
-	    || fclose(f) || rename(tmp, final)) {
-		if (f)
-			fclose(f);
+		  ;
+	/* Close exactly once on every path (SB-045). */
+	if (f && fclose(f))
+		bad = 1;
+	if (bad || rename(tmp, final)) {
 		unlink(tmp);
 		fail(c, 507, "Cannot publish logo");
 		return;
@@ -1396,11 +1404,16 @@ int radio_handle(struct mg_connection *c, struct mg_http_message *m)
 		fail(c, 413, "Request exceeds 256 KiB limit");
 		return 1;
 	}
-	if (!memcmp(m->uri.buf, "/api/radio/logos/", 18)) {
-		size_t n = m->uri.len - 18;
+	static const char logo_prefix[] = "/api/radio/logos/";
+	const size_t logo_len = sizeof logo_prefix - 1;
+	/* Mongoose URIs are not NUL-terminated: compare the prefix only and
+	 * require a name after it (SB-035). */
+	if (m->uri.len > logo_len &&
+	    !memcmp(m->uri.buf, logo_prefix, logo_len)) {
+		size_t n = m->uri.len - logo_len;
 		if (n >= sizeof id)
 			n = sizeof id - 1;
-		memcpy(id, m->uri.buf + 18, n);
+		memcpy(id, m->uri.buf + logo_len, n);
 		id[n] = 0;
 		if (exact(m->method, "GET")) {
 			serve_logo(c, m, id);
@@ -1509,8 +1522,8 @@ int radio_handle(struct mg_connection *c, struct mg_http_message *m)
 		save_checked(c, &cfg, want);
 		goto done;
 	}
-	if (!memcmp(m->uri.buf, "/api/radio/stations/", 20) &&
-	    m->uri.len > 20 && !(exact(m->uri,"/api/radio/stations/reorder") && exact(m->method,"POST"))) {
+	if (m->uri.len > 20 &&
+	    !memcmp(m->uri.buf, "/api/radio/stations/", 20) &&!(exact(m->uri,"/api/radio/stations/reorder") && exact(m->method,"POST"))) {
 		size_t n = m->uri.len - 20;
 		if (n >= sizeof id)
 			n = sizeof id - 1;
