@@ -30,6 +30,7 @@
 #include <stdarg.h>
 #endif
 #include "../../common/music_contracts.h"
+#include "../../common/sb_log.h"
 #include "../../common/upnp_ipc.h"
 #include "alarms.h"
 #include "sleep.h"
@@ -799,7 +800,7 @@ static void publish_player(void)
 				 player_modelname,
 				 np_player_power(nowplaying),np_player_sequence(nowplaying),
 				 np_current(nowplaying)->state == NP_PLAYING);
-			fprintf(stderr,
+			SB_DEBUG_LOG(
 				"COMET PUSH client=%s\n",
 				clients[i].client_id);
 			stream_event(&clients[i], event);
@@ -2089,7 +2090,7 @@ if(!strcmp(path,"/api/music/ownership")){
 			subesc[0] ? ",\"subscription\":\"" : "",
 			subesc,
 			subesc[0] ? "\"" : "");
-		fprintf(stderr,
+		SB_DEBUG_LOG(
 			"COMET RX %.*s\nCOMET STREAM client=%s\n",
 			(int)need,
 			body,
@@ -2125,7 +2126,7 @@ if(!strcmp(path,"/api/music/ownership")){
 		request_responses(body, cfg, response, sizeof response);
 	}
 
-	fprintf(stderr,
+	SB_DEBUG_LOG(
 		"COMET RX %.*s\nCOMET TX %s\n",
 		(int)need,
 		body,
@@ -2166,7 +2167,7 @@ static void handle_slim(client *c)
 	char op[5];
 	const unsigned char *p;
 	uint32_t n;
-	fprintf(stderr,
+	SB_DEBUG_LOG(
 		"SLIM RX fd=%d bytes=%lu\n",
 		c->fd,
 		(unsigned long)c->used);
@@ -2179,13 +2180,13 @@ static void handle_slim(client *c)
 			return;
 		}
 		if (!r) {
-			fprintf(stderr,
+			SB_DEBUG_LOG(
 				"SLIM PARTIAL fd=%d remaining=%lu\n",
 				c->fd,
 				(unsigned long)(c->used - off));
 			break;
 		}
-		fprintf(stderr,
+		SB_DEBUG_LOG(
 			"SLIM FRAME fd=%d op=%s len=%lu\n",
 			c->fd,
 			op,
@@ -2791,7 +2792,7 @@ int main(int argc, char **argv)
 							fd);
 						close(fd);
 					} else {
-						fprintf(stderr,
+						SB_DEBUG_LOG(
 							"ACCEPT kind=%d fd=%d "
 							"slot=%d\n",
 							li,

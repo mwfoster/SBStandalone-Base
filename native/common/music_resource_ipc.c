@@ -3,6 +3,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "music_resource_ipc.h"
+#include "sb_log.h"
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -375,7 +376,8 @@ int sb_resource_send(int socket, const sb_resource_message *m)
 	    (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
 		return 0;
 	int ok = n == (ssize_t)sizeof wire;
-	fprintf(stderr, "MUSIC_IPC_SEND op=%u seq=%llu fd=%d result=%d\n",
+	if (!ok || sb_debug_enabled())
+		fprintf(stderr, "MUSIC_IPC_SEND op=%u seq=%llu fd=%d result=%d\n",
 		m->operation, (unsigned long long)m->sequence,
 		m->fd >= 0, ok ? 1 : -errno);
 	return ok ? 1 : -1;
@@ -487,7 +489,7 @@ int sb_resource_receive(int socket, sb_resource_message *out)
 	if (!out)
 		goto fail;
 	*out = m;
-	fprintf(stderr, "MUSIC_IPC_RECV op=%u seq=%llu fd=%d\n",
+	SB_DEBUG_LOG("MUSIC_IPC_RECV op=%u seq=%llu fd=%d\n",
 		m.operation, (unsigned long long)m.sequence, m.fd >= 0);
 	return 1;
 fail:

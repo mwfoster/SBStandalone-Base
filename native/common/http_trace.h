@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <syslog.h>
@@ -14,6 +15,13 @@ typedef struct {
     char id[80];
     unsigned long long started;
 } sb_http_trace;
+/* Per-header and per-hop events are opt-in (SB_HTTP_TRACE=1): service logs
+ * live in RAM-backed /tmp (SB-003). Request and completion lines remain. */
+static inline int sb_trace_verbose(void) {
+    static int cached=-1;
+    if (cached<0) { const char *v=getenv("SB_HTTP_TRACE"); cached=v && *v && *v!='0'; }
+    return cached;
+}
 static inline unsigned long long sb_trace_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -31,6 +39,15 @@ static inline void sb_trace_clean(char *out,size_t cap,const char *text,int url)
             const char *redacted="[redacted]@";
             while (*redacted && n+1<cap) out[n++]=*redacted++;
             p=at; continue;
+        }
+        /* Long path segments are typically signed CDN tokens (SB-047). */
+        if (url && *p=='/' && p>=end) {
+            size_t segment=strcspn(p+1,"/?#");
+            if (segment>24) {
+                const char *redacted="/[redacted]";
+                while (*redacted && n+1<cap) out[n++]=*redacted++;
+                p+=segment; continue;
+            }
         }
         if (url && (*p=='?' || *p=='#')) {
             const char *redacted="?[redacted]";
@@ -58,6 +75,7 @@ static inline void sb_trace_begin(sb_http_trace *t,const char *source,const char
     sb_trace_log("event=request id=%s parent=%s source=%s method=%s url=\"%s\"",t->id,link,source,method,safe);
 }
 static inline void sb_trace_header(sb_http_trace *t,int status,const char *data,size_t length) {
+    if (!sb_trace_verbose()) return;
     if (status) sb_trace_log("event=response id=%s status=%d duration_ms=%llu",t->id,status,sb_trace_ms()-t->started);
     const char *name=NULL;int is_url=0;
     if (length>13 && !strncasecmp(data,"Content-Type:",13)) name="type";
