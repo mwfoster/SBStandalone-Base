@@ -2,6 +2,37 @@
 
 Use [Repair-AppletRollback.ps1](../scripts/Repair-AppletRollback.ps1) when experimental Base 0.7.5 reports “Previous rollback slot must be archived before another installation”. It is not a general storage repair or an unfinished-installation recovery tool.
 
+## Built-in setup repair (0.7.9)
+
+For `Missing previous installer receipt` after an early failed installation,
+open **Standalone Base > Repair Installer Setup** on the physical device.
+Choose **Archive incomplete setup**, then retry the applet installation. Cancel
+is the default. No SSH, service restart or reboot is needed.
+
+This action only accepts a receipt-less `.standalone-install` containing known
+setup files and an empty `old` directory. It refuses recorded transactions,
+rollback contents, unknown entries, symlinks and special files. It rechecks at
+confirmation and refuses active setup. Installed applets, `.standalone-previous`
+and `.standalone-retired` are preserved.
+
+The directory is renamed to `.standalone-orphan-<timestamp>-<index>` beside the
+applets. This frees the installer slot but **does not reclaim disk space**.
+Keep archives private; they can contain applet configuration. Up to 16 archives
+are allowed; further repairs require reviewing existing archives. Inspection
+also limits staging to 4,096 entries, 16 directory levels and 64 MiB.
+
+New constructor failures attempt the same archival automatically before
+returning the original error. Under severe memory pressure this can fail; use
+the menu after memory has recovered. Official Baby's older LuaFileSystem lacks
+symlink inspection, so repair uses a read-only shell audit before archiving.
+If the audit cannot run, repair refuses to proceed.
+
+This feature requires Base 0.7.9 or later. It cannot repair an older installed
+Base until that code is installed, and it does not replace the completed rollback
+slot procedure below. Host regression tests cover injected setup failures,
+retry, backup preservation, refusal cases and menu confirmation. Physical Baby
+and Fab4 acceptance remains outstanding; no device was modified for this change.
+
 ## Instructions for the Radio owner
 
 1. Enable SSH using the Radio's menu. Note the Radio's IPv4 address and SSH password.

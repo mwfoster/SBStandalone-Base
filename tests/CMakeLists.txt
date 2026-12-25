@@ -59,6 +59,8 @@ if(LUA_EXECUTABLE)
     ${CMAKE_CURRENT_SOURCE_DIR}/firmware/test_bridge.lua ${CMAKE_SOURCE_DIR})
   add_test(NAME storage_recovery_menu COMMAND ${LUA_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/storage/test_recovery_menu.lua ${CMAKE_SOURCE_DIR})
+  add_test(NAME installer_repair_menu COMMAND ${LUA_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/images/test_installer_repair_menu.lua ${CMAKE_SOURCE_DIR})
   add_test(NAME storage_recovery_manager COMMAND ${LUA_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/storage/test_storage_recovery_manager.lua
     ${CMAKE_SOURCE_DIR})

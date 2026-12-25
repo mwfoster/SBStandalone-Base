@@ -98,6 +98,159 @@ class Transaction(unittest.TestCase):
     def begin(self, *names):
         return self.module.new(os.fsencode(self.parent), self.convert({name: True for name in names}), self.options)
 
+    def orphan(self):
+        root = self.parent / '.standalone-install'
+        root.mkdir()
+        (root / 'new').mkdir()
+        (root / 'old').mkdir()
+        return root
+
+    def test_setup_failure_archived_and_retry_succeeds(self):
+        target = self.applet('StandaloneRadio')
+        before = (target / 'StandaloneRadioMeta.lua').read_bytes()
+        self.options[b'os'][b'execute'] = self.lua.eval(
+            b'function() error("injected out of memory during setup") end')
+        with self.assertRaisesRegex(Exception, 'injected out of memory'):
+            self.begin('StandaloneRadio')
+        assert not (self.parent / '.standalone-install').exists()
+        assert len(list(self.parent.glob('.standalone-orphan-*'))) == 1
+        assert (target / 'StandaloneRadioMeta.lua').read_bytes() == before
+        self.options[b'os'][b'execute'] = None
+        self.begin('StandaloneRadio')  # no Missing previous installer receipt
+
+    def test_setup_repair_preserves_staging_and_other_backups(self):
+        target = self.applet('StandaloneRadio')
+        before = (target / 'StandaloneRadioMeta.lua').read_bytes()
+        previous = self.parent / '.standalone-previous'
+        previous.mkdir(); (previous / 'keep').write_bytes(b'rollback backup')
+        root = self.orphan()
+        (root / 'new' / 'partial').write_bytes(b'incomplete download')
+        (root / 'receipt.json.new').write_bytes(b'{partial')
+        state = self.module.inspectSetup(os.fsencode(self.parent), self.options)
+        assert state[b'repairable'] and state[b'state'] == b'incomplete'
+        result = self.module.repairSetup(os.fsencode(self.parent), self.options)
+        archive = Path(os.fsdecode(result[b'archive']))
+        assert not root.exists() and (archive / 'new' / 'partial').read_bytes() == b'incomplete download'
+        assert (archive / 'receipt.json.new').read_bytes() == b'{partial'
+        assert (previous / 'keep').read_bytes() == b'rollback backup'
+        assert (target / 'StandaloneRadioMeta.lua').read_bytes() == before
+
+    def test_setup_repair_refuses_journaled_transactions(self):
+        root = self.orphan()
+        for state in ('PREPARED', 'COMMITTING', 'COMMITTED_ON_DISK', 'ROLLED_BACK'):
+            receipt = json.dumps({'state': state}).encode()
+            (root / 'receipt.json').write_bytes(receipt)
+            result = self.module.inspectSetup(os.fsencode(self.parent), self.options)
+            assert not result[b'repairable'] and result[b'state'] == b'journaled'
+            with self.assertRaisesRegex(Exception, 'cannot be safely repaired'):
+                self.module.repairSetup(os.fsencode(self.parent), self.options)
+            assert (root / 'receipt.json').read_bytes() == receipt
+
+    def test_setup_repair_refuses_backups_and_unknown_members(self):
+        root = self.orphan()
+        backup = root / 'old' / 'keep'
+        backup.write_bytes(b'original applet')
+        with self.assertRaisesRegex(Exception, 'backups require expert recovery'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert backup.read_bytes() == b'original applet'
+        backup.unlink(); unknown = root / 'unknown'; unknown.write_bytes(b'keep')
+        with self.assertRaisesRegex(Exception, 'Unknown installer setup member'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert unknown.read_bytes() == b'keep'
+
+    def test_setup_repair_refuses_symlinks(self):
+        root = self.orphan(); outside = self.root / 'private'; outside.write_bytes(b'private')
+        (root / 'new' / 'link').symlink_to(outside)
+        with self.assertRaisesRegex(Exception, 'symlink or special file'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert outside.read_bytes() == b'private' and root.exists()
+
+    def test_setup_repair_rechecks_state(self):
+        root = self.orphan()
+        assert self.module.inspectSetup(os.fsencode(self.parent), self.options)[b'repairable']
+        (root / 'receipt.json').write_bytes(b'new transaction')
+        with self.assertRaisesRegex(Exception, 'cannot be safely repaired'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert root.exists()
+
+    def test_setup_repair_busy_during_constructor(self):
+        self.applet('StandaloneRadio')
+        def during_setup(command):
+            assert self.module.inspectSetup(os.fsencode(self.parent), self.options)[b'state'] == b'busy'
+            with self.assertRaisesRegex(Exception, 'cannot be safely repaired: busy'):
+                self.module.repairSetup(os.fsencode(self.parent), self.options)
+            raise RuntimeError('injected stop')
+        self.options[b'os'][b'execute'] = self.function(during_setup)
+        with self.assertRaisesRegex(Exception, 'injected stop'):
+            self.begin('StandaloneRadio')
+        assert not (self.parent / '.standalone-install').exists()
+
+    def test_setup_archive_failure_keeps_files_and_can_retry(self):
+        root = self.orphan(); (root / 'new' / 'part').write_bytes(b'partial')
+        original = self.options[b'os'][b'rename']
+        self.options[b'os'][b'rename'] = self.lua.eval(b'function() return false end')
+        with self.assertRaisesRegex(Exception, 'Cannot archive incomplete'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert (root / 'new' / 'part').read_bytes() == b'partial'
+        self.options[b'os'][b'rename'] = original
+        self.module.repairSetup(os.fsencode(self.parent), self.options)
+
+    def test_setup_archive_count_bounded(self):
+        root = self.orphan()
+        for index in range(16):
+            (self.parent / ('.standalone-orphan-' + str(index))).mkdir()
+        with self.assertRaisesRegex(Exception, 'archive limit reached'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert root.exists()
+
+    def test_failed_automatic_archive_can_be_repaired_later(self):
+        self.applet('StandaloneRadio')
+        rename = self.options[b'os'][b'rename']
+        self.options[b'os'][b'execute'] = self.lua.eval(b'function() error("injected OOM") end')
+        self.options[b'os'][b'rename'] = self.lua.eval(b'function() return false end')
+        with self.assertRaisesRegex(Exception, 'injected OOM'):
+            self.begin('StandaloneRadio')
+        assert self.module.inspectSetup(os.fsencode(self.parent), self.options)[b'repairable']
+        self.options[b'os'][b'rename'] = rename
+        self.module.repairSetup(os.fsencode(self.parent), self.options)
+        self.options[b'os'][b'execute'] = None
+        self.begin('StandaloneRadio')
+
+    def test_setup_repair_refuses_symlink_root_and_parent(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        link = self.parent / '.standalone-install'
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(Exception, 'Unsafe installer setup directory'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        link.unlink()
+        alias = self.root / 'alias'
+        alias.symlink_to(self.parent, target_is_directory=True)
+        with self.assertRaisesRegex(Exception, 'Unsafe applet directory'):
+            self.module.repairSetup(os.fsencode(alias), self.options)
+        assert outside.is_dir()
+
+    def test_setup_repair_legacy_lfs_without_lstat(self):
+        self.options[b'fs'][b'symlinkattributes'] = None
+        root = self.orphan()
+        (root / 'new' / 'partial').write_bytes(b'keep')
+        result = self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert (Path(os.fsdecode(result[b'archive'])) / 'new' / 'partial').read_bytes() == b'keep'
+
+    def test_setup_repair_legacy_lfs_refuses_links_and_unavailable_probe(self):
+        self.options[b'fs'][b'symlinkattributes'] = None
+        root = self.orphan()
+        outside = self.root / 'private'; outside.write_bytes(b'private')
+        link = root / 'new' / 'link'; link.symlink_to(outside)
+        with self.assertRaises(Exception):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert root.exists() and outside.read_bytes() == b'private'
+        link.unlink()
+        self.lua.globals().io.popen = self.lua.eval(b'function() return nil end')
+        with self.assertRaisesRegex(Exception, 'Cannot safely inspect installer setup'):
+            self.module.repairSetup(os.fsencode(self.parent), self.options)
+        assert root.exists()
+
     def test_reaped_child_status_requires_correct_actual_mode(self):
         self.options[b'os'][b'execute'] = self.lua.eval(
             b'function(command) os.execute(command);return -1 end')

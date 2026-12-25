@@ -49,10 +49,10 @@ def main():
                 url = f'http://127.0.0.1:{port}/api/image/render?url=' + urllib.parse.quote(source, safe='')
                 with urllib.request.urlopen(url, timeout=25) as response:
                     png = response.read()
-                    assert response.headers['X-SB-Image-Cache'] == 'miss'
+                    assert response.headers['X-SB-Image-Cache'] == 'disabled'
                 assert decode(png)[:2] == (320, 320)
                 with urllib.request.urlopen(url, timeout=25) as response:
-                    assert response.headers['X-SB-Image-Cache'] == 'hit' and response.read() == png
+                    assert response.headers['X-SB-Image-Cache'] == 'disabled' and response.read() == png
                 print('svg-https-proxy-integration-ok')
             except Exception:
                 print((root / 'log').read_text(errors='replace'))

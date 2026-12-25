@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Image endpoint integration: real workers, renderer, cache and HTTP client."""
+"""Image endpoint integration: real workers, renderer and HTTP client."""
 import concurrent.futures
 import http.server
 import http.client
@@ -138,12 +138,9 @@ def main():
                 upload = {'Content-Type': 'image/svg+xml', 'Cookie': cookie}
                 status, png, headers = request('/api/image/render?width=64&height=64', SVG, upload)
                 assert status == 200, (status, png, (root / 'server.log').read_text())
-                assert decode(png)[:2] == (64, 64) and headers['X-SB-Image-Cache'] == 'miss'
+                assert decode(png)[:2] == (64, 64) and headers['X-SB-Image-Cache'] == 'disabled'
                 status, repeat, headers = request('/api/image/render?width=64&height=64', SVG, upload)
-                assert status == 200 and repeat == png and headers['X-SB-Image-Cache'] == 'hit'
-                cache_file = next((root / 'cache').glob('*.png'))
-                os.utime(cache_file, (time.time() - 2 * 86400,) * 2)
-                assert request('/api/image/render?width=64&height=64', SVG, upload)[2]['X-SB-Image-Cache'] == 'miss'
+                assert status == 200 and repeat == png and headers['X-SB-Image-Cache'] == 'disabled'
                 assert request('/api/image/render', SVG, {'Content-Type': 'image/svg+xml'})[0] == 401
                 assert request('/api/image/render', b'<svg><text>x</text></svg>', upload)[0] == 415
                 connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
@@ -164,12 +161,13 @@ def main():
                     assert request(image(url))[0] == 400, url
                 assert request(image(), method='DELETE')[0] == 405
                 if network:
-                    for path in ['/raster', '/raster-chunked', '/raster-close', '/raster-large']:
+                    for path in ['/raster', '/raster-chunked', '/raster-close']:
                         status, png, _ = request(image('http://image.test' + path))
                         assert status == 200 and decode(png)[:2] == (320, 240), (path, status, png)
                     for path in ['/jpeg-baseline','/jpeg-progressive']:
                         status,png,_=request(image('http://image.test'+path))
                         assert status==200 and decode(png)[:2]==(320,240),(path,status)
+                    assert request(image('http://image.test/raster-large'))[0] == 413
                     assert request(image('http://image.test/jpeg-invalid'))[0]==415
                     assert request(image('http://image.test/jpeg-unsupported'))[0]==415
                     assert request(image('http://image.test/jpeg-resource'))[0]==503
@@ -181,8 +179,8 @@ def main():
                     status, png, headers = request(image())
                     assert status == 200, (status, png, (root / 'server.log').read_text())
                     assert Source.count == before + 1 and decode(png)[:2] == (320, 320)
-                    assert request(image())[2]['X-SB-Image-Cache'] == 'hit'
-                    assert Source.count == before + 1
+                    assert request(image())[2]['X-SB-Image-Cache'] == 'disabled'
+                    assert Source.count == before + 2
                     status, body, headers = request(image(), method='HEAD')
                     assert status == 200 and not body and int(headers['Content-Length']) > 0
                     assert request(image('http://image.test/redirect'))[0] == 200
@@ -203,22 +201,8 @@ def main():
                         assert time.monotonic() - started < .4
                         assert a.result()[0] == 200 and b.result()[0] == 200
                         assert Source.count == before + 1
-                # Force eviction with well-named, old regular cache entries.
-                for index in range(21):
-                    entry = root / 'cache' / (f'{index:064x}' + '.png')
-                    entry.write_bytes(b'X' * (1024 * 1024))
-                    os.utime(entry, (time.time() - 1000 - index,) * 2)
-                assert request('/api/image/render?width=65', SVG, upload)[0] == 200
-                assert sum(p.stat().st_size for p in (root / 'cache').glob('*.png')) <= 20 * 1024 * 1024
-                # Unavailable cache falls back to rendering, without an internal-storage cache.
-                (root / 'cache').rename(root / 'saved-cache')
-                (root / 'cache').write_text('not a directory')
-                for _ in range(2):
-                    result = request('/api/image/render?width=66', SVG, upload)
-                    assert result[0] == 200 and result[2]['X-SB-Image-Cache'] == 'miss'
-                (root / 'cache').unlink()
-                (root / 'saved-cache').rename(root / 'cache')
-                assert not list((root / 'cache').glob('.pending'))
+                # The obsolete override must not create persistent files.
+                assert not (root / 'cache').exists()
                 marker.touch()
                 started = time.monotonic()
                 assert request('/api/image/render?width=67', SVG, upload)[0] == 504

@@ -31,7 +31,7 @@ Jive SlimServer / ImageViewer
                                                  |
                                 existing bounded download + svgpngrenderer
                                                  |
-                                      PNG response / existing SVG cache
+                                      PNG response
 ```
 
 Jive's own HTTP client and Surface decoder retain their existing compressed
@@ -91,10 +91,10 @@ new buffering/IPC/conversion machinery in the proxy. It also means origins must
 return a reproducible response on that second request. Incorrect MIME types
 without an SVG extension cannot reliably be identified by this adapter.
 
-The SVG cache is retained: it avoids expensive repeat conversions and already
-has limits. Removing it would increase CPU without simplifying this routing
-change materially. No PNG/JPEG persistent cache or maintenance work is added.
-Existing SVG behavior when persistent storage is unavailable is unchanged.
+Persistent artwork caching has subsequently been removed (0.7.9). Images
+are fetched and converted per request; only concurrent request deduplication
+and the firmware's existing in-memory image handling remain. Conversion scratch
+files stay in RAM. See [SVG rendering](SVG_RENDERING.md) for resource limits.
 
 ## Firmware integration and request state
 
