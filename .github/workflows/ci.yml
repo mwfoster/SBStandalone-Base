@@ -47,10 +47,14 @@ jobs:
         run: cmake --build build -j"$(nproc)"
 
       # Several integration tests still bind fixed ports, so run serially.
+      # Test builds trust the terminal helper only when it is root-owned (as
+      # on the device), and descriptor tests dup2() to fd 4096, above sudo's
+      # default soft RLIMIT_NOFILE of 1024.
       - name: Test (as root)
-        run: >
-          sudo env "PATH=$PATH" "NODE_PATH=$NODE_PATH"
-          ctest --test-dir build --output-on-failure -j1 --timeout 300
+        run: |
+          sudo chown -R root:root build
+          sudo env "PATH=$PATH" "NODE_PATH=$NODE_PATH" sh -c \
+            'ulimit -n 65536 && exec ctest --test-dir build --output-on-failure -j1 --timeout 300'
 
   sanitizers:
     name: AddressSanitizer / UBSan
@@ -98,8 +102,8 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
-        run: >
-          sudo env "PATH=$PATH" "NODE_PATH=$NODE_PATH"
-          "ASAN_OPTIONS=$ASAN_OPTIONS" "UBSAN_OPTIONS=$UBSAN_OPTIONS"
-          ctest --test-dir build-asan --output-on-failure -j1 --timeout 600
-          -E '^(music_library_lifecycle|music_snapshot_view|music_scanner|music_playback|music_playback_http|music_playback_ownership|music_browse_native|music_browse_partial|svg_renderer|raster_renderer|svg_image_http|base_backpressure|base_partial_writes|firmware_http)$'
+        run: |
+          sudo chown -R root:root build-asan
+          sudo env "PATH=$PATH" "NODE_PATH=$NODE_PATH" \
+            "ASAN_OPTIONS=$ASAN_OPTIONS" "UBSAN_OPTIONS=$UBSAN_OPTIONS" sh -c \
+            'ulimit -n 65536 && exec ctest --test-dir build-asan --output-on-failure -j1 --timeout 600 -E "^(music_library_lifecycle|music_snapshot_view|music_scanner|music_playback|music_playback_http|music_playback_ownership|music_browse_native|music_browse_partial|svg_renderer|raster_renderer|svg_image_http|base_backpressure|base_partial_writes|firmware_http)$"'
