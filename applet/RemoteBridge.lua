@@ -89,7 +89,7 @@ function webAccess(self,command,callback)
         -- (nil, nil) after delivering the complete response body.
         if delivered or (not data and not err) then return end
         delivered=true; callback(data,err)
-    end,"POST","/api/internal/web-access/"..command,{headers={Connection="close",["Content-Length"]="0",["X-Remote-Capability"]=capability},t_bodySource=function() return nil end})
+    end,"POST","/api/internal/web-access/"..command,{headers={Connection="close",["X-Remote-Capability"]=capability},t_bodySource=function() return nil end})
     local ok=pcall(function() self.internalHttp:fetch(request) end)
     if not ok then callback(nil,"Internal request failed") end
 end
@@ -140,7 +140,7 @@ function firmware(self,command,payload,callback)
         if delivered or (not data and not err) then return end
         delivered=true; callback(data,err)
     end,"POST","/api/internal/firmware/"..command,{
-        headers={Connection="close",["Content-Type"]="application/json",["Content-Length"]=tostring(#body),["X-Remote-Capability"]=capability},
+        headers={Connection="close",["Content-Type"]="application/json",["X-Remote-Capability"]=capability},
         t_bodySource=function() if not sent then sent=true; return body end end})
     local ok=pcall(function() http:fetch(request) end)
     if not ok then callback(nil,"Internal firmware request failed") end

@@ -36,7 +36,7 @@ function M:request(method,path,body,callback)
   if not ok or type(value)~="table" then callback(nil,self:text("VPN_UNAVAILABLE"));return end
   if value.error then callback(nil,tostring(value.error));return end
   callback(value)
- end,method,"/api/internal/vpn"..path,{headers={Connection="close",["X-Remote-Capability"]=token,["Content-Type"]="application/json",["Content-Length"]=tostring(#encoded)},t_bodySource=function()if sent then return nil end;sent=true;return #encoded>0 and encoded or nil end})
+ end,method,"/api/internal/vpn"..path,{headers={Connection="close",["X-Remote-Capability"]=token,["Content-Type"]="application/json"},t_bodySource=function()if sent then return nil end;sent=true;return #encoded>0 and encoded or nil end})
  if not pcall(function()self.http:fetch(request)end) then callback(nil,self:text("VPN_UNAVAILABLE")) end
 end
 function M:action(method,path,body)
