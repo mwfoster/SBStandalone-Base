@@ -625,6 +625,20 @@ if(NOT LUA_EXECUTABLE)
 endif()
 if(NOT NODE_EXECUTABLE)
   list(APPEND sb_missing_test_tools node)
+else()
+  # Frontend tests need the jsdom development dependency (resolved through
+  # NODE_PATH or a node_modules directory next to the tests).
+  execute_process(COMMAND ${NODE_EXECUTABLE} -e "require('jsdom')"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    RESULT_VARIABLE sb_jsdom_result OUTPUT_QUIET ERROR_QUIET)
+  if(NOT sb_jsdom_result EQUAL 0)
+    list(APPEND sb_missing_test_tools node-jsdom)
+    foreach(sb_jsdom_test secure_portal_frontend vpn_web_frontend)
+      if(TEST ${sb_jsdom_test})
+        set_tests_properties(${sb_jsdom_test} PROPERTIES DISABLED TRUE)
+      endif()
+    endforeach()
+  endif()
 endif()
 set(sb_lupa_result 1)
 if(Python3_EXECUTABLE)
@@ -636,6 +650,23 @@ if(NOT sb_lupa_result EQUAL 0)
   foreach(sb_lupa_test installer_transaction base_service_identity crash_archive_service)
     if(TEST ${sb_lupa_test})
       set_tests_properties(${sb_lupa_test} PROPERTIES DISABLED TRUE)
+    endif()
+  endforeach()
+endif()
+# These tests create root-owned fixtures or assert uid/gid 0 ownership (the
+# installer, maintenance helper and terminal helper run as root on the device).
+# Run ctest as root in an isolated environment and set SB_TESTS_RUN_AS_ROOT=ON
+# when configuring as an ordinary user (CI does this).
+option(SB_TESTS_RUN_AS_ROOT "ctest will run as root (root-only tests enabled)" OFF)
+execute_process(COMMAND id -u OUTPUT_VARIABLE sb_test_uid OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT SB_TESTS_RUN_AS_ROOT AND NOT sb_test_uid STREQUAL "0")
+  list(APPEND sb_missing_test_tools root)
+  foreach(sb_root_test installer_transaction applet_only_deployment
+      maintenance_executable_identity maintenance_internal_files
+      maintenance_deployment_rollback maintenance_music_deployment_rollback
+      maintenance_music_recovery terminal_normal terminal_music)
+    if(TEST ${sb_root_test})
+      set_tests_properties(${sb_root_test} PROPERTIES DISABLED TRUE)
     endif()
   endforeach()
 endif()
