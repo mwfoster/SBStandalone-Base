@@ -33,6 +33,16 @@ class Archive(unittest.TestCase):
   self.archive.parent.mkdir();elsewhere=self.root/'elsewhere';elsewhere.mkdir();self.archive.symlink_to(elsewhere,target_is_directory=True)
   result=self.run_archive();self.assertNotEqual(result.returncode,0)
   self.assertEqual((self.source/'crashlog.Abc123').read_text(),'retain me');self.assertEqual(list(elsewhere.iterdir()),[])
+ def test_archive_equal_to_source_is_never_pruned(self):
+  # A misconfigured archive path pointing at the source must not delete reports.
+  self.source.chmod(0o700)
+  for index in range(25):
+   path=self.source/f'crashlog.k{index:02d}.1700000000-1-{index}.txt';path.write_text('keep');path.chmod(0o600)
+  (self.source/'crashlog.new').write_text('new')
+  result=subprocess.run([str(self.exe)],env=os.environ|{'SB_CRASH_SOURCE_DIR':str(self.source),'SB_CRASH_ARCHIVE_DIR':str(self.source)},capture_output=True)
+  self.assertNotEqual(result.returncode,0)
+  self.assertEqual(len(list(self.source.glob('crashlog.k*.txt'))),25)
+  self.assertTrue((self.source/'crashlog.new').exists())
  def test_reused_source_name_does_not_overwrite_previous_report(self):
   for value in ['first','second']:
    (self.source/'crashlog.same').write_text(value)

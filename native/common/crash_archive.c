@@ -440,6 +440,8 @@ int sb_crash_archive_run(void)
 				      "must differ\n",
 				      stderr);
 				failed++;
+				close(archive);
+				archive = -1;
 				break;
 			}
 		}
@@ -458,7 +460,12 @@ int sb_crash_archive_run(void)
 	if (archive < 0 && !failed)
 		archive = sb_crash_archive_open(0);
 	if (archive >= 0) {
-		prune_archive(archive);
+		/* Never prune the source directory (a misconfigured archive
+		 * path). */
+		struct stat a, b;
+		if (!fstat(source, &a) && !fstat(archive, &b) &&
+		    (a.st_dev != b.st_dev || a.st_ino != b.st_ino))
+			prune_archive(archive);
 		close(archive);
 	}
 	closedir(entries);
