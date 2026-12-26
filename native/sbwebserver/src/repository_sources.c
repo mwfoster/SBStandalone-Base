@@ -197,17 +197,24 @@ static int item_read(struct mg_str object, RepoApplet *a)
 {
 	memset(a, 0, sizeof *a);
 #define R(k, f)                                                                \
-	if (copy_string(object, k, a->f, sizeof a->f))                         \
-		return -1;
-	R("name", name)
-	R("title", title)
-	R("version", version) R("target", target) R("min_target_version",
-						    min_target_version)
-		R("max_target_version", max_target_version) R("url", url)
-			R("sha", sha) R("desc", desc) R("changes", changes)
-				R("creator", creator) R("email", email)
+	do {                                                                   \
+		if (copy_string(object, k, a->f, sizeof a->f))                 \
+			return -1;                                             \
+	} while (0)
+	R("name", name);
+	R("title", title);
+	R("version", version);
+	R("target", target);
+	R("min_target_version", min_target_version);
+	R("max_target_version", max_target_version);
+	R("url", url);
+	R("sha", sha);
+	R("desc", desc);
+	R("changes", changes);
+	R("creator", creator);
+	R("email", email);
 #undef R
-					char error[160];
+	char error[160];
 	return repo_validate_metadata(a, 1, error, sizeof error) ||
 			       repo_xml_url(a->url, error, sizeof error)
 		       ? -1
@@ -330,17 +337,19 @@ static void load(void)
 		corrupt = 1;                                                   \
 		break;                                                         \
 	}
-		L("id", id)
-		L("type", type)
-		L("name", name) L("url", url) L("filename", filename) L(
-			"base_url", base) L("effective_url", effective)
-			L("etag", etag) L("last_modified",
-					  modified) L("content_hash", hash)
+		L("id", id);
+		L("type", type);
+		L("name", name);
+		L("url", url);
+		L("filename", filename);
+		L("base_url", base);
+		L("effective_url", effective);
+		L("etag", etag);
+		L("last_modified", modified);
+		L("content_hash", hash);
 #undef L
-				if (strlen(s->id) != 36 ||
-				    strncmp(s->id, "xml-", 4) ||
-				    strspn(s->id + 4, "0123456789abcdef") != 32)
-		{
+		if (strlen(s->id) != 36 || strncmp(s->id, "xml-", 4) ||
+		    strspn(s->id + 4, "0123456789abcdef") != 32) {
 			corrupt = 1;
 			break;
 		}

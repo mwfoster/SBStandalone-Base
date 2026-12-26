@@ -292,19 +292,26 @@ static const char *local(const char *s)
 static char *field(RepoApplet *a, const char *s, size_t *cap)
 {
 #define F(k, f)                                                                \
-	if (!strcmp(s, k)) {                                                   \
-		*cap = sizeof a->f;                                            \
-		return a->f;                                                   \
-	}
-	F("name", name)
-	F("title", title)
-	F("version", version) F("target", target) F("minTarget",
-						    min_target_version)
-		F("maxTarget", max_target_version) F("url", url) F("sha", sha)
-			F("desc", desc) F("changes", changes)
-				F("creator", creator) F("email", email)
+	do {                                                                   \
+		if (!strcmp(s, k)) {                                           \
+			*cap = sizeof a->f;                                    \
+			return a->f;                                           \
+		}                                                              \
+	} while (0)
+	F("name", name);
+	F("title", title);
+	F("version", version);
+	F("target", target);
+	F("minTarget", min_target_version);
+	F("maxTarget", max_target_version);
+	F("url", url);
+	F("sha", sha);
+	F("desc", desc);
+	F("changes", changes);
+	F("creator", creator);
+	F("email", email);
 #undef F
-					return NULL;
+	return NULL;
 }
 
 /**

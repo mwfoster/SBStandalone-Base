@@ -112,6 +112,36 @@ static const char *tag(char args[][512], int count, const char *key)
 }
 
 /**
+ * @brief Reads an optional numeric "key:value" tag of an alarm command.
+ *
+ * @param args Decoded command arguments, each NUL-terminated.
+ * @param count Number of valid entries in args.
+ * @param key Tag name without the trailing colon.
+ * @param low Smallest accepted value.
+ * @param high Largest accepted value.
+ * @param value Receives the parsed number when the tag is valid.
+ * @param valid Set to 0 when the tag is present but malformed or out of
+ *              range; left unchanged otherwise.
+ * @return 1 when the tag is present and valid, otherwise 0.
+ */
+static int number_tag(char args[][512],
+		      int count,
+		      const char *key,
+		      long low,
+		      long high,
+		      long *value,
+		      int *valid)
+{
+	const char *parameter = tag(args, count, key);
+	if (!parameter)
+		return 0;
+	if (number(parameter, low, high, value))
+		return 1;
+	*valid = 0;
+	return 0;
+}
+
+/**
  * @brief Checks that an alarm sound source is one of the allowed identifiers.
  *
  * Only explicit local sources may enter persistence or JSON output:
@@ -1142,48 +1172,75 @@ int sb_alarms_request(sb_alarms *a,
 			if (!e)
 				valid = 0;
 			if (valid) {
-#define SET_NUMBER(key, low, high, assignment)                                 \
-	if ((parameter = tag(args, count, key))) {                             \
-		if (!number(parameter, low, high, &value))                     \
-			valid = 0;                                             \
-		else {                                                         \
-			assignment;                                            \
-		}                                                              \
-	}
-				SET_NUMBER("time",
-					   0,
-					   INT_MAX,
-					   e->when = value < 86400
-							     ? value / 60 * 60
-							     : value;
-					   e->last_date = 0)
-				SET_NUMBER("enabled",
-					   0,
-					   1,
-					   e->enabled = (unsigned)value)
-				SET_NUMBER("repeat",
-					   0,
-					   1,
-					   e->repeat = (unsigned)value)
-				SET_NUMBER("volume",
-					   0,
-					   100,
-					   e->volume = (int)value)
-				SET_NUMBER("usedefaultvolume",
-					   0,
-					   1,
-					   if (value) e->volume = -1)
-				SET_NUMBER("shufflemode",
-					   0,
-					   2,
-					   e->shuffle = (unsigned)value)
-				SET_NUMBER(
-					"dowAdd", 0, 6, e->days |= 1u << value)
-				SET_NUMBER("dowDel",
-					   0,
-					   6,
-					   e->days &= ~(1u << value))
-#undef SET_NUMBER
+				if (number_tag(args,
+					       count,
+					       "time",
+					       0,
+					       INT_MAX,
+					       &value,
+					       &valid)) {
+					e->when = value < 86400
+							  ? value / 60 * 60
+							  : value;
+					e->last_date = 0;
+				}
+				if (number_tag(args,
+					       count,
+					       "enabled",
+					       0,
+					       1,
+					       &value,
+					       &valid))
+					e->enabled = (unsigned)value;
+				if (number_tag(args,
+					       count,
+					       "repeat",
+					       0,
+					       1,
+					       &value,
+					       &valid))
+					e->repeat = (unsigned)value;
+				if (number_tag(args,
+					       count,
+					       "volume",
+					       0,
+					       100,
+					       &value,
+					       &valid))
+					e->volume = (int)value;
+				if (number_tag(args,
+					       count,
+					       "usedefaultvolume",
+					       0,
+					       1,
+					       &value,
+					       &valid) &&
+				    value)
+					e->volume = -1;
+				if (number_tag(args,
+					       count,
+					       "shufflemode",
+					       0,
+					       2,
+					       &value,
+					       &valid))
+					e->shuffle = (unsigned)value;
+				if (number_tag(args,
+					       count,
+					       "dowAdd",
+					       0,
+					       6,
+					       &value,
+					       &valid))
+					e->days |= 1u << value;
+				if (number_tag(args,
+					       count,
+					       "dowDel",
+					       0,
+					       6,
+					       &value,
+					       &valid))
+					e->days &= ~(1u << value);
 				if ((parameter = tag(args, count, "dow"))) {
 					e->days = 0;
 					while (*parameter) {
