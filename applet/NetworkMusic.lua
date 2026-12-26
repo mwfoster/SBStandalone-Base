@@ -106,7 +106,7 @@ function M.new(applet,options)
             else
                 finished=true;done(nil,"empty",statusOf())
             end
-        end,"POST",path,{headers={Connection="close",["Content-Type"]="application/json",["Content-Length"]=tostring(#body)},
+        end,"POST",path,{headers={Connection="close",["Content-Type"]="application/json"},
             t_bodySource=function() if not sent then sent=true;return body end end})
         local ok=pcall(function() socket:fetch(request) end)
         if not ok then done(nil,"fetch_failed") end
