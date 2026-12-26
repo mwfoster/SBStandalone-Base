@@ -34,9 +34,8 @@
  * but redirect hops may not reach loopback, link-local, multicast or (when the
  * origin was public) private addresses, and never the device's own service
  * ports (SB-007). */
-static curl_socket_t legacy_socket(void *data,
-				   curlsocktype purpose,
-				   struct curl_sockaddr *address);
+static curl_socket_t
+legacy_socket(void *data, curlsocktype purpose, struct curl_sockaddr *address);
 
 /** Enforce opt-in public destinations on actual sockets, including redirects.
  */
@@ -93,7 +92,7 @@ typedef struct {
 	int fd;
 	int started;
 	int status;
-    sb_http_trace trace;
+	sb_http_trace trace;
 
 	char headers[MAX_HEADERS + 1];
 
@@ -275,7 +274,8 @@ static int token_contains(const char *tokens, const char *name)
 		}
 
 		/* Connection tokens end at this header's line boundary. */
-		if (*delimiter != ',') break;
+		if (*delimiter != ',')
+			break;
 		tokens = delimiter + 1;
 	}
 
@@ -308,7 +308,6 @@ static int connection_contains(const char *headers, const char *name)
 
 	return 0;
 }
-
 
 /**
  * @brief Handle reason phrase.
@@ -431,7 +430,7 @@ static size_t header_cb(char *data, size_t size, size_t count, void *opaque)
 		const char *space = memchr(data, ' ', length);
 
 		ctx->status = space ? atoi(space + 1) : 0;
-        sb_trace_header(&ctx->trace,ctx->status,data,length);
+		sb_trace_header(&ctx->trace, ctx->status, data, length);
 		ctx->length = 0;
 		ctx->headers[0] = '\0';
 		ctx->svg = 0;
@@ -445,12 +444,13 @@ static size_t header_cb(char *data, size_t size, size_t count, void *opaque)
 	 * Do not forward informational or redirect headers because
 	 * libcurl handles redirects internally.
 	 */
-    sb_trace_header(&ctx->trace,0,data,length);
+	sb_trace_header(&ctx->trace, 0, data, length);
 	if ((length == 2 && data[0] == '\r' && data[1] == '\n') ||
 	    (length == 1 && data[0] == '\n')) {
 
 		if ((ctx->status >= 100 && ctx->status < 200) ||
-		    (!ctx->repository_fetch && ctx->status >= 300 && ctx->status < 400)) {
+		    (!ctx->repository_fetch && ctx->status >= 300 &&
+		     ctx->status < 400)) {
 			return length;
 		}
 
@@ -605,9 +605,8 @@ receive_request(int fd, char *request, size_t capacity, size_t *length_out)
  * @param public_only Restrict public fetches to non-credential image headers.
  * @return Pointer to the requested object, or `NULL` when unavailable.
  */
-static struct curl_slist *build_request_headers(char *request,
-                                               const char *original,
-                                               int public_only)
+static struct curl_slist *
+build_request_headers(char *request, const char *original, int public_only)
 {
 	struct curl_slist *result = NULL;
 	char *save = NULL;
@@ -633,7 +632,7 @@ static struct curl_slist *build_request_headers(char *request,
 		     !strcasecmp(name, "If-Modified-Since")) &&
 		    strcasecmp(name, "host") &&
 		    strcasecmp(name, "x-sb-public-fetch") &&
-            strcasecmp(name, "x-sb-trace-id") &&
+		    strcasecmp(name, "x-sb-trace-id") &&
 		    !is_static_hop_header(name) &&
 		    !connection_contains(original, name)) {
 
@@ -760,7 +759,8 @@ static void configure_curl(CURL *curl,
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
 	/* Legacy RSA is permitted only with authenticated AES-GCM encryption;
-	 * modern defaults remain preferred. This does not change TLS versions. */
+	 * modern defaults remain preferred. This does not change TLS versions.
+	 */
 	curl_easy_setopt(curl, CURLOPT_SSL_CIPHER_LIST, SBPROXY_TLS12_CIPHERS);
 
 	curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -794,9 +794,8 @@ static void configure_curl(CURL *curl,
 	}
 }
 
-static curl_socket_t legacy_socket(void *data,
-				   curlsocktype purpose,
-				   struct curl_sockaddr *address)
+static curl_socket_t
+legacy_socket(void *data, curlsocktype purpose, struct curl_sockaddr *address)
 {
 	transfer_ctx *ctx = data;
 	(void)purpose;
@@ -811,7 +810,8 @@ static curl_socket_t legacy_socket(void *data,
 	unsigned one = 0, two = 0;
 	if (ports && sscanf(ports, "%u,%u", &one, &two) == 2 && ip[0] == 127 &&
 	    (port == one || port == two))
-		return socket(address->family, address->socktype, address->protocol);
+		return socket(
+			address->family, address->socktype, address->protocol);
 #endif
 	if (ip[0] == 127 && (port == 3483 || port == 8765 || port == 9000))
 		return CURL_SOCKET_BAD;
@@ -999,7 +999,8 @@ static void *worker_main(void *opaque)
 	}
 
 	is_head = !strcasecmp(method, "HEAD");
-	if (hls_metadata_http(fd, target, is_head)) goto done;
+	if (hls_metadata_http(fd, target, is_head))
+		goto done;
 
 	/*
 	 * Local health endpoint.
@@ -1075,8 +1076,8 @@ static void *worker_main(void *opaque)
 	 */
 	memcpy(request_copy, request, request_length + 1);
 
-	headers = build_request_headers(request_copy, request,
-					artwork || plain_http || hls);
+	headers = build_request_headers(
+		request_copy, request, artwork || plain_http || hls);
 
 	/*
 	 * Create the upstream libcurl connection.
@@ -1090,13 +1091,14 @@ static void *worker_main(void *opaque)
 	}
 
 	memset(&transfer, 0, sizeof(transfer));
-	transfer.repository_fetch = strstr(request, "\r\nX-SB-Public-Fetch: 1\r\n") &&
+	transfer.repository_fetch =
+		strstr(request, "\r\nX-SB-Public-Fetch: 1\r\n") &&
 		strstr(request, "\r\nX-SB-Repository-Fetch: 1\r\n");
 
 	transfer.fd = fd;
-    char parent_trace[80];
-    sb_trace_parent(request,parent_trace,sizeof parent_trace);
-    sb_trace_begin(&transfer.trace,"proxy",method,url,parent_trace);
+	char parent_trace[80];
+	sb_trace_parent(request, parent_trace, sizeof parent_trace);
+	sb_trace_begin(&transfer.trace, "proxy", method, url, parent_trace);
 	if (artwork) {
 		transfer.artwork_source = url;
 		transfer.width = width;
@@ -1105,7 +1107,7 @@ static void *worker_main(void *opaque)
 	}
 
 	configure_curl(curl, url, headers, &transfer, is_head, curl_error);
-    sb_tls_configure(curl,&tls_diagnostic,&transfer.trace);
+	sb_tls_configure(curl, &tls_diagnostic, &transfer.trace);
 	/* Opt-in only: ordinary compatibility-proxy requests retain their
 	 * policy. */
 	if (artwork || plain_http || hls ||
@@ -1127,34 +1129,50 @@ static void *worker_main(void *opaque)
 #endif
 		curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
 		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
-		int firmware_fetch = strstr(request,
-			"\r\nX-SB-Firmware-Fetch: 1\r\n") != NULL;
-		int repository_package = transfer.repository_fetch &&
+		int firmware_fetch =
+			strstr(request, "\r\nX-SB-Firmware-Fetch: 1\r\n") !=
+			NULL;
+		int repository_package =
+			transfer.repository_fetch &&
 			strstr(request, "\r\nX-SB-Repository-Package: 1\r\n");
-		/* Repository redirects are followed by the bounded webserver client,
-		 * preserving the effective URL used to resolve relative ZIP references.
-		 * Socket-level public-address enforcement still applies to every hop. */
-		if (transfer.repository_fetch) curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, firmware_fetch ? 300L : repository_package ? 60L : 8L);
+		/* Repository redirects are followed by the bounded webserver
+		 * client, preserving the effective URL used to resolve relative
+		 * ZIP references. Socket-level public-address enforcement still
+		 * applies to every hop. */
+		if (transfer.repository_fetch)
+			curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+		curl_easy_setopt(curl,
+				 CURLOPT_TIMEOUT,
+				 firmware_fetch	      ? 300L
+				 : repository_package ? 60L
+						      : 8L);
 		if (!artwork && !plain_http && !hls)
-			curl_easy_setopt(curl,
-					 CURLOPT_MAXFILESIZE_LARGE,
-					 (curl_off_t)(firmware_fetch ? 24u * 1024u * 1024u :
-					 repository_package ? 16u * 1024u * 1024u : 1024u * 1024u));
+			curl_easy_setopt(
+				curl,
+				CURLOPT_MAXFILESIZE_LARGE,
+				(curl_off_t)(firmware_fetch
+						     ? 24u * 1024u * 1024u
+					     : repository_package
+						     ? 16u * 1024u * 1024u
+						     : 1024u * 1024u));
 	} else {
 		/* Legacy streams: restrict redirect destinations and protocols
 		 * (SB-007) and detect stalled upstreams or departed clients so
 		 * workers are released (SB-015). */
-		curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, legacy_socket);
+		curl_easy_setopt(
+			curl, CURLOPT_OPENSOCKETFUNCTION, legacy_socket);
 		curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &transfer);
 		curl_easy_setopt(curl, CURLOPT_PROXY, "");
 #if LIBCURL_VERSION_NUM >= 0x075500
 		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+		curl_easy_setopt(
+			curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 #else
-		curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+		curl_easy_setopt(curl,
+				 CURLOPT_PROTOCOLS,
 				 (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
+		curl_easy_setopt(curl,
+				 CURLOPT_REDIR_PROTOCOLS,
 				 (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #endif
 		curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -1162,7 +1180,8 @@ static void *worker_main(void *opaque)
 		curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
 		curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
 		curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
-		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, client_alive_cb);
+		curl_easy_setopt(
+			curl, CURLOPT_XFERINFOFUNCTION, client_alive_cb);
 		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
 		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 	}
@@ -1205,8 +1224,14 @@ static void *worker_main(void *opaque)
 			}
 			line = end;
 		}
-		hls_relay(curl, fd, url, is_head, is_head ? 0 : expected_codec, transfer.trace.id);
-        sb_trace_log("event=session_end id=%s source=hls",transfer.trace.id);
+		hls_relay(curl,
+			  fd,
+			  url,
+			  is_head,
+			  is_head ? 0 : expected_codec,
+			  transfer.trace.id);
+		sb_trace_log("event=session_end id=%s source=hls",
+			     transfer.trace.id);
 		goto done;
 	}
 	log_request(method, target);
@@ -1231,9 +1256,13 @@ static void *worker_main(void *opaque)
 	}
 
 	log_transfer_result(result, curl_error, &transfer, &start, &end);
-    sb_tls_finish(curl,&tls_diagnostic,result,curl_error);
-    sb_trace_end(&transfer.trace,transfer.status,(unsigned long long)transfer.bytes,
-                 result==CURLE_OK ? NULL : curl_error[0] ? curl_error : curl_easy_strerror(result));
+	sb_tls_finish(curl, &tls_diagnostic, result, curl_error);
+	sb_trace_end(&transfer.trace,
+		     transfer.status,
+		     (unsigned long long)transfer.bytes,
+		     result == CURLE_OK ? NULL
+		     : curl_error[0]	? curl_error
+					: curl_easy_strerror(result));
 
 done:
 	if (curl) {
@@ -1445,12 +1474,13 @@ int main(int argc, char **argv)
 			perror("accept");
 			continue;
 		}
-		/* A client that never sends its request must not hold one of the
-		 * few workers forever (SB-015). No send timeout: a paused player
-		 * may legitimately stop reading its stream. */
+		/* A client that never sends its request must not hold one of
+		 * the few workers forever (SB-015). No send timeout: a paused
+		 * player may legitimately stop reading its stream. */
 		{
 			struct timeval rcv = {10, 0};
-			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
+			setsockopt(
+				fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
 		}
 
 		/*

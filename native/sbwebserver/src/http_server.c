@@ -38,7 +38,11 @@
 #include <signal.h>
 
 static volatile sig_atomic_t shutdown_requested;
-void http_server_request_stop(void){shutdown_requested=1;}
+
+void http_server_request_stop(void)
+{
+	shutdown_requested = 1;
+}
 
 #define UPLOAD_SLOTS 4
 #define PREAMBLE_LIMIT 4096
@@ -550,7 +554,8 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 	Settings x;
 	int protected_route;
 	settings_load(&x);
- if(portal_handle(c,m,remote_internal_authorized(c,m)))return;
+	if (portal_handle(c, m, remote_internal_authorized(c, m)))
+		return;
 	if ((m->uri.len >= 23 &&
 	     !memcmp(m->uri.buf, "/api/internal/firmware/", 23)) ||
 	    (m->uri.len >= 10 && !memcmp(m->uri.buf, "/firmware/", 10))) {
@@ -558,7 +563,11 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 			c, m, remote_internal_authorized(c, m), x.readonly);
 		return;
 	}
-	if (vpn_http_is_api(m->uri)) {vpn_http_handle(c,m,remote_internal_authorized(c,m),x.readonly);return;}
+	if (vpn_http_is_api(m->uri)) {
+		vpn_http_handle(
+			c, m, remote_internal_authorized(c, m), x.readonly);
+		return;
+	}
 	if (auth_is_endpoint(m->uri)) {
 		auth_handle(c, m, remote_internal_authorized(c, m));
 		return;
@@ -584,15 +593,18 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		error(c, 401, "Browser pairing required");
 		return;
 	}
-	if (backup_handle(c, m, x.readonly)) return;
-	if (backup_busy() && !is(m->method,"GET") && !is(m->method,"HEAD")) {
-		error(c,423,"Configuration restore is in progress");return;
+	if (backup_handle(c, m, x.readonly))
+		return;
+	if (backup_busy() && !is(m->method, "GET") && !is(m->method, "HEAD")) {
+		error(c, 423, "Configuration restore is in progress");
+		return;
 	}
 	if (firmware_handle(c, m, 0, x.readonly))
 		return;
 	if (remote_handle(c, m, x.readonly))
 		return;
-	if (repo_sources_download(c, m)) return;
+	if (repo_sources_download(c, m))
+		return;
 	if (logs_handle(c, m))
 		return;
 	if (monitor_handle(c, m))
@@ -611,7 +623,10 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		if (!writable(s, c, m))
 			return;
 		if (!x.catalog_sync_enabled)
-			error(c, 409, "Catalog refresh is disabled (enable it in Settings)");
+			error(c,
+			      409,
+			      "Catalog refresh is disabled (enable it in "
+			      "Settings)");
 		else if (!catalog_sync_request())
 			error(c, 409, "Catalog refresh is already running");
 		else
@@ -619,10 +634,13 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		return;
 	}
 	if (repo_sources_is_api(m->uri)) {
-        if (!is(m->method, "GET") && !is(m->method, "HEAD") && !writable(s,c,m)) return;
-        repo_sources_handle(c,m); return;
-    }
-    if (is(m->uri, "/api/applets") && is(m->method, "GET")) {
+		if (!is(m->method, "GET") && !is(m->method, "HEAD") &&
+		    !writable(s, c, m))
+			return;
+		repo_sources_handle(c, m);
+		return;
+	}
+	if (is(m->uri, "/api/applets") && is(m->method, "GET")) {
 		if (repo_sources_list(b, sizeof b))
 			error(c, 500, "Cannot load catalog");
 		else
@@ -692,16 +710,18 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 	}
 	if (is(m->uri, "/webserver-settings")) {
 		if (is(m->method, "GET")) {
-			mg_snprintf(b,
-				 sizeof b,
-				 "{\"port\":%d,\"enabled\":%s,\"autostart\":%s,"
-				 "\"readonly\":%s,\"catalogSync\":%s,\"name\":%m}",
-				 x.port,
-				 x.enabled ? "true" : "false",
-				 x.autostart ? "true" : "false",
-				 x.readonly ? "true" : "false",
-				 x.catalog_sync_enabled ? "true" : "false",
-				 MG_ESC(x.name));
+			mg_snprintf(
+				b,
+				sizeof b,
+				"{\"port\":%d,\"enabled\":%s,\"autostart\":%s,"
+				"\"readonly\":%s,\"catalogSync\":%s,\"name\":%"
+				"m}",
+				x.port,
+				x.enabled ? "true" : "false",
+				x.autostart ? "true" : "false",
+				x.readonly ? "true" : "false",
+				x.catalog_sync_enabled ? "true" : "false",
+				MG_ESC(x.name));
 			reply(c, 200, b);
 			return;
 		}
@@ -720,13 +740,20 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 			n = mg_json_get_str(m->body, "$.name");
 			if (n) {
 				int bad = !*n || strlen(n) >= sizeof x.name;
-				for (const unsigned char *p = (const unsigned char *)n; *p && !bad; p++)
+				for (const unsigned char *p =
+					     (const unsigned char *)n;
+				     *p && !bad;
+				     p++)
 					bad = *p < 0x20 || *p == 0x7f;
 				if (!bad)
-					snprintf(x.name, sizeof x.name, "%s", n);
+					snprintf(
+						x.name, sizeof x.name, "%s", n);
 				free(n);
 				if (bad) {
-					error(c, 400, "Display name must be 1-63 printable characters");
+					error(c,
+					      400,
+					      "Display name must be 1-63 "
+					      "printable characters");
 					return;
 				}
 			}
@@ -762,11 +789,19 @@ static void fn(struct mg_connection *c, int ev, void *data)
 		return;
 #endif
 	Server *s = c->fn_data;
- if(portal_event(c,ev,data))return;
- if(ev==MG_EV_HTTP_HDRS&&!portal_host_ok(c,data)){error(c,400,"Invalid portal Host");c->is_draining=1;return;}
- if(terminal_event(c,ev,data))return;
-    if(vpn_http_headers(c,ev,data))return;
-    if (repo_sources_headers(c,ev,data)) return;
+	if (portal_event(c, ev, data))
+		return;
+	if (ev == MG_EV_HTTP_HDRS && !portal_host_ok(c, data)) {
+		error(c, 400, "Invalid portal Host");
+		c->is_draining = 1;
+		return;
+	}
+	if (terminal_event(c, ev, data))
+		return;
+	if (vpn_http_headers(c, ev, data))
+		return;
+	if (repo_sources_headers(c, ev, data))
+		return;
 	int firmware_readonly = 0;
 	if (ev == MG_EV_HTTP_HDRS &&
 	    is(((struct mg_http_message *)data)->uri, "/api/firmware/upload")) {
@@ -779,7 +814,8 @@ static void fn(struct mg_connection *c, int ev, void *data)
 	Upload *u = up(s, c->id, 0);
 	if (ev == MG_EV_HTTP_HDRS) {
 		struct mg_http_message *m = data;
-		if (backup_headers(c, m)) return;
+		if (backup_headers(c, m))
+			return;
 		if (image_render_headers(c, m))
 			return;
 		if (is(m->uri, "/api/applets/upload") && is(m->method, "POST"))
@@ -829,12 +865,16 @@ int http_server_run(int port, const char *root)
 	Server s;
 	memset(&s, 0, sizeof s);
 	s.root = root;
-    terminal_init(root);
+	terminal_init(root);
 	auth_init();
 
 	firmware_init(port);
 #ifdef SB_TERMINAL_TESTING
-    snprintf(url,sizeof url,"http://%s:%d",getenv("SB_TERMINAL_TEST_ROOT")?"127.0.0.1":"0.0.0.0",port);
+	snprintf(url,
+		 sizeof url,
+		 "http://%s:%d",
+		 getenv("SB_TERMINAL_TEST_ROOT") ? "127.0.0.1" : "0.0.0.0",
+		 port);
 #else
 	snprintf(url, sizeof url, "http://0.0.0.0:%d", port);
 #endif
@@ -842,7 +882,10 @@ int http_server_run(int port, const char *root)
 	struct mg_mgr mgr;
 	mg_mgr_init(&mgr);
 	if (!mg_http_listen(&mgr, url, fn, &s)) {
-		fprintf(stderr, "Cannot listen on %s: %s\n", url, strerror(errno));
+		fprintf(stderr,
+			"Cannot listen on %s: %s\n",
+			url,
+			strerror(errno));
 		remote_free();
 		auth_free();
 #if defined(SB_MUSIC_PLAYBACK_TESTING) || defined(SB_MUSIC_RUNTIME)
@@ -851,28 +894,34 @@ int http_server_run(int port, const char *root)
 		return 1;
 	}
 	fprintf(stderr, "SBWebserver: bound %s\n", url);
- portal_init(&mgr,port,fn,&s);
- remote_init(d);
+	portal_init(&mgr, port, fn, &s);
+	remote_init(d);
 	while (!shutdown_requested || terminal_active()) {
-        if(shutdown_requested)terminal_shutdown();
-        terminal_tick();
+		if (shutdown_requested)
+			terminal_shutdown();
+		terminal_tick();
 #if defined(SB_MUSIC_PLAYBACK_TESTING) || defined(SB_MUSIC_RUNTIME)
 		sb_web_music_tick();
-		mg_mgr_poll(&mgr, (sb_web_music_enabled() || terminal_active()) ? 10 : 100);
+		mg_mgr_poll(&mgr,
+			    (sb_web_music_enabled() || terminal_active())
+				    ? 10
+				    : 100);
 #else
-		mg_mgr_poll(&mgr, terminal_active()?10:100);
+		mg_mgr_poll(&mgr, terminal_active() ? 10 : 100);
 #endif
 		image_render_tick(&mgr);
 		catalog_sync_tick(&mgr);
-        repo_sources_tick(&mgr);
-        vpn_http_tick(&mgr);
+		repo_sources_tick(&mgr);
+		vpn_http_tick(&mgr);
 		remote_tick();
 		firmware_tick();
 	}
 	mg_mgr_free(&mgr);
-	remote_free();auth_free();
+	remote_free();
+	auth_free();
 #if defined(SB_MUSIC_PLAYBACK_TESTING) || defined(SB_MUSIC_RUNTIME)
-	if(!sb_web_music_shutdown())return 2;
+	if (!sb_web_music_shutdown())
+		return 2;
 #endif
 	return 0;
 }

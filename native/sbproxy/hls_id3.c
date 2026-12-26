@@ -16,8 +16,11 @@ static size_t integer(const unsigned char *b, int sync)
 			       ((size_t)b[2] << 8) | b[3];
 }
 
-static void text(char out[HLS_TEXT_MAX], unsigned enc, const unsigned char *p, size_t size)
-{ sb_metadata_text(out,HLS_TEXT_MAX,enc,p,size); }
+static void
+text(char out[HLS_TEXT_MAX], unsigned enc, const unsigned char *p, size_t size)
+{
+	sb_metadata_text(out, HLS_TEXT_MAX, enc, p, size);
+}
 
 /** Find the terminator of an ID3 string in its declared encoding. */
 static size_t terminator(const unsigned char *p, size_t n, unsigned enc)

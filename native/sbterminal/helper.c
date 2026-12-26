@@ -180,7 +180,9 @@ int sbt_session_run(int fd)
 	unsigned char detail[8];
 	ssize_t evidence =
 		confirmed > 0 ? read(proof[0], detail, sizeof detail) : -1;
-	unsigned proof_error = confirmed==0 ? 0 : evidence < 0 ? (unsigned)errno : 0;
+	unsigned proof_error = confirmed == 0 ? 0
+			       : evidence < 0 ? (unsigned)errno
+					      : 0;
 	close(proof[0]);
 	if (evidence != 0) {
 		if (evidence == 8)

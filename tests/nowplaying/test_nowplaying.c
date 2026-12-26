@@ -47,17 +47,30 @@ static void test_status_modes(void)
 	const char *start, *end;
 	int changed;
 	assert(m);
-	assert(call(m, "/api/nowplaying/claim", "{\"source\":\"radio\",\"name\":\"Radio\"}",
-		    &changed, reply, sizeof reply) == 201);
+	assert(call(m,
+		    "/api/nowplaying/claim",
+		    "{\"source\":\"radio\",\"name\":\"Radio\"}",
+		    &changed,
+		    reply,
+		    sizeof reply) == 201);
 	start = strstr(reply, "\"session_id\":\"") + 14;
 	end = strchr(start, '"');
 	assert(end && (size_t)(end - start) < sizeof token);
 	memcpy(token, start, (size_t)(end - start));
 	token[end - start] = 0;
 	for (size_t i = 0; i < sizeof states / sizeof states[0]; i++) {
-		snprintf(body, sizeof body,
-			 "{\"session_id\":\"%s\",\"state\":\"%s\",\"live\":true}", token, states[i]);
-		assert(call(m, "/api/nowplaying/update", body, &changed, reply, sizeof reply) == 200);
+		snprintf(body,
+			 sizeof body,
+			 "{\"session_id\":\"%s\",\"state\":\"%s\",\"live\":"
+			 "true}",
+			 token,
+			 states[i]);
+		assert(call(m,
+			    "/api/nowplaying/update",
+			    body,
+			    &changed,
+			    reply,
+			    sizeof reply) == 200);
 		assert(np_playerstatus_json(m, reply, sizeof reply) > 0);
 		assert(strstr(reply, "\"playlist repeat\":0,"));
 		assert(strstr(reply, "\"playlist shuffle\":0,"));
@@ -65,7 +78,12 @@ static void test_status_modes(void)
 		assert(strstr(reply, body));
 	}
 	snprintf(body, sizeof body, "{\"session_id\":\"%s\"}", token);
-	assert(call(m, "/api/nowplaying/release", body, &changed, reply, sizeof reply) == 200);
+	assert(call(m,
+		    "/api/nowplaying/release",
+		    body,
+		    &changed,
+		    reply,
+		    sizeof reply) == 200);
 	assert(np_playerstatus_json(m, reply, sizeof reply) > 0);
 	assert(strstr(reply, "\"playlist repeat\":0,"));
 	assert(strstr(reply, "\"playlist shuffle\":0,"));

@@ -96,9 +96,10 @@ static void music_overflow(struct music_http *h)
 	 * one oversized batch into a permanent reconnect storm. Keep prior
 	 * replies, note the error if it fits, and stop the batch: the sink
 	 * drains progressively instead. */
-	music_append(h,
-		     "%s{\"successful\":false,\"error\":\"response_too_large\"}",
-		     h->used > 1 ? "," : "");
+	music_append(
+		h,
+		"%s{\"successful\":false,\"error\":\"response_too_large\"}",
+		h->used > 1 ? "," : "");
 	h->offset = h->length;
 }
 
@@ -160,8 +161,7 @@ static void music_send_pump(client *c)
 		music_pending--;
 	if (tbody && tbody >= (const char *)c->buf &&
 	    (size_t)(tbody - (const char *)c->buf) + tlen < c->used) {
-		size_t consumed =
-			(size_t)(tbody - (const char *)c->buf) + tlen;
+		size_t consumed = (size_t)(tbody - (const char *)c->buf) + tlen;
 		memmove(c->buf, c->buf + consumed, c->used - consumed);
 		c->used -= consumed;
 		c->buf[c->used] = 0;
@@ -396,10 +396,15 @@ static void music_http_pump(client *c)
 		sb_command_result parsed =
 			sb_lms_command_parse(p, (size_t)(end - p), &h->command);
 #ifdef SB_MUSIC_RUNTIME
-  if(music_browse_only && !strcmp(h->command.arguments[0],"playlistcontrol")){
-   if(!music_reply(h,0,"{\"error\":\"music_playback_disabled\"}"))music_overflow(h);
-   continue;
-  }
+		if (music_browse_only &&
+		    !strcmp(h->command.arguments[0], "playlistcontrol")) {
+			if (!music_reply(
+				    h,
+				    0,
+				    "{\"error\":\"music_playback_disabled\"}"))
+				music_overflow(h);
+			continue;
+		}
 #endif
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
 		if (local_music && (parsed == SB_COMMAND_OK ||
@@ -415,8 +420,14 @@ static void music_http_pump(client *c)
 		     parsed == SB_COMMAND_UNSUPPORTED) &&
 		    sb_browse_native(&h->command)) {
 #ifdef SB_MUSIC_RUNTIME
-   if(music_browse_only)fprintf(stderr,"MUSIC_BROWSE %.64s %.64s %.32s %.32s\n",
-    h->command.arguments[0],h->command.arguments[1],h->command.arguments[2],h->command.arguments[3]);
+			if (music_browse_only)
+				fprintf(stderr,
+					"MUSIC_BROWSE %.64s %.64s %.32s "
+					"%.32s\n",
+					h->command.arguments[0],
+					h->command.arguments[1],
+					h->command.arguments[2],
+					h->command.arguments[3]);
 #endif
 			h->call = sb_browse_begin(
 				music_browse, &h->command, h->deadline);
@@ -506,10 +517,8 @@ static void music_http_pump(client *c)
  * bytes). Either way the pump caps at 32 commands with keep-partial
  * overflow, so the sink drains progressively. Returns 0 when the body
  * is not a drainable music batch (caller keeps the strict 400). */
-static int music_prefix_drain(client *c,
-			      const char *body,
-			      size_t length,
-			      int big_valid)
+static int
+music_prefix_drain(client *c, const char *body, size_t length, int big_valid)
 {
 	const char *p, *end, *start = NULL;
 	np_lms_envelope e;
@@ -578,9 +587,9 @@ static int music_http_begin(client *c, const char *body, size_t length)
 {
 	if (!music_browse
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
-        && !local_music
+	    && !local_music
 #endif
-       )
+	)
 		return 0;
 	const char *p = body, *end;
 	unsigned messages = 0;
@@ -652,9 +661,9 @@ static void music_events(void)
 {
 	if (!music_browse
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
-        && !local_music
+	    && !local_music
 #endif
-       )
+	)
 		return;
 	sb_browse_tick(music_browse, np_monotonic_ms());
 	uint64_t version = sb_browse_version(music_browse);

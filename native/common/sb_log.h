@@ -15,10 +15,10 @@ static inline int sb_debug_enabled(void)
 	return cached;
 }
 
-#define SB_DEBUG_LOG(...)                                                     \
-	do {                                                                  \
-		if (sb_debug_enabled())                                       \
-			fprintf(stderr, __VA_ARGS__);                         \
+#define SB_DEBUG_LOG(...)                                                      \
+	do {                                                                   \
+		if (sb_debug_enabled())                                        \
+			fprintf(stderr, __VA_ARGS__);                          \
 	} while (0)
 
 #endif

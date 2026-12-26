@@ -36,8 +36,8 @@ text(struct mg_str json, const char *key, char *out, size_t cap, int required)
 	char path[64];
 	mg_snprintf(path, sizeof path, "$.%s", key);
 	struct mg_str token = mg_json_get_tok(json, path);
-	if (!token.len || (!required && token.len == 4 &&
-			    !memcmp(token.buf, "null", 4))) {
+	if (!token.len ||
+	    (!required && token.len == 4 && !memcmp(token.buf, "null", 4))) {
 		*out = 0;
 		return required ? -1 : 0;
 	}

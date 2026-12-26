@@ -300,7 +300,8 @@ static void detect(void)
 		model[n] = 0;
 		fclose(mf);
 	}
-	const char *detected64 = strstr(model, "RG35XX") ? "rg35xxh" : "unknown";
+	const char *detected64 =
+		strstr(model, "RG35XX") ? "rg35xxh" : "unknown";
 	if (strcmp(detected64, g.device)) {
 		snprintf(g.device, sizeof g.device, "%s", detected64);
 		error("VPN_NOT_AVAILABLE",
@@ -466,7 +467,7 @@ static char *status_json(void)
 		(long)g.public_checked,
 		MG_ESC(g.verified_country),
 		MG_ESC(g.network.routes ? VPN_INTERFACE : ""),
-		MG_ESC(g.network.routes?g.network.tunnel_address:""),
+		MG_ESC(g.network.routes ? g.network.tunnel_address : ""),
 		MG_ESC(g.endpoint),
 		MG_ESC(g.network.protocol),
 		g.connected_at ? (long)(time(NULL) - g.connected_at) : 0L,
@@ -808,10 +809,10 @@ static void verify_start(int country)
 		g.verify_error[0] = 0;
 	}
 	/* Mongoose can emit OPEN/RESOLVE/CONNECT before connect returns. */
- g.verify_starting=1;
+	g.verify_starting = 1;
 	g.verify = mg_http_connect(
 		&g.mgr, "http://127.0.0.1:8765", verify_event, NULL);
- g.verify_starting=0;
+	g.verify_starting = 0;
 	if (!g.verify)
 		verify_failure(country,
 			       "HTTPS proxy connection could not be started");
@@ -864,7 +865,8 @@ static void verify_location_schedule(void)
 
 static void verify_event(struct mg_connection *c, int event, void *data)
 {
-	if(g.verify_starting&&!g.verify)g.verify=c;
+	if (g.verify_starting && !g.verify)
+		g.verify = c;
 	if (event == MG_EV_OPEN)
 		return;
 	if (g.verify != c) {
@@ -1329,9 +1331,11 @@ static void tick(void)
 			int timed_out = now >= g.deadline;
 			stop_child();
 			error("VPN_SERVER_UNREACHABLE",
-			      timed_out ? "VPN endpoint DNS resolution timed out"
-					: "VPN endpoint DNS resolution failed");
-			g.retry_at = g.settings.reconnect ? now + 30000 : UINT64_MAX;
+			      timed_out
+				      ? "VPN endpoint DNS resolution timed out"
+				      : "VPN endpoint DNS resolution failed");
+			g.retry_at =
+				g.settings.reconnect ? now + 30000 : UINT64_MAX;
 			g.retries++;
 		}
 	}

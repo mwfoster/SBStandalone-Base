@@ -32,8 +32,8 @@ int main(void)
 	assert(vpn_traffic_proc(proc, "vpn0", &raw));
 	assert(vpn_traffic_proc(proc, "../eth1", &raw));
 	assert(vpn_traffic_proc("sbvpn0: -1 2\n", "sbvpn0", &raw));
-	assert(vpn_traffic_read("../eth1",0,&raw));
- assert(!vpn_traffic_read("lo",0,&raw)&&raw.index&&raw.source);
+	assert(vpn_traffic_read("../eth1", 0, &raw));
+	assert(!vpn_traffic_read("lo", 0, &raw) && raw.index && raw.source);
 	VpnTraffic t = {0};
 	vpn_traffic_begin(&t, "a", "explicit_connect", 0, 100);
 	vpn_traffic_attach(&t, "sbvpn0", 64);
@@ -115,9 +115,11 @@ int main(void)
 	assert(!vpn_verify_location(
 		       missing, strlen(missing), "8.8.4.4", &location) &&
 	       !location.city[0]);
-	const char *nullable = "{\"success\":true,\"ip\":\"8.8.4.4\","
+	const char *nullable =
+		"{\"success\":true,\"ip\":\"8.8.4.4\","
 		"\"country_code\":\"US\",\"region\":null,\"city\":null}";
-	assert(!vpn_verify_location(nullable, strlen(nullable), "8.8.4.4", &location) &&
+	assert(!vpn_verify_location(
+		       nullable, strlen(nullable), "8.8.4.4", &location) &&
 	       !location.city[0] && !location.region[0]);
 	const char *bad = "{\"success\":true,\"ip\":\"8.8.4.4\",\"country_"
 			  "code\":\"US\",\"city\":123}";

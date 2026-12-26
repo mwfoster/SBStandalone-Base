@@ -144,17 +144,13 @@ static void event(const char *code, unsigned jiffies, unsigned elapsed)
 static void status_args(void)
 {
 	uint32_t off = 99, qty = 99;
-	assert(sb_playback_status_args(
-		1, NULL, NULL, 0, 0, &off, &qty));
+	assert(sb_playback_status_args(1, NULL, NULL, 0, 0, &off, &qty));
 	assert(off == 0 && qty == 1);
-	assert(!sb_playback_status_args(
-		2, "0", NULL, 0, 0, &off, &qty));
-	assert(sb_playback_status_args(
-		3, "2", "10", 0, 0, &off, &qty));
+	assert(!sb_playback_status_args(2, "0", NULL, 0, 0, &off, &qty));
+	assert(sb_playback_status_args(3, "2", "10", 0, 0, &off, &qty));
 	assert(off == 2 && qty == 10);
 	/* Jive's "-" offset: current song (audible, else intended). */
-	assert(sb_playback_status_args(
-		4, "-", "10", 3, 1, &off, &qty));
+	assert(sb_playback_status_args(4, "-", "10", 3, 1, &off, &qty));
 	assert(off == 3 && qty == 10);
 	assert(sb_playback_status_args(
 		4, "-", "10", 0xffffffffu, 1, &off, &qty));
@@ -162,14 +158,10 @@ static void status_args(void)
 	assert(sb_playback_status_args(
 		4, "-", "10", 0xffffffffu, 0xffffffffu, &off, &qty));
 	assert(off == 0 && qty == 10);
-	assert(!sb_playback_status_args(
-		3, "x", "10", 0, 0, &off, &qty));
-	assert(!sb_playback_status_args(
-		3, "0", "201", 0, 0, &off, &qty));
-	assert(!sb_playback_status_args(
-		3, NULL, "10", 0, 0, &off, &qty));
-	assert(!sb_playback_status_args(
-		0, NULL, NULL, 0, 0, &off, &qty));
+	assert(!sb_playback_status_args(3, "x", "10", 0, 0, &off, &qty));
+	assert(!sb_playback_status_args(3, "0", "201", 0, 0, &off, &qty));
+	assert(!sb_playback_status_args(3, NULL, "10", 0, 0, &off, &qty));
+	assert(!sb_playback_status_args(0, NULL, NULL, 0, 0, &off, &qty));
 }
 
 int main(int argc, char **argv)
@@ -253,8 +245,8 @@ int main(int argc, char **argv)
 				 "%s/%s",
 				 argv[2],
 				 (i == 0 || i == 3) ? "base.mp3"
-				 : i == 1	     ? "comments.flac"
-						     : "comments.ogg");
+				 : i == 1	    ? "comments.flac"
+						    : "comments.ogg");
 			int input = open(source, O_RDONLY);
 			assert(input >= 0);
 			unsigned char buffer[4096];
@@ -315,39 +307,57 @@ int main(int argc, char **argv)
 				      send_frame,
 				      NULL);
 	assert(playback);
-	int single_mp3=argc>3&&!strcmp(argv[3],"single-mp3");
-	if(single_mp3)assert(sb_playback_single_mp3(playback));
+	int single_mp3 = argc > 3 && !strcmp(argv[3], "single-mp3");
+	if (single_mp3)
+		assert(sb_playback_single_mp3(playback));
 	assert(fcntl(ipc[0], F_GETFD) & FD_CLOEXEC);
 	/* Production constructs before Lua registers. RESET/ACK establishes the
-	 * real registry channel without creating a resource or starting a decoder. */
+	 * real registry channel without creating a resource or starting a
+	 * decoder. */
 	assert(!owner.registrations[SB_OWNER_MUSIC]);
-	assert(sb_playback_probe_resources(playback,np_monotonic_ms()));
+	assert(sb_playback_probe_resources(playback, np_monotonic_ms()));
 	assert(!sb_playback_bridge_ready(playback));
-	uint64_t probe_until=np_monotonic_ms()+5000;
-	while(!sb_playback_bridge_ready(playback)){
-		tick();rest();assert(np_monotonic_ms()<probe_until);
+	uint64_t probe_until = np_monotonic_ms() + 5000;
+	while (!sb_playback_bridge_ready(playback)) {
+		tick();
+		rest();
+		assert(np_monotonic_ms() < probe_until);
 	}
-	assert(starts==0&&commands==0&&owner.value.current==SB_OWNER_NONE&&!owner.baseline_idle);
+	assert(starts == 0 && commands == 0 &&
+	       owner.value.current == SB_OWNER_NONE && !owner.baseline_idle);
 	assert(sb_owner_register(&owner, SB_OWNER_MUSIC, 99));
 	assert(sb_owner_register(&owner, SB_OWNER_RADIO, 77));
 	attach(1);
 	uint64_t context =
 		sb_queue_snapshot(sb_playback_queue(playback)).context;
-	if(single_mp3){
-		assert(sb_playback_load(playback,SB_Q_ADD,ids[0],0,context,np_monotonic_ms())==SB_Q_INVALID);
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[0],1,context,np_monotonic_ms())==SB_Q_INVALID);
+	if (single_mp3) {
+		assert(sb_playback_load(playback,
+					SB_Q_ADD,
+					ids[0],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_INVALID);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[0],
+					1,
+					context,
+					np_monotonic_ms()) == SB_Q_INVALID);
 		/* WP4a.5: an idle player disconnect fails loudly, then the
 		 * empty failure recovers to IDLE so a fresh attach can
 		 * re-qualify without a process restart. */
 		sb_playback_detach(playback, 1);
-		assert(sb_playback_phase(playback)==SB_PLAY_FAILED);
+		assert(sb_playback_phase(playback) == SB_PLAY_FAILED);
 		assert(!sb_playback_bridge_ready(playback));
-		uint64_t recover_until=np_monotonic_ms()+5000;
-		while(sb_playback_phase(playback)!=SB_PLAY_IDLE){
-			tick();rest();assert(np_monotonic_ms()<recover_until);
+		uint64_t recover_until = np_monotonic_ms() + 5000;
+		while (sb_playback_phase(playback) != SB_PLAY_IDLE) {
+			tick();
+			rest();
+			assert(np_monotonic_ms() < recover_until);
 		}
 		assert(sb_playback_bridge_ready(playback));
-		assert(!strcmp(sb_playback_error(playback),"player_disconnected"));
+		assert(!strcmp(sb_playback_error(playback),
+			       "player_disconnected"));
 		attach(2);
 	}
 	assert(sb_playback_load(playback,
@@ -358,18 +368,23 @@ int main(int argc, char **argv)
 				np_monotonic_ms()) == SB_Q_OK);
 	phase(SB_PLAY_ACTIVE);
 	assert(starts == 1);
-	if(single_mp3){
+	if (single_mp3) {
 		/* WP4a.6: browse strips play actions while codecs read 0,
 		 * so a mid-play switch tap never leaves Jive. Codecs stay
 		 * advertised while attached; the single-track latch only
 		 * limits each load to one MP3, never the process to one. */
-		assert(sb_playback_codecs(playback)!=0);
-		assert(!sb_playback_select(playback,0,context,np_monotonic_ms()));
+		assert(sb_playback_codecs(playback) != 0);
+		assert(!sb_playback_select(
+			playback, 0, context, np_monotonic_ms()));
 		/* A rejected candidate fails loudly WITHOUT disturbing
 		 * the playing stream: no stop frame, no new start. */
 		unsigned flac_commands = commands;
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[1],0,context,
-			np_monotonic_ms())==SB_Q_OK);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[1],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_OK);
 		uint64_t flac_until = np_monotonic_ms() + 6000;
 		while (sb_playback_phase(playback) != SB_PLAY_FAILED) {
 			tick();
@@ -377,17 +392,25 @@ int main(int argc, char **argv)
 			assert(np_monotonic_ms() < flac_until);
 		}
 		assert(!strcmp(sb_playback_error(playback),
-			"unsupported_player_codec"));
+			       "unsupported_player_codec"));
 		assert(starts == 1 && commands == flac_commands);
 		/* An explicit mid-play LOAD replaces the one live stream:
 		 * the old stream is stopped on the validated path, its
 		 * slot is retired synchronously, and the new selection
 		 * starts with ownership and fenced context intact. */
 		unsigned switch_commands = commands;
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[3],0,context,
-			np_monotonic_ms())==SB_Q_OK);
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[0],0,context,
-			np_monotonic_ms())==SB_Q_BUSY);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[3],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_OK);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[0],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_BUSY);
 		uint64_t stop_until = np_monotonic_ms() + 6000;
 		while (last_cmd != 'q') {
 			tick();
@@ -399,12 +422,13 @@ int main(int argc, char **argv)
 		assert(starts == 2);
 		assert(owner.value.current == SB_OWNER_MUSIC);
 		assert(!sb_playback_error(playback)[0]);
-		assert(sb_queue_snapshot(
-			sb_playback_queue(playback)).context == context);
+		assert(sb_queue_snapshot(sb_playback_queue(playback)).context ==
+		       context);
 		sb_slim_event switch_resp = {0};
 		switch_resp.kind = SB_SLIM_RESP;
 		switch_resp.http_status = 200;
-		assert(sb_playback_event(playback,
+		assert(sb_playback_event(
+			playback,
 			sb_playback_stream(playback)->connection_generation,
 			sb_playback_stream(playback),
 			&switch_resp,
@@ -415,66 +439,93 @@ int main(int argc, char **argv)
 		 * successor: the drain is absorbed, the firmware still
 		 * gets its post-drain reset, and the new track starts. */
 		switch_commands = commands;
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[0],0,context,
-			np_monotonic_ms())==SB_Q_OK);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[0],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_OK);
 		event("STMd", 2, 60000);
 		event("STMu", 3, 120000);
 		phase(SB_PLAY_ACTIVE);
 		assert(starts == 3);
-		assert(commands == switch_commands + 2 &&
-			last_cmd == 's');
+		assert(commands == switch_commands + 2 && last_cmd == 's');
 		assert(!sb_playback_error(playback)[0]);
-		assert(sb_queue_snapshot(
-			sb_playback_queue(playback)).context == context);
-		assert(sb_playback_event(playback,
+		assert(sb_queue_snapshot(sb_playback_queue(playback)).context ==
+		       context);
+		assert(sb_playback_event(
+			playback,
 			sb_playback_stream(playback)->connection_generation,
 			sb_playback_stream(playback),
 			&switch_resp,
 			np_monotonic_ms()));
 		event("STMs", 4, 0);
 		assert(!strcmp(np_current(np)->track.title, "Track 0"));
-		assert(sb_playback_control(playback,'q',context,np_monotonic_ms()));
+		assert(sb_playback_control(
+			playback, 'q', context, np_monotonic_ms()));
 		settle();
-		assert(starts==3);
+		assert(starts == 3);
 		/* WP4a.6: the single-track latch covers one live stream, not
 		 * the process. After user stop + adapter release proof, a
 		 * fresh selection must load and start on the same SlimProto
 		 * connection (hardware never reconnects between tracks). */
-		assert(sb_playback_idle_proof(playback,99,2,owner.value.generation,
-			np_monotonic_ms(),1,1,1));
+		assert(sb_playback_idle_proof(playback,
+					      99,
+					      2,
+					      owner.value.generation,
+					      np_monotonic_ms(),
+					      1,
+					      1,
+					      1));
 		settle();
-		assert(sb_playback_phase(playback)==SB_PLAY_IDLE);
-		assert(sb_playback_codecs(playback)!=0);
-		assert(owner.value.current==SB_OWNER_NONE&&owner.baseline_idle);
+		assert(sb_playback_phase(playback) == SB_PLAY_IDLE);
+		assert(sb_playback_codecs(playback) != 0);
+		assert(owner.value.current == SB_OWNER_NONE &&
+		       owner.baseline_idle);
 		/* WP4a.6: a clean release retires the stream without
 		 * latching a failure, and stays transparent to
 		 * already-rendered UI: the fenced context must NOT rotate
 		 * (only takeovers rotate it). */
 		assert(!sb_playback_error(playback)[0]);
-		assert(sb_queue_snapshot(
-			sb_playback_queue(playback)).context == context);
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[0],0,context,
-			np_monotonic_ms())==SB_Q_OK);
+		assert(sb_queue_snapshot(sb_playback_queue(playback)).context ==
+		       context);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[0],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_OK);
 		phase(SB_PLAY_ACTIVE);
-		assert(starts==4);
-		assert(sb_playback_control(playback,'q',context,np_monotonic_ms()));
+		assert(starts == 4);
+		assert(sb_playback_control(
+			playback, 'q', context, np_monotonic_ms()));
 		settle();
-		assert(sb_playback_idle_proof(playback,99,2,owner.value.generation,
-			np_monotonic_ms(),1,1,1));
+		assert(sb_playback_idle_proof(playback,
+					      99,
+					      2,
+					      owner.value.generation,
+					      np_monotonic_ms(),
+					      1,
+					      1,
+					      1));
 		settle();
-		assert(sb_playback_phase(playback)==SB_PLAY_IDLE);
+		assert(sb_playback_phase(playback) == SB_PLAY_IDLE);
 		/* Takeover of an open load still rotates the fenced context
 		 * and fails loudly. */
-		assert(sb_playback_load(playback,SB_Q_LOAD,ids[0],0,context,
-			np_monotonic_ms())==SB_Q_OK);
+		assert(sb_playback_load(playback,
+					SB_Q_LOAD,
+					ids[0],
+					0,
+					context,
+					np_monotonic_ms()) == SB_Q_OK);
 		owner.value.current = SB_OWNER_RADIO;
 		settle();
 		assert(!strcmp(sb_playback_error(playback),
-			"physical_owner_changed"));
-		assert(sb_queue_snapshot(
-			sb_playback_queue(playback)).context == context + 1);
+			       "physical_owner_changed"));
+		assert(sb_queue_snapshot(sb_playback_queue(playback)).context ==
+		       context + 1);
 		settle();
-		assert(sb_playback_phase(playback)==SB_PLAY_IDLE);
+		assert(sb_playback_phase(playback) == SB_PLAY_IDLE);
 		/* WP4a.5 Gate F: a teardown RESET whose send timestamp lands
 		 * after the tick's now (same-millisecond straddle) must not
 		 * trip the 15s ACK timeout via unsigned underflow. Device
@@ -582,9 +633,11 @@ int main(int argc, char **argv)
 	 * idle path above. */
 	phase(SB_PLAY_ACTIVE);
 	assert(starts == 2);
-	assert(!sb_playback_event(
-		playback, 99, sb_playback_stream(playback), &response,
-		np_monotonic_ms()));
+	assert(!sb_playback_event(playback,
+				  99,
+				  sb_playback_stream(playback),
+				  &response,
+				  np_monotonic_ms()));
 	assert(!sb_playback_event(
 		playback, 1, &old, &response, np_monotonic_ms()));
 	assert(sb_playback_event(playback,
@@ -726,14 +779,17 @@ int main(int argc, char **argv)
 	}
 	event("STMo", 8, 0);
 	assert(np_current(np)->state == NP_BUFFERING);
-    /* Production bridge cleanup cannot skip private RESET acknowledgement. */
-    assert(!sb_playback_bridge_ready(playback));
-    assert(sb_playback_bridge_begin(playback,np_monotonic_ms()));
-    assert(!sb_playback_bridge_ready(playback));
-    assert(!sb_playback_bridge_proof(playback,99,1,owner.value.generation,np_monotonic_ms()));
-    settle();
-    assert(sb_playback_bridge_ready(playback));
-    assert(owner.value.current==SB_OWNER_MUSIC); /* resource cleanup is not decoder proof */
+	/* Production bridge cleanup cannot skip private RESET acknowledgement.
+	 */
+	assert(!sb_playback_bridge_ready(playback));
+	assert(sb_playback_bridge_begin(playback, np_monotonic_ms()));
+	assert(!sb_playback_bridge_ready(playback));
+	assert(!sb_playback_bridge_proof(
+		playback, 99, 1, owner.value.generation, np_monotonic_ms()));
+	settle();
+	assert(sb_playback_bridge_ready(playback));
+	assert(owner.value.current ==
+	       SB_OWNER_MUSIC); /* resource cleanup is not decoder proof */
 	sb_playback_media_removed(playback, &medium);
 	settle();
 	assert(!sb_queue_at(sb_playback_queue(playback), 0)->available);

@@ -138,20 +138,29 @@ static int read_first_line(const char *name, char *out, size_t size)
 	FILE *f;
 	size_t length = 0;
 	int ch;
-	if (size < 2) return -1;
+	if (size < 2)
+		return -1;
 	path(p, sizeof p, name);
 	f = fopen(p, "r");
-	if (!f) return -1;
+	if (!f)
+		return -1;
 	while ((ch = fgetc(f)) != EOF && ch != '\n') {
 		if (!ch || length + 1 >= size) {
-			fclose(f); out[0] = 0; return -1;
+			fclose(f);
+			out[0] = 0;
+			return -1;
 		}
 		out[length++] = (char)ch;
 	}
-	if (ferror(f)) { fclose(f); out[0] = 0; return -1; }
+	if (ferror(f)) {
+		fclose(f);
+		out[0] = 0;
+		return -1;
+	}
 	fclose(f);
 	out[length] = 0;
-	while (length && strchr("\r\n \t", out[length-1])) out[--length] = 0;
+	while (length && strchr("\r\n \t", out[length - 1]))
+		out[--length] = 0;
 	return 0;
 }
 
@@ -660,7 +669,8 @@ static void collect(info_t *i)
 		snprintf(i->arch, sizeof i->arch, "%.63s", b);
 	if (!read_text("/proc/sys/kernel/osrelease", b, sizeof b))
 		snprintf(i->kernel, sizeof i->kernel, "%.127s", b);
-	read_first_line("/etc/squeezeos.version", i->firmware, sizeof i->firmware);
+	read_first_line(
+		"/etc/squeezeos.version", i->firmware, sizeof i->firmware);
 	if ((nl = strpbrk(i->firmware, "\r\n")))
 		*nl = 0;
 	mounts(i);
@@ -704,7 +714,8 @@ static int volume_named(const info_t *i, int id, const char *name)
 		size_t length = end ? (size_t)(end - p) : strlen(p);
 		if (length == strlen(token) && !memcmp(p, token, length))
 			return 1;
-		if (!end) break;
+		if (!end)
+			break;
 		p = end + 1;
 	}
 	return 0;
@@ -771,7 +782,8 @@ static int compatible(const info_t *i, char *r, size_t n)
 	if (((!strcmp(i->firmware, "7.7.2 r9663") ||
 	      !strcmp(i->firmware, "7.7.3 r16676")) &&
 	     !layout77x && !primary773) ||
-	    (!strcmp(i->firmware, "9.0.1 r17084") && !layout901 && !layout77x)) {
+	    (!strcmp(i->firmware, "9.0.1 r17084") && !layout901 &&
+	     !layout77x)) {
 		snprintf(r, n, "missing_production_volume");
 		return 0;
 	}
@@ -793,12 +805,12 @@ static int compatible(const info_t *i, char *r, size_t n)
 		return 0;
 	}
 	{
-        layout_t layout;
-        if (!layout_validate(&layout)) {
-            snprintf(r, n, "%s", layout.reason);
-            return 0;
-        }
-    }
+		layout_t layout;
+		if (!layout_validate(&layout)) {
+			snprintf(r, n, "%s", layout.reason);
+			return 0;
+		}
+	}
 	if (target < 0 ||
 	    (!i->sbdata_present && i->avail_pebs < target + RESERVE_LEBS)) {
 		snprintf(r, n, "insufficient_capacity_with_reserve");
@@ -1259,7 +1271,9 @@ int main(int argc, char **argv)
 	if (argc != 2) {
 		fprintf(stderr,
 			"usage: sb-storage-helper "
-			"--version|validate-layout|validate-target|validate-controller-node|validate-target-node|info|check|storage-status|prepare|install|verify|"
+			"--version|validate-layout|validate-target|validate-"
+			"controller-node|validate-target-node|info|check|"
+			"storage-status|prepare|install|verify|"
 			"verify-module FILE|verify-sbdata-image "
 			"FILE|inspect-superblock FILE|expand\n");
 		return 64;

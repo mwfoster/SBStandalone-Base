@@ -193,7 +193,8 @@ static int mounted_sbdata(void)
 		if (sscanf(line, "%127s %255s %31s", dev, mnt, type) == 3 &&
 		    !strcmp(mnt, "/mnt/sbdata") &&
 		    (!strcmp(type, "sbubifs") || !strcmp(type, "ubifs")) &&
-		    (!strcmp(dev, "ubi0:sbdata") || !strcmp(dev, "/dev/ubi0_5"))) {
+		    (!strcmp(dev, "ubi0:sbdata") ||
+		     !strcmp(dev, "/dev/ubi0_5"))) {
 			fclose(f);
 			return 1;
 		}
@@ -410,8 +411,14 @@ static int parse_items(char *json, RepoApplet *items, int *count)
 		copy_json(o, "changes", i->changes, sizeof i->changes);
 		copy_json(o, "creator", i->creator, sizeof i->creator);
 		copy_json(o, "email", i->email, sizeof i->email);
-		copy_json(o,"max_target_version",i->max_target_version,sizeof i->max_target_version);
-		copy_json(o,"source_kind",i->source_kind,sizeof i->source_kind);
+		copy_json(o,
+			  "max_target_version",
+			  i->max_target_version,
+			  sizeof i->max_target_version);
+		copy_json(o,
+			  "source_kind",
+			  i->source_kind,
+			  sizeof i->source_kind);
 		if (!i->name[0])
 			return -1;
 		c++;
@@ -463,7 +470,11 @@ static void write_item(FILE *f, const RepoApplet *i)
 			   "desc",
 			   "changes",
 			   "creator",
-			   "email", "max_target_version", "repository_id", "source_label", "source_kind"};
+			   "email",
+			   "max_target_version",
+			   "repository_id",
+			   "source_label",
+			   "source_kind"};
 	const char *v[] = {i->name,
 			   i->title,
 			   i->version,
@@ -474,14 +485,21 @@ static void write_item(FILE *f, const RepoApplet *i)
 			   i->desc,
 			   i->changes,
 			   i->creator,
-			   i->email, i->max_target_version, i->repository_id, i->source_label, i->source_kind};
+			   i->email,
+			   i->max_target_version,
+			   i->repository_id,
+			   i->source_label,
+			   i->source_kind};
 	fputs("    {\n", f);
 	for (int x = 0; x < 15; x++) {
 		fprintf(f, "      \"%s\": ", k[x]);
 		js(f, v[x]);
 		fprintf(f, "%s\n", x == 14 ? "" : ",");
 	}
-	fprintf(f,",\"conflict\":%s,\"blocked\":%s}",i->conflict?"true":"false",i->blocked?"true":"false");
+	fprintf(f,
+		",\"conflict\":%s,\"blocked\":%s}",
+		i->conflict ? "true" : "false",
+		i->blocked ? "true" : "false");
 }
 
 /**
@@ -524,15 +542,23 @@ typedef struct {
 	int pinned;
 } CatalogEntry;
 
-static const char *release_fields[] = {
-	"name", "title", "version", "target", "min_target_version", "url",
-	"sha", "desc", "changes", "creator", "email"
-};
+static const char *release_fields[] = {"name",
+				       "title",
+				       "version",
+				       "target",
+				       "min_target_version",
+				       "url",
+				       "sha",
+				       "desc",
+				       "changes",
+				       "creator",
+				       "email"};
 
 /** Return a release field index, or -1 for a local-only extension field. */
 static int release_field(const char *name)
 {
-	for (unsigned i = 0; i < sizeof release_fields / sizeof *release_fields; i++)
+	for (unsigned i = 0; i < sizeof release_fields / sizeof *release_fields;
+	     i++)
 		if (!strcmp(name, release_fields[i]))
 			return (int)i;
 	return -1;
@@ -607,8 +633,10 @@ static int catalog_array(struct mg_str json, struct mg_str *array)
 }
 
 /** Parse bounded entries; remote fields must be known, untruncated strings. */
-static int catalog_entries(struct mg_str array, CatalogEntry *entries,
-			   int *count, int remote)
+static int catalog_entries(struct mg_str array,
+			   CatalogEntry *entries,
+			   int *count,
+			   int remote)
 {
 	struct mg_str object, key, value;
 	size_t position = 0;
@@ -616,20 +644,36 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 
 	while ((position = mg_json_next(array, position, NULL, &object))) {
 		RepoApplet item = {0};
-		char *fields[] = {item.name, item.title, item.version, item.target,
-			item.min_target_version, item.url, item.sha, item.desc,
-			item.changes, item.creator, item.email};
-		size_t sizes[] = {sizeof item.name, sizeof item.title,
-			sizeof item.version, sizeof item.target,
-			sizeof item.min_target_version, sizeof item.url,
-			sizeof item.sha, sizeof item.desc, sizeof item.changes,
-			sizeof item.creator, sizeof item.email};
+		char *fields[] = {item.name,
+				  item.title,
+				  item.version,
+				  item.target,
+				  item.min_target_version,
+				  item.url,
+				  item.sha,
+				  item.desc,
+				  item.changes,
+				  item.creator,
+				  item.email};
+		size_t sizes[] = {sizeof item.name,
+				  sizeof item.title,
+				  sizeof item.version,
+				  sizeof item.target,
+				  sizeof item.min_target_version,
+				  sizeof item.url,
+				  sizeof item.sha,
+				  sizeof item.desc,
+				  sizeof item.changes,
+				  sizeof item.creator,
+				  sizeof item.email};
 		unsigned seen = 0;
 		size_t field_position = 0;
 
-		if (total == REPO_MAX_APPLETS || !object.len || object.buf[0] != '{')
+		if (total == REPO_MAX_APPLETS || !object.len ||
+		    object.buf[0] != '{')
 			return -1;
-		while ((field_position = mg_json_next(object, field_position, &key, &value))) {
+		while ((field_position = mg_json_next(
+				object, field_position, &key, &value))) {
 			char *name = mg_json_get_str(key, "$");
 			int field = name ? release_field(name) : -1;
 			free(name);
@@ -639,7 +683,8 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 				continue;
 			}
 			char *text = mg_json_get_str(value, "$");
-			if (!text || catalog_string_nul(value) || strlen(text) >= sizes[field] ||
+			if (!text || catalog_string_nul(value) ||
+			    strlen(text) >= sizes[field] ||
 			    (seen & (1u << field))) {
 				free(text);
 				return -1;
@@ -648,18 +693,23 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 			strcpy(fields[field], text);
 			free(text);
 		}
-		if (!safe_name(item.name) || !item.target[0] || !safe_version(item.version) ||
+		if (!safe_name(item.name) || !item.target[0] ||
+		    !safe_version(item.version) ||
 		    (remote && (repo_validate_metadata(&item, 1, NULL, 0) ||
-				 repo_is_local_url(item.url))))
+				repo_is_local_url(item.url))))
 			return -1;
 		if (remote) {
-			for (const unsigned char *p = (unsigned char *)item.url; *p; p++)
+			for (const unsigned char *p = (unsigned char *)item.url;
+			     *p;
+			     p++)
 				if (*p <= 32 || *p == 127)
 					return -1;
 			const char *authority = strstr(item.url, "://") + 3;
 			if (!*authority || strchr("/?#", *authority))
 				return -1;
-			for (const char *p = authority; *p && !strchr("/?#", *p); p++)
+			for (const char *p = authority;
+			     *p && !strchr("/?#", *p);
+			     p++)
 				if (*p == '@')
 					return -1;
 		}
@@ -681,7 +731,8 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 	return 0;
 }
 
-/** Compare dotted numeric releases without integer overflow; -2 means custom. */
+/** Compare dotted numeric releases without integer overflow; -2 means custom.
+ */
 static int release_compare(const char *a, const char *b)
 {
 	if (!isdigit((unsigned char)*a) || !isdigit((unsigned char)*b))
@@ -696,10 +747,14 @@ static int release_compare(const char *a, const char *b)
 			return -2;
 	while (*a || *b) {
 		const char *ae = a, *be = b;
-		while (isdigit((unsigned char)*ae)) ae++;
-		while (isdigit((unsigned char)*be)) be++;
-		while (a < ae && *a == '0') a++;
-		while (b < be && *b == '0') b++;
+		while (isdigit((unsigned char)*ae))
+			ae++;
+		while (isdigit((unsigned char)*be))
+			be++;
+		while (a < ae && *a == '0')
+			a++;
+		while (b < be && *b == '0')
+			b++;
 		if (ae - a != be - b)
 			return ae - a > be - b ? 1 : -1;
 		int order = memcmp(a, b, (size_t)(ae - a));
@@ -723,8 +778,10 @@ static int catalog_append(char *out, size_t *used, struct mg_str text)
 }
 
 /** Replace release fields while retaining unknown local per-applet settings. */
-static int catalog_replace(char *out, size_t *used,
-			   struct mg_str local, struct mg_str remote)
+static int catalog_replace(char *out,
+			   size_t *used,
+			   struct mg_str local,
+			   struct mg_str remote)
 {
 	struct mg_str key, value;
 	size_t position = 0;
@@ -745,7 +802,8 @@ static int catalog_replace(char *out, size_t *used,
 	return catalog_append(out, used, mg_str("}"));
 }
 
-/** Atomically commit a changed catalog, preserving mode and closing on errors. */
+/** Atomically commit a changed catalog, preserving mode and closing on errors.
+ */
 static int catalog_commit(const char *data, size_t length)
 {
 	char path[600];
@@ -762,7 +820,8 @@ static int catalog_commit(const char *data, size_t length)
 		unlink(path);
 		return -1;
 	}
-	if (fwrite(data, 1, length, stream) != length || fflush(stream) || fsync(fd))
+	if (fwrite(data, 1, length, stream) != length || fflush(stream) ||
+	    fsync(fd))
 		failed = 1;
 	if (fclose(stream))
 		failed = 1;
@@ -786,12 +845,16 @@ static int catalog_commit(const char *data, size_t length)
  * @param error_size Capacity of error.
  * @return Zero on success (including no change); -1 leaves the catalog intact.
  */
-int repo_merge_catalog(const char *json, size_t length, int *changed,
-		       char *error, size_t error_size)
+int repo_merge_catalog(const char *json,
+		       size_t length,
+		       int *changed,
+		       char *error,
+		       size_t error_size)
 {
 	struct mg_str remote_array, local_array;
 	CatalogEntry *entries = calloc(REPO_MAX_APPLETS * 2, sizeof *entries);
-	CatalogEntry *upstream = entries, *local = entries ? entries + REPO_MAX_APPLETS : NULL;
+	CatalogEntry *upstream = entries,
+		     *local = entries ? entries + REPO_MAX_APPLETS : NULL;
 	char *original = NULL, *out = NULL;
 	size_t original_size, used = 0, array_start;
 	int remote_count, local_count, changes = 0, lock = -1, rc = -1;
@@ -800,7 +863,8 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 	*changed = 0;
 	if (!entries || !json || length > 16384 ||
 	    catalog_array(mg_str_n(json, length), &remote_array) ||
-	    catalog_entries(remote_array, upstream, &remote_count, 1) || !remote_count)
+	    catalog_entries(remote_array, upstream, &remote_count, 1) ||
+	    !remote_count)
 		goto done;
 	lock = lock_config();
 	if (lock < 0)
@@ -811,7 +875,10 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 	    catalog_entries(local_array, local, &local_count, 0) ||
 	    !(out = malloc(65536)))
 		goto done;
-	if (catalog_append(out, &used, mg_str_n(original, (size_t)(local_array.buf - original))) ||
+	if (catalog_append(
+		    out,
+		    &used,
+		    mg_str_n(original, (size_t)(local_array.buf - original))) ||
 	    catalog_append(out, &used, mg_str("[")))
 		goto done;
 	array_start = used;
@@ -826,8 +893,12 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 		if (match >= 0)
 			consumed |= 1u << match;
 		if (match >= 0 && !local[i].pinned &&
-		    release_compare(upstream[match].version, local[i].version) == 1) {
-			if (catalog_replace(out, &used, local[i].object, upstream[match].object))
+		    release_compare(upstream[match].version,
+				    local[i].version) == 1) {
+			if (catalog_replace(out,
+					    &used,
+					    local[i].object,
+					    upstream[match].object))
 				goto done;
 			changes++;
 		} else if (catalog_append(out, &used, local[i].object))
@@ -846,15 +917,21 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 	/* sbbase's installer response is bounded at 16 KiB. */
 	if (used - array_start > 15000 ||
 	    catalog_append(out, &used, mg_str("]")) ||
-	    catalog_append(out, &used, mg_str_n(local_array.buf + local_array.len,
-		original_size - (size_t)(local_array.buf + local_array.len - original))) ||
+	    catalog_append(out,
+			   &used,
+			   mg_str_n(local_array.buf + local_array.len,
+				    original_size - (size_t)(local_array.buf +
+							     local_array.len -
+							     original))) ||
 	    (changes && catalog_commit(out, used)))
 		goto done;
 	*changed = changes;
 	rc = 0;
 done:
 	if (rc)
-		err(error, error_size, "Catalog validation, capacity or storage failure");
+		err(error,
+		    error_size,
+		    "Catalog validation, capacity or storage failure");
 	if (lock >= 0)
 		unlock_config(lock);
 	free(entries);
@@ -901,7 +978,7 @@ static int save_all(char *original, RepoApplet *items, int count)
 #ifndef _WIN32
 		  || fsync(fileno(f))
 #endif
-		  ;
+		;
 	if (fclose(f) || bad) {
 		unlink(tmp);
 		return -1;
@@ -1635,7 +1712,7 @@ name, but recover empty or syntactically invalid form values from the package.
 void repo_notify_catalog(void)
 {
 	const char *e = getenv("SBBASE_PID_FILE");
-	const char *names[] = { "sbbase", "sbbase-network" };
+	const char *names[] = {"sbbase", "sbbase-network"};
 	int explicit_path = e && *e;
 	for (size_t i = 0; i < (explicit_path ? 1u : 2u); i++) {
 		char path[512], extra;
@@ -1643,7 +1720,11 @@ void repo_notify_catalog(void)
 		if (explicit_path)
 			snprintf(path, sizeof path, "%s", e);
 		else
-			snprintf(path, sizeof path, "%s/%s.pid", sb_run_dir(), names[i]);
+			snprintf(path,
+				 sizeof path,
+				 "%s/%s.pid",
+				 sb_run_dir(),
+				 names[i]);
 		FILE *f = fopen(path, "r");
 		if (!f)
 			continue;
@@ -1653,15 +1734,17 @@ void repo_notify_catalog(void)
 			continue;
 #ifndef _WIN32
 		if (!explicit_path) {
-			/* PID files can survive a backend exit. Check the first argv
-			 * entry before signalling, rather than trusting a reused PID.
-			 * The explicit override retains its caller-selected semantics. */
+			/* PID files can survive a backend exit. Check the first
+			 * argv entry before signalling, rather than trusting a
+			 * reused PID. The explicit override retains its
+			 * caller-selected semantics. */
 			char command[1024];
 			snprintf(path, sizeof path, "/proc/%ld/cmdline", pid);
 			f = fopen(path, "rb");
 			if (!f)
 				continue;
-			size_t length = fread(command, 1, sizeof command - 1, f);
+			size_t length =
+				fread(command, 1, sizeof command - 1, f);
 			fclose(f);
 			command[length] = '\0';
 			const char *name = strrchr(command, '/');
@@ -1676,7 +1759,28 @@ void repo_notify_catalog(void)
 	}
 }
 
-int repo_read_applets(RepoApplet *items,int *count){size_t length;char *text=read_file(repo_config_path(),&length);if(!text)return -1;int result=parse_items(text,items,count);free(text);return result;}
-void repo_write_applet(FILE *file,const RepoApplet *item){write_item(file,item);}
-int repo_catalog_lock(void){return lock_config();}
-void repo_catalog_unlock(int fd){unlock_config(fd);}
+int repo_read_applets(RepoApplet *items, int *count)
+{
+	size_t length;
+	char *text = read_file(repo_config_path(), &length);
+	if (!text)
+		return -1;
+	int result = parse_items(text, items, count);
+	free(text);
+	return result;
+}
+
+void repo_write_applet(FILE *file, const RepoApplet *item)
+{
+	write_item(file, item);
+}
+
+int repo_catalog_lock(void)
+{
+	return lock_config();
+}
+
+void repo_catalog_unlock(int fd)
+{
+	unlock_config(fd);
+}

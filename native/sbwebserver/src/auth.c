@@ -26,7 +26,7 @@ typedef struct {
 	time_t expires;
 	unsigned long serial;
 	int remembered;
- int secure;
+	int secure;
 } Session;
 
 typedef struct {
@@ -42,7 +42,7 @@ static struct {
 	char pin[7];
 	time_t pin_expires;
 	unsigned pin_attempts;
- int pin_secure;
+	int pin_secure;
 	time_t global_window, global_cooldown;
 	unsigned global_failures;
 	unsigned long serial;
@@ -161,10 +161,20 @@ static int hexval(char c)
 
 #include "auth_store.inc"
 
-static void session_cookie(struct mg_connection *c,char *out,size_t size,const char *token,int remembered)
+static void session_cookie(struct mg_connection *c,
+			   char *out,
+			   size_t size,
+			   const char *token,
+			   int remembered)
 {
- snprintf(out,size,"Set-Cookie: %s=%s; Max-Age=%d; Path=/; HttpOnly; SameSite=Strict%s\r\n",
-          c->is_tls?"__Host-sb_secure":"sb_session",token,remembered?REMEMBER_COOKIE_LIFE:SESSION_LIFE,c->is_tls?"; Secure":"");
+	snprintf(out,
+		 size,
+		 "Set-Cookie: %s=%s; Max-Age=%d; Path=/; HttpOnly; "
+		 "SameSite=Strict%s\r\n",
+		 c->is_tls ? "__Host-sb_secure" : "sb_session",
+		 token,
+		 remembered ? REMEMBER_COOKIE_LIFE : SESSION_LIFE,
+		 c->is_tls ? "; Secure" : "");
 }
 
 /**
@@ -173,7 +183,9 @@ static void session_cookie(struct mg_connection *c,char *out,size_t size,const c
  * @param out Destination buffer for the result.
  * @return Zero on success; otherwise a nonzero status or error code.
  */
-static int cookie_token(struct mg_connection *c, struct mg_http_message *m, unsigned char out[32])
+static int cookie_token(struct mg_connection *c,
+			struct mg_http_message *m,
+			unsigned char out[32])
 {
 	struct mg_str *h = mg_http_get_header(m, "Cookie");
 	if (!h)
@@ -185,8 +197,11 @@ static int cookie_token(struct mg_connection *c, struct mg_http_message *m, unsi
 		const char *k = p;
 		while (p < end && *p != '=' && *p != ';')
 			p++;
-		if (p < end && *p == '=' && (size_t)(p - k) == (c->is_tls?16u:10u) &&
-		    !memcmp(k, c->is_tls?"__Host-sb_secure":"sb_session", c->is_tls?16:10)) {
+		if (p < end && *p == '=' &&
+		    (size_t)(p - k) == (c->is_tls ? 16u : 10u) &&
+		    !memcmp(k,
+			    c->is_tls ? "__Host-sb_secure" : "sb_session",
+			    c->is_tls ? 16 : 10)) {
 			p++;
 			if (end - p < 64)
 				return 0;
@@ -211,7 +226,9 @@ static int cookie_token(struct mg_connection *c, struct mg_http_message *m, unsi
  * @param expires Object referenced by expires.
  * @return Zero on success; otherwise a nonzero status or error code.
  */
-int auth_session_ok(struct mg_connection *c, struct mg_http_message *m, time_t *expires)
+int auth_session_ok(struct mg_connection *c,
+		    struct mg_http_message *m,
+		    time_t *expires)
 {
 	unsigned char raw[32], hash[32];
 	time_t now = time(NULL);
@@ -220,7 +237,8 @@ int auth_session_ok(struct mg_connection *c, struct mg_http_message *m, time_t *
 	hash_token(raw, hash);
 	for (int i = 0; i < SESSION_MAX; i++)
 		if ((A.sessions[i].remembered || A.sessions[i].expires > now) &&
-		    A.sessions[i].secure == !!c->is_tls && constant_eq(hash, A.sessions[i].hash, 32)) {
+		    A.sessions[i].secure == !!c->is_tls &&
+		    constant_eq(hash, A.sessions[i].hash, 32)) {
 			if (expires)
 				*expires = A.sessions[i].expires;
 			memset(raw, 0, sizeof raw);
@@ -242,14 +260,19 @@ static int clear_current(struct mg_connection *c, struct mg_http_message *m)
 	if (!cookie_token(c, m, raw))
 		return 1;
 	hash_token(raw, hash);
-	Session before[SESSION_MAX];memcpy(before,A.sessions,sizeof before);int persistent=0;
+	Session before[SESSION_MAX];
+	memcpy(before, A.sessions, sizeof before);
+	int persistent = 0;
 	for (int i = 0; i < SESSION_MAX; i++)
-		if (A.sessions[i].secure == !!c->is_tls && constant_eq(hash, A.sessions[i].hash, 32)) {
-			persistent|=A.sessions[i].remembered;
+		if (A.sessions[i].secure == !!c->is_tls &&
+		    constant_eq(hash, A.sessions[i].hash, 32)) {
+			persistent |= A.sessions[i].remembered;
 			memset(&A.sessions[i], 0, sizeof A.sessions[i]);
 		}
-	int ok=!persistent||save_sessions();if(!ok)memcpy(A.sessions,before,sizeof before);
-	memset(before,0,sizeof before);
+	int ok = !persistent || save_sessions();
+	if (!ok)
+		memcpy(A.sessions, before, sizeof before);
+	memset(before, 0, sizeof before);
 	memset(raw, 0, sizeof raw);
 	memset(hash, 0, sizeof hash);
 	return ok;
@@ -260,12 +283,20 @@ static int clear_current(struct mg_connection *c, struct mg_http_message *m)
  */
 int auth_revoke_all(void)
 {
-	Session before[SESSION_MAX];memcpy(before,A.sessions,sizeof before);
+	Session before[SESSION_MAX];
+	memcpy(before, A.sessions, sizeof before);
 	memset(A.sessions, 0, sizeof A.sessions);
-	/* Persist an empty set even after an unreadable/corrupt previous store. */
-	int persistent=0;for(int i=0;i<SESSION_MAX;i++)persistent|=before[i].remembered;
-	if((persistent||remembered_store_present)&&!save_sessions()){memcpy(A.sessions,before,sizeof before);memset(before,0,sizeof before);return 0;}
-	memset(before,0,sizeof before);
+	/* Persist an empty set even after an unreadable/corrupt previous store.
+	 */
+	int persistent = 0;
+	for (int i = 0; i < SESSION_MAX; i++)
+		persistent |= before[i].remembered;
+	if ((persistent || remembered_store_present) && !save_sessions()) {
+		memcpy(A.sessions, before, sizeof before);
+		memset(before, 0, sizeof before);
+		return 0;
+	}
+	memset(before, 0, sizeof before);
 	A.pin[0] = 0;
 	A.pin_expires = 0;
 	A.pin_attempts = 0;
@@ -319,8 +350,11 @@ int auth_origin_ok(struct mg_connection *c, struct mg_http_message *m)
 	if (!h || o->len > 300 || h->len > 200)
 		return 0;
 	p = memmem(o->buf, o->len, "://", 3);
-	return p && (size_t)(p-o->buf)==(c->is_tls?5u:4u) &&
- !memcmp(o->buf,c->is_tls?"https":"http",c->is_tls?5:4) && (size_t)(o->buf + o->len - (p + 3)) == h->len &&
+	return p && (size_t)(p - o->buf) == (c->is_tls ? 5u : 4u) &&
+	       !memcmp(o->buf,
+		       c->is_tls ? "https" : "http",
+		       c->is_tls ? 5 : 4) &&
+	       (size_t)(o->buf + o->len - (p + 3)) == h->len &&
 	       !memcmp(p + 3, h->buf, h->len);
 }
 
@@ -423,8 +457,8 @@ static int issue_pin(char out[7], int secure)
 		if (secure_random(&v, sizeof v))
 			return -1;
 	} while (v >= limit);
-	A.pin_secure=secure;
- snprintf(A.pin, sizeof A.pin, "%06u", v % 1000000u);
+	A.pin_secure = secure;
+	snprintf(A.pin, sizeof A.pin, "%06u", v % 1000000u);
 	A.pin_expires = time(NULL) + PIN_LIFE;
 	A.pin_attempts = 0;
 	snprintf(out, 7, "%s", A.pin);
@@ -445,10 +479,17 @@ internal(struct mg_connection *c, struct mg_http_message *m, int allowed)
 		failure(c, 403, "Internal authentication failed");
 		return;
 	}
-	if ((eq(m->uri, "/api/internal/web-access/start") || eq(m->uri,"/api/internal/web-access/secure-start")) &&
+	if ((eq(m->uri, "/api/internal/web-access/start") ||
+	     eq(m->uri, "/api/internal/web-access/secure-start")) &&
 	    eq(m->method, "POST")) {
-		if (eq(m->uri,"/api/internal/web-access/secure-start")&&!portal_https_port()){failure(c,503,"Secure portal is unavailable");return;}
-		if (issue_pin(pin,eq(m->uri,"/api/internal/web-access/secure-start"))) {
+		if (eq(m->uri, "/api/internal/web-access/secure-start") &&
+		    !portal_https_port()) {
+			failure(c, 503, "Secure portal is unavailable");
+			return;
+		}
+		if (issue_pin(pin,
+			      eq(m->uri,
+				 "/api/internal/web-access/secure-start"))) {
 			failure(c, 503, "Secure random source unavailable");
 			return;
 		}
@@ -456,7 +497,8 @@ internal(struct mg_connection *c, struct mg_http_message *m, int allowed)
 			 sizeof b,
 			 "{\"pin\":\"%s\",\"expiresIn\":%d,\"https_port\":%d}",
 			 pin,
-			 PIN_LIFE,portal_https_port());
+			 PIN_LIFE,
+			 portal_https_port());
 		json(c, 200, b, NULL);
 		memset(pin, 0, sizeof pin);
 		return;
@@ -470,7 +512,13 @@ internal(struct mg_connection *c, struct mg_http_message *m, int allowed)
 	}
 	if (eq(m->uri, "/api/internal/web-access/revoke-all") &&
 	    eq(m->method, "POST")) {
-		if(!auth_revoke_all()){failure(c,503,"Could not revoke remembered browsers; try again");return;}
+		if (!auth_revoke_all()) {
+			failure(c,
+				503,
+				"Could not revoke remembered browsers; try "
+				"again");
+			return;
+		}
 		json(c, 200, "{\"ok\":true}", NULL);
 		return;
 	}
@@ -488,10 +536,12 @@ static void pair(struct mg_connection *c, struct mg_http_message *m)
 	unsigned char raw[32], hash[32];
 	char hex[65], cookie[300], body[100];
 	time_t now = time(NULL);
-	bool remember=false;
-	mg_json_get_bool(m->body,"$.remember",&remember);
- /* HTTPS sessions are currently memory-only; never persist them in the legacy HTTP token store. */
- if(c->is_tls)remember=false;
+	bool remember = false;
+	mg_json_get_bool(m->body, "$.remember", &remember);
+	/* HTTPS sessions are currently memory-only; never persist them in the
+	 * legacy HTTP token store. */
+	if (c->is_tls)
+		remember = false;
 	if (!eq(m->method, "POST")) {
 		failure(c, 405, "Method not allowed");
 		return;
@@ -512,7 +562,8 @@ static void pair(struct mg_connection *c, struct mg_http_message *m)
 	int valid = pin && strlen(pin) == 6;
 	for (int i = 0; valid && i < 6; i++)
 		valid = isdigit((unsigned char)pin[i]);
-	if (!valid || A.pin_secure != !!c->is_tls || !auth_pairing_protected() ||
+	if (!valid || A.pin_secure != !!c->is_tls ||
+	    !auth_pairing_protected() ||
 	    !constant_eq((unsigned char *)pin, (unsigned char *)A.pin, 6)) {
 		free(pin);
 		record_failure(c);
@@ -540,28 +591,37 @@ static void pair(struct mg_connection *c, struct mg_http_message *m)
 			oldest = (time_t)A.sessions[i].serial;
 		}
 	}
-	Session before=A.sessions[slot];
+	Session before = A.sessions[slot];
 	memcpy(A.sessions[slot].hash, hash, 32);
-	A.sessions[slot].remembered=remember;
- A.sessions[slot].secure=!!c->is_tls;
-	A.sessions[slot].expires = remember?0:now + SESSION_LIFE;
+	A.sessions[slot].remembered = remember;
+	A.sessions[slot].secure = !!c->is_tls;
+	A.sessions[slot].expires = remember ? 0 : now + SESSION_LIFE;
 #ifdef SB_TERMINAL_TESTING
-    const char *test_life=getenv("SB_TERMINAL_TEST_SESSION_LIFE");
-    if(test_life&&atoi(test_life)>=1&&atoi(test_life)<=10)A.sessions[slot].expires=now+atoi(test_life);
+	const char *test_life = getenv("SB_TERMINAL_TEST_SESSION_LIFE");
+	if (test_life && atoi(test_life) >= 1 && atoi(test_life) <= 10)
+		A.sessions[slot].expires = now + atoi(test_life);
 #endif
 	A.sessions[slot].serial = ++A.serial;
-	if((remember||before.remembered)&&!save_sessions()){
-		A.sessions[slot]=before;memset(&before,0,sizeof before);memset(raw,0,sizeof raw);memset(hash,0,sizeof hash);
-		failure(c,503,"Could not save browser pairing; generate a new code and try again");return;
+	if ((remember || before.remembered) && !save_sessions()) {
+		A.sessions[slot] = before;
+		memset(&before, 0, sizeof before);
+		memset(raw, 0, sizeof raw);
+		memset(hash, 0, sizeof hash);
+		failure(c,
+			503,
+			"Could not save browser pairing; generate a new code "
+			"and try again");
+		return;
 	}
-	memset(&before,0,sizeof before);
+	memset(&before, 0, sizeof before);
 	for (int i = 0; i < 32; i++)
 		sprintf(hex + i * 2, "%02x", raw[i]);
-	session_cookie(c,cookie,sizeof cookie,hex,remember);
+	session_cookie(c, cookie, sizeof cookie, hex, remember);
 	snprintf(body,
 		 sizeof body,
 		 "{\"authenticated\":true,\"expiresAt\":%ld,\"remembered\":%s}",
-		 (long)A.sessions[slot].expires,remember?"true":"false");
+		 (long)A.sessions[slot].expires,
+		 remember ? "true" : "false");
 	json(c, 200, body, cookie);
 	memset(raw, 0, sizeof raw);
 	memset(hash, 0, sizeof hash);
@@ -597,12 +657,25 @@ int auth_handle(struct mg_connection *c,
 			 ok ? "" : "");
 		if (!ok)
 			strcpy(b, "{\"authenticated\":false}");
-		char cookie[300]={0};
-		if(ok&&!expires){unsigned char raw[32];if(cookie_token(c, m,raw)){
-		 char hex[65];for(int i=0;i<32;i++)sprintf(hex+2*i,"%02x",raw[i]);
-		 session_cookie(c,cookie,sizeof cookie,hex,1);memset(raw,0,sizeof raw);memset(hex,0,sizeof hex);
-		 snprintf(b,sizeof b,"{\"authenticated\":true,\"expiresAt\":0,\"remembered\":true}");}}
-		json(c, 200, b, cookie[0]?cookie:NULL);
+		char cookie[300] = {0};
+		if (ok && !expires) {
+			unsigned char raw[32];
+			if (cookie_token(c, m, raw)) {
+				char hex[65];
+				for (int i = 0; i < 32; i++)
+					sprintf(hex + 2 * i, "%02x", raw[i]);
+				session_cookie(
+					c, cookie, sizeof cookie, hex, 1);
+				memset(raw, 0, sizeof raw);
+				memset(hex, 0, sizeof hex);
+				snprintf(
+					b,
+					sizeof b,
+					"{\"authenticated\":true,\"expiresAt\":"
+					"0,\"remembered\":true}");
+			}
+		}
+		json(c, 200, b, cookie[0] ? cookie : NULL);
 		return 1;
 	}
 	if (eq(m->uri, "/api/auth/pair")) {
@@ -614,11 +687,19 @@ int auth_handle(struct mg_connection *c,
 			failure(c, 403, "Request rejected");
 			return 1;
 		}
-		if(!clear_current(c, m)){failure(c,503,"Could not forget this browser; try again");return 1;}
+		if (!clear_current(c, m)) {
+			failure(c,
+				503,
+				"Could not forget this browser; try again");
+			return 1;
+		}
 		json(c,
 		     200,
 		     "{\"ok\":true}",
-		     c->is_tls?"Set-Cookie: __Host-sb_secure=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict; Secure\r\n":"Set-Cookie: sb_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\n");
+		     c->is_tls ? "Set-Cookie: __Host-sb_secure=; Max-Age=0; "
+				 "Path=/; HttpOnly; SameSite=Strict; Secure\r\n"
+			       : "Set-Cookie: sb_session=; Max-Age=0; Path=/; "
+				 "HttpOnly; SameSite=Strict\r\n");
 		return 1;
 	}
 	if (eq(m->uri, "/api/auth/revoke-all")) {
@@ -627,35 +708,60 @@ int auth_handle(struct mg_connection *c,
 			failure(c, 403, "Request rejected");
 			return 1;
 		}
-		if(!auth_revoke_all()){failure(c,503,"Could not revoke remembered browsers; try again");return 1;}
+		if (!auth_revoke_all()) {
+			failure(c,
+				503,
+				"Could not revoke remembered browsers; try "
+				"again");
+			return 1;
+		}
 		json(c,
 		     200,
 		     "{\"ok\":true}",
-		     c->is_tls?"Set-Cookie: __Host-sb_secure=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict; Secure\r\n":"Set-Cookie: sb_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\n");
+		     c->is_tls ? "Set-Cookie: __Host-sb_secure=; Max-Age=0; "
+				 "Path=/; HttpOnly; SameSite=Strict; Secure\r\n"
+			       : "Set-Cookie: sb_session=; Max-Age=0; Path=/; "
+				 "HttpOnly; SameSite=Strict\r\n");
 		return 1;
 	}
 	failure(c, 404, "Authentication endpoint not found");
 	return 1;
 }
 
-/* Never infer encryption from forwarding headers. Native capability policy is separate. */
+/* Never infer encryption from forwarding headers. Native capability policy is
+ * separate. */
 int auth_sensitive_transport(struct mg_connection *c, struct mg_http_message *m)
 {
- return auth_session_ok(c,m,NULL) && (c->is_tls || (!c->rem.is_ip6 && c->rem.ip[0]==127));
+	return auth_session_ok(c, m, NULL) &&
+	       (c->is_tls || (!c->rem.is_ip6 && c->rem.ip[0] == 127));
 }
 
-unsigned long auth_secure_serial(struct mg_connection *c,struct mg_http_message *m)
+unsigned long auth_secure_serial(struct mg_connection *c,
+				 struct mg_http_message *m)
 {
-    unsigned char raw[32],hash[32];unsigned long serial=0;
-    if(!c->is_tls||!auth_session_ok(c,m,NULL)||!cookie_token(c,m,raw))return 0;
-    hash_token(raw,hash);
-    for(int i=0;i<SESSION_MAX;i++)if(A.sessions[i].secure&&constant_eq(hash,A.sessions[i].hash,32))serial=A.sessions[i].serial;
-    memset(raw,0,sizeof raw);memset(hash,0,sizeof hash);return serial;
+	unsigned char raw[32], hash[32];
+	unsigned long serial = 0;
+	if (!c->is_tls || !auth_session_ok(c, m, NULL) ||
+	    !cookie_token(c, m, raw))
+		return 0;
+	hash_token(raw, hash);
+	for (int i = 0; i < SESSION_MAX; i++)
+		if (A.sessions[i].secure &&
+		    constant_eq(hash, A.sessions[i].hash, 32))
+			serial = A.sessions[i].serial;
+	memset(raw, 0, sizeof raw);
+	memset(hash, 0, sizeof hash);
+	return serial;
 }
+
 int auth_secure_serial_ok(unsigned long serial)
 {
-    if(!serial)return 0;
-    for(int i=0;i<SESSION_MAX;i++)if(A.sessions[i].secure&&A.sessions[i].serial==serial&&
-       (A.sessions[i].remembered||A.sessions[i].expires>time(NULL)))return 1;
-    return 0;
+	if (!serial)
+		return 0;
+	for (int i = 0; i < SESSION_MAX; i++)
+		if (A.sessions[i].secure && A.sessions[i].serial == serial &&
+		    (A.sessions[i].remembered ||
+		     A.sessions[i].expires > time(NULL)))
+			return 1;
+	return 0;
 }

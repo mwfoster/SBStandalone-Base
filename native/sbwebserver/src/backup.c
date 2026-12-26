@@ -822,7 +822,10 @@ done:
 		/* Only the applet's own sbbase is stopped; never an arbitrary
 		 * PID. */
 		char pid_path[512];
-		snprintf(pid_path, sizeof pid_path, "%s/sbbase.pid", sb_run_dir());
+		snprintf(pid_path,
+			 sizeof pid_path,
+			 "%s/sbbase.pid",
+			 sb_run_dir());
 		FILE *f = fopen(pid_path, "r");
 		long pid = 0;
 		if (f) {
@@ -871,10 +874,11 @@ static int launch(const char *directory)
 		if (second > 0)
 			_exit(0);
 		char log_path[512];
-		snprintf(log_path, sizeof log_path, "%s/backup-restore.log", sb_run_dir());
-		int fd = open(log_path,
-			      O_WRONLY | O_CREAT | O_APPEND,
-			      0600);
+		snprintf(log_path,
+			 sizeof log_path,
+			 "%s/backup-restore.log",
+			 sb_run_dir());
+		int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
 		if (fd >= 0) {
 			dup2(fd, 1);
 			dup2(fd, 2);

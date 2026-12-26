@@ -624,14 +624,12 @@ static void drain_race(void)
 	assert(ev(&t, "STMt", 20000));
 	assert(ev(&t, "STMt", 29999));
 	assert(!ev(&t, "STMt", 40000));
-	assert(t.stream.state == SB_STREAM_FAILED &&
-	       t.error == SB_T_TIMEOUT);
+	assert(t.stream.state == SB_STREAM_FAILED && t.error == SB_T_TIMEOUT);
 	/* A decoder that goes quiet right after STMd still times out. */
 	audible(&t);
 	assert(ev(&t, "STMd", 100));
 	assert(!ev(&t, "STMt", 40001));
-	assert(t.stream.state == SB_STREAM_FAILED &&
-	       t.error == SB_T_TIMEOUT);
+	assert(t.stream.state == SB_STREAM_FAILED && t.error == SB_T_TIMEOUT);
 }
 
 /* WP4a.6 F2: a mid-play input flush is a rebuffer window, not an
@@ -644,8 +642,7 @@ static void flush_rebuffer(void)
 	audible(&t);
 	assert(ev(&t, "STMf", 7) && t.state == SB_T_BUFFERING &&
 	       !t.stream.terminal_seen && t.deadline_ms == 7 + 15000);
-	assert(ev(&t, "STMs", 8) && t.state == SB_T_PLAYING &&
-	       !t.deadline_ms);
+	assert(ev(&t, "STMs", 8) && t.state == SB_T_PLAYING && !t.deadline_ms);
 	/* Recovery never arrives -> the rebuffer window times out. */
 	assert(ev(&t, "STMf", 9) && t.state == SB_T_BUFFERING);
 	assert(sb_transport_tick(&t, 9 + 15000));

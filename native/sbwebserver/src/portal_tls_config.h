@@ -1,4 +1,5 @@
-/* wolfSSL's generated options undefine feature macros; restore libc declarations. */
+/* wolfSSL's generated options undefine feature macros; restore libc
+ * declarations. */
 #include <wolfssl/options.h>
 #include <wolfssl/version.h>
 #if LIBWOLFSSL_VERSION_HEX < 0x05009004

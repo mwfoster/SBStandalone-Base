@@ -60,7 +60,8 @@ static int extended_mounted(void)
 		if (sscanf(line, "%127s %255s %31s", dev, mnt, type) == 3 &&
 		    !strcmp(mnt, "/mnt/sbdata") &&
 		    (!strcmp(type, "sbubifs") || !strcmp(type, "ubifs")) &&
-		    (!strcmp(dev, "ubi0:sbdata") || !strcmp(dev, "/dev/ubi0_5"))) {
+		    (!strcmp(dev, "ubi0:sbdata") ||
+		     !strcmp(dev, "/dev/ubi0_5"))) {
 			fclose(f);
 			return 1;
 		}
@@ -84,7 +85,10 @@ static const char *root(void)
 }
 
 /** Expose the existing storage selection to the configuration backup module. */
-const char *radio_config_root(void) { return root(); }
+const char *radio_config_root(void)
+{
+	return root();
+}
 
 /**
  * @brief Build a path below the active configuration root.
@@ -234,20 +238,39 @@ static int valid_url(const char *s, int optional)
 
 /* Validate OPML locations without contacting them. The Lua transport supports
  * DNS/IPv4 authorities and optional ordinary numeric ports, not local files. */
-static int valid_opml_url(const char *s) {
-    if (!valid_url(s,0) || strlen(s)>4096) return 0;
-    for (const unsigned char *p=(const unsigned char *)s;*p;p++) if (*p<=32 || *p==127 || *p=='#' || *p=='\\') return 0;
-    const char *host=s+(!strncmp(s,"https://",8) ? 8 : 7);
-    size_t len=strcspn(host,"/?");if (!len) return 0;
-    const char *colon=memchr(host,':',len);size_t hostlen=colon ? (size_t)(colon-host) : len;
-    if (!hostlen) return 0;
-    for (size_t i=0;i<hostlen;i++) if (!isalnum((unsigned char)host[i]) && host[i]!='.' && host[i]!='-' && host[i]!='_') return 0;
-    if (colon) {
-        unsigned port=0;size_t size=len-hostlen-1;if (!size || size>5) return 0;
-        for (size_t i=1;i<=size;i++) { if (!isdigit((unsigned char)colon[i])) return 0;port=port*10+(unsigned)(colon[i]-'0'); }
-        if (!port || port>65535) return 0;
-    }
-    return 1;
+static int valid_opml_url(const char *s)
+{
+	if (!valid_url(s, 0) || strlen(s) > 4096)
+		return 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+		if (*p <= 32 || *p == 127 || *p == '#' || *p == '\\')
+			return 0;
+	const char *host = s + (!strncmp(s, "https://", 8) ? 8 : 7);
+	size_t len = strcspn(host, "/?");
+	if (!len)
+		return 0;
+	const char *colon = memchr(host, ':', len);
+	size_t hostlen = colon ? (size_t)(colon - host) : len;
+	if (!hostlen)
+		return 0;
+	for (size_t i = 0; i < hostlen; i++)
+		if (!isalnum((unsigned char)host[i]) && host[i] != '.' &&
+		    host[i] != '-' && host[i] != '_')
+			return 0;
+	if (colon) {
+		unsigned port = 0;
+		size_t size = len - hostlen - 1;
+		if (!size || size > 5)
+			return 0;
+		for (size_t i = 1; i <= size; i++) {
+			if (!isdigit((unsigned char)colon[i]))
+				return 0;
+			port = port * 10 + (unsigned)(colon[i] - '0');
+		}
+		if (!port || port > 65535)
+			return 0;
+	}
+	return 1;
 }
 
 /**
@@ -596,10 +619,12 @@ static int parse_config(struct mg_str j, Config *c, char *e, size_t en)
 			  e,
 			  en) ||
 		    field(o, "codec", x->codec, sizeof x->codec, 0, e, en) ||
-            field(o,"type",x->type,sizeof x->type,0,e,en))
+		    field(o, "type", x->type, sizeof x->type, 0, e, en))
 			goto bad;
-        if (!x->type[0]) strcpy(x->type,"station");
-        if (!strcmp(x->type,"opml")) strcpy(x->codec,"auto");
+		if (!x->type[0])
+			strcpy(x->type, "station");
+		if (!strcmp(x->type, "opml"))
+			strcpy(x->codec, "auto");
 		if (!x->codec[0])
 			strcpy(x->codec, "auto");
 		if (!mg_json_get_bool(o, "$.enabled", &enabled) ||
@@ -615,8 +640,8 @@ static int parse_config(struct mg_str j, Config *c, char *e, size_t en)
 		x->order = (int)order;
 		if (!safe_component(x->id, 64) || strchr(x->id, '.') ||
 		    !x->name[0] || !valid_url(x->stream, 0) ||
-            (strcmp(x->type,"station") && strcmp(x->type,"opml")) ||
-            (!strcmp(x->type,"opml") && !valid_opml_url(x->stream)) ||
+		    (strcmp(x->type, "station") && strcmp(x->type, "opml")) ||
+		    (!strcmp(x->type, "opml") && !valid_opml_url(x->stream)) ||
 		    !valid_url(x->logo_url, 1) ||
 		    (x->logo_file[0] && !safe_component(x->logo_file, 128)) ||
 		    (strcmp(x->codec, "auto") && strcmp(x->codec, "mp3") &&
@@ -702,13 +727,15 @@ static char *read_file(size_t *z, int *missing, char *e, size_t en)
  * @param en Size or count for en.
  * @return Zero on success; otherwise a nonzero status or error code.
  */
-/** Validate restored station data with the same schema and URL rules as imports. */
+/** Validate restored station data with the same schema and URL rules as
+ * imports. */
 int radio_validate_backup(struct mg_str data)
 {
-    Config c = {0}; char error[300];
-    int result = parse_config(data, &c, error, sizeof error);
-    free_cfg(&c);
-    return result == 0;
+	Config c = {0};
+	char error[300];
+	int result = parse_config(data, &c, error, sizeof error);
+	free_cfg(&c);
+	return result == 0;
 }
 
 static int load(Config *c, char *e, size_t en)
@@ -770,7 +797,8 @@ static void write_cfg(FILE *f, const Config *c)
 		fputs(i ? ",\n    {" : "\n    {", f);
 		fputs("\n      \"id\": ", f);
 		js(f, x->id);
-        fputs(",\n      \"type\": ", f); js(f,x->type);
+		fputs(",\n      \"type\": ", f);
+		js(f, x->type);
 		fputs(",\n      \"name\": ", f);
 		js(f, x->name);
 		fputs(",\n      \"description\": ", f);
@@ -935,12 +963,14 @@ body_station(struct mg_str b, Station *x, int partial, char *e, size_t en)
 	    field(b, "logoUrl", x->logo_url, sizeof x->logo_url, 0, e, en) ||
 	    field(b, "logoFile", x->logo_file, sizeof x->logo_file, 0, e, en) ||
 	    field(b, "codec", x->codec, sizeof x->codec, 0, e, en) ||
-        field(b,"type",x->type,sizeof x->type,0,e,en))
+	    field(b, "type", x->type, sizeof x->type, 0, e, en))
 		return -1;
 	bool enabled;
 	double order;
-	if (!x->type[0]) strcpy(x->type,"station");
-        if (!strcmp(x->type,"opml")) strcpy(x->codec,"auto");
+	if (!x->type[0])
+		strcpy(x->type, "station");
+	if (!strcmp(x->type, "opml"))
+		strcpy(x->codec, "auto");
 	if (!x->codec[0])
 		strcpy(x->codec, "auto");
 	if (!mg_json_get_bool(b, "$.enabled", &enabled))
@@ -949,8 +979,8 @@ body_station(struct mg_str b, Station *x, int partial, char *e, size_t en)
 	if (mg_json_get_num(b, "$.order", &order) && order == (int)order)
 		x->order = (int)order;
 	if (!x->name[0] || !valid_url(x->stream, 0) ||
-            (strcmp(x->type,"station") && strcmp(x->type,"opml")) ||
-            (!strcmp(x->type,"opml") && !valid_opml_url(x->stream)) ||
+	    (strcmp(x->type, "station") && strcmp(x->type, "opml")) ||
+	    (!strcmp(x->type, "opml") && !valid_opml_url(x->stream)) ||
 	    !valid_url(x->logo_url, 1) ||
 	    (x->logo_file[0] && !safe_component(x->logo_file, 128)) ||
 	    (strcmp(x->codec, "auto") && strcmp(x->codec, "mp3") &&
@@ -1140,7 +1170,11 @@ static void export_csv(struct mg_connection *c, Config *cfg)
 				fputc(',', f);
 			csvq(f, v[k]);
 		}
-		fprintf(f, ",%s,%d,%s\n", x->enabled ? "true" : "false", x->order,x->type);
+		fprintf(f,
+			",%s,%d,%s\n",
+			x->enabled ? "true" : "false",
+			x->order,
+			x->type);
 	}
 	fflush(f);
 	fseek(f, 0, SEEK_END);
@@ -1248,12 +1282,13 @@ static void upload_logo(struct mg_connection *c, struct mg_http_message *m)
 	snprintf(final, sizeof final, "%s/logo-%s.%s", dir, id, ext);
 	snprintf(tmp, sizeof tmp, "%s.tmp.%ld", final, (long)getpid());
 	FILE *f = fopen(tmp, "wb");
-	int bad = !f || fwrite(part.body.buf, 1, part.body.len, f) != part.body.len ||
+	int bad = !f ||
+		  fwrite(part.body.buf, 1, part.body.len, f) != part.body.len ||
 		  fflush(f)
 #ifndef _WIN32
 		  || fsync(fileno(f))
 #endif
-		  ;
+		;
 	/* Close exactly once on every path (SB-045). */
 	if (f && fclose(f))
 		bad = 1;
@@ -1523,7 +1558,9 @@ int radio_handle(struct mg_connection *c, struct mg_http_message *m)
 		goto done;
 	}
 	if (m->uri.len > 20 &&
-	    !memcmp(m->uri.buf, "/api/radio/stations/", 20) &&!(exact(m->uri,"/api/radio/stations/reorder") && exact(m->method,"POST"))) {
+	    !memcmp(m->uri.buf, "/api/radio/stations/", 20) &&
+	    !(exact(m->uri, "/api/radio/stations/reorder") &&
+	      exact(m->method, "POST"))) {
 		size_t n = m->uri.len - 20;
 		if (n >= sizeof id)
 			n = sizeof id - 1;

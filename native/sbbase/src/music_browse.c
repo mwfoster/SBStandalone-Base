@@ -21,8 +21,8 @@ struct sb_browse {
 	unsigned playback_codecs;
 	int single_track;
 	uint64_t control_context;
- int refresh_enabled;
- uint64_t refresh_job,next_refresh;
+	int refresh_enabled;
+	uint64_t refresh_job, next_refresh;
 };
 
 struct sb_browse_call {
@@ -173,24 +173,44 @@ void sb_browse_tick(sb_browse *b, uint64_t now)
 	if (!b || b->stopped)
 		return;
 	sb_ml_result result;
- if(b->refresh_enabled) {
-  if(b->refresh_job&&sb_music_async_poll(b->async,b->refresh_job,&result)==SB_ML_OK) {
-   b->refresh_job=0;
-   if(result.status==SB_ML_OK) {
-    if(result.record_id||!b->ready||result.data.media.generation!=b->media.generation){
-     retire(b,b->summary_job);b->summary_job=0;
-     b->media=result.data.media;b->ready=b->media.online;
-     b->revision=result.revision;b->version++;b->media_version++;b->next_summary=0;
-    }
-   } else if(result.status!=SB_ML_BUSY&&result.status!=SB_ML_CANCELLED&&result.status!=SB_ML_LIMIT) {
-    if(b->ready){b->ready=0;b->media.online=0;b->version++;b->media_version++;}
-   }
-  }
-  if(!b->refresh_job&&now>=b->next_refresh) {
-   sb_ml_request refresh={.operation=SB_ML_REFRESH};
-   if(sb_music_async_submit(b->async,&refresh,now+5000,&b->refresh_job)==SB_ML_OK)b->next_refresh=now+1000;
-  }
- }
+	if (b->refresh_enabled) {
+		if (b->refresh_job &&
+		    sb_music_async_poll(b->async, b->refresh_job, &result) ==
+			    SB_ML_OK) {
+			b->refresh_job = 0;
+			if (result.status == SB_ML_OK) {
+				if (result.record_id || !b->ready ||
+				    result.data.media.generation !=
+					    b->media.generation) {
+					retire(b, b->summary_job);
+					b->summary_job = 0;
+					b->media = result.data.media;
+					b->ready = b->media.online;
+					b->revision = result.revision;
+					b->version++;
+					b->media_version++;
+					b->next_summary = 0;
+				}
+			} else if (result.status != SB_ML_BUSY &&
+				   result.status != SB_ML_CANCELLED &&
+				   result.status != SB_ML_LIMIT) {
+				if (b->ready) {
+					b->ready = 0;
+					b->media.online = 0;
+					b->version++;
+					b->media_version++;
+				}
+			}
+		}
+		if (!b->refresh_job && now >= b->next_refresh) {
+			sb_ml_request refresh = {.operation = SB_ML_REFRESH};
+			if (sb_music_async_submit(b->async,
+						  &refresh,
+						  now + 5000,
+						  &b->refresh_job) == SB_ML_OK)
+				b->next_refresh = now + 1000;
+		}
+	}
 	for (unsigned i = 0; i < SB_ASYNC_SLOTS; i++)
 		if (b->retired[i] &&
 		    sb_music_async_cancel(b->async, b->retired[i]) !=
@@ -242,17 +262,27 @@ void sb_browse_tick(sb_browse *b, uint64_t now)
 	}
 }
 
-void sb_browse_snapshot_refresh(sb_browse *b,int enabled)
-{if(b)b->refresh_enabled=!!enabled;}
+void sb_browse_snapshot_refresh(sb_browse *b, int enabled)
+{
+	if (b)
+		b->refresh_enabled = !!enabled;
+}
 
 void sb_browse_inhibit(sb_browse *b)
 {
- if(!b)return;
- b->refresh_enabled=0;
- retire(b,b->refresh_job);retire(b,b->source_job);retire(b,b->summary_job);
- b->refresh_job=b->source_job=b->summary_job=0;
- b->ready=0;b->media.online=0;b->source_dirty=1;b->source_attempts=0;
- b->version++;b->media_version++;
+	if (!b)
+		return;
+	b->refresh_enabled = 0;
+	retire(b, b->refresh_job);
+	retire(b, b->source_job);
+	retire(b, b->summary_job);
+	b->refresh_job = b->source_job = b->summary_job = 0;
+	b->ready = 0;
+	b->media.online = 0;
+	b->source_dirty = 1;
+	b->source_attempts = 0;
+	b->version++;
+	b->media_version++;
 }
 
 uint64_t sb_browse_version(const sb_browse *b)
@@ -317,7 +347,8 @@ static int parse(sb_browse *b, sb_browse_call *c, const sb_lms_command *cmd)
 			continue;
 		}
 		/* Stock SlimBrowser appends this display preference to every
-		 * parameterized browse action. It grants no playback actions. */
+		 * parameterized browse action. It grants no playback actions.
+		 */
 		if (!strncmp(tag, "useContextMenu:", 15)) {
 			if (strcmp(v, "0") && strcmp(v, "1"))
 				return 0;
@@ -387,7 +418,9 @@ static int playback_actions(sb_browse_call *c,
 		return 0;
 	static const char *names[] = {"go", "play", "add", "insert"};
 	static const char *commands[] = {"load", "load", "add", "insert"};
-	for (unsigned n = r->kind == SB_QUERY_TRACKS ? 0 : 1; n < (c->single_track ? 2u : 4u); n++) {
+	for (unsigned n = r->kind == SB_QUERY_TRACKS ? 0 : 1;
+	     n < (c->single_track ? 2u : 4u);
+	     n++) {
 		if (!emit(c->json,
 			  sizeof c->json,
 			  &c->used,
@@ -675,10 +708,12 @@ int sb_browse_nodes(
 	static const char *ids[] = {"myMusicArtists",
 				    "myMusicAlbums",
 				    "myMusicGenres",
-				    "myMusicMusicFolder", "myMusicTracks"};
+				    "myMusicMusicFolder",
+				    "myMusicTracks"};
 	static const char *labels[] = {
 		"Artists", "Albums", "Genres", "Music Folder", "Tracks"};
-	static const char *modes[] = {"artists", "albums", "genres", "bmf", "tracks"};
+	static const char *modes[] = {
+		"artists", "albums", "genres", "bmf", "tracks"};
 	static const unsigned weights[] = {10, 20, 30, 70, 40};
 	size_t used = 0;
 	*count = 0;

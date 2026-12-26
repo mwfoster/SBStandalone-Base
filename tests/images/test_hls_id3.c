@@ -115,11 +115,14 @@ int main(void)
 	run(body, n, 4, 0);
 	assert(events == 1 && !strcmp(result.title, "x\xc3\xbf\xc3\xa1"));
 	/* v2.3 frame size excludes the tag-level inserted unsync byte. */
-	const unsigned char plain[]={0,'x',255,0xe1};
-	n=frame(body,"TIT2",plain,sizeof plain,3);
-	memmove(body+14,body+13,n-13);body[13]=0;n++;
-	events=0;run(body,n,3,128);
-	assert(events==1&&!strcmp(result.title,"x\xc3\xbf\xc3\xa1"));
+	const unsigned char plain[] = {0, 'x', 255, 0xe1};
+	n = frame(body, "TIT2", plain, sizeof plain, 3);
+	memmove(body + 14, body + 13, n - 13);
+	body[13] = 0;
+	n++;
+	events = 0;
+	run(body, n, 3, 128);
+	assert(events == 1 && !strcmp(result.title, "x\xc3\xbf\xc3\xa1"));
 	/* UTF-16BE and invalid UTF-8 are converted, never emitted raw. */
 	unsigned char be[] = {2, 0, 'X', 0, 'Y'};
 	n = frame(body, "TIT2", be, sizeof be, 4);

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+
 /* Existing storage-helper SHA-256, shared without algorithm changes. */
 typedef struct {
 	uint32_t h[8];

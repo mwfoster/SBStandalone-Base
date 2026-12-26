@@ -31,7 +31,7 @@ typedef struct {
 	sb_music_queue_entry identity;
 	sb_music_network_track network;
 	char title[128], artist[128], album[128];
-	char artwork[384],genre[128];
+	char artwork[384], genre[128];
 	unsigned track_number;
 	uint64_t duration_ms;
 	uint64_t
@@ -81,8 +81,11 @@ sb_queue_result sb_queue_select(sb_music_queue *,
 				uint32_t index,
 				uint64_t revision,
 				uint64_t context);
-sb_queue_result sb_queue_move(sb_music_queue *, uint32_t from, uint32_t to,
-                             uint64_t revision, uint64_t context);
+sb_queue_result sb_queue_move(sb_music_queue *,
+			      uint32_t from,
+			      uint32_t to,
+			      uint64_t revision,
+			      uint64_t context);
 sb_queue_result
 sb_queue_step(sb_music_queue *, int direction, uint64_t context);
 /* Start only after owner/resource/transport validation. Metadata becomes

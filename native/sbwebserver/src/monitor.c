@@ -48,7 +48,9 @@ static int json_add(Json *json, const char *format, ...)
 		return -1;
 	va_start(arguments, format);
 	written = vsnprintf(json->data + json->length,
-			    json->capacity - json->length, format, arguments);
+			    json->capacity - json->length,
+			    format,
+			    arguments);
 	va_end(arguments);
 	if (written < 0 || (size_t)written >= json->capacity - json->length) {
 		json->failed = 1;
@@ -99,7 +101,8 @@ static int read_first_line(const char *suffix, char *out, size_t size)
 	char path[PATH_MAX];
 	FILE *stream;
 
-	if (proc_path(path, sizeof path, suffix) || !(stream = fopen(path, "r")))
+	if (proc_path(path, sizeof path, suffix) ||
+	    !(stream = fopen(path, "r")))
 		return -1;
 	if (!fgets(out, (int)size, stream)) {
 		fclose(stream);
@@ -135,20 +138,35 @@ static void append_boot(Json *json)
 static int append_cpu(Json *json)
 {
 	char line[512];
-	unsigned long long v[8] = { 0 };
+	unsigned long long v[8] = {0};
 	int count;
 
 	if (read_first_line("stat", line, sizeof line))
 		return -1;
-	count = sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
-		       &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+	count = sscanf(line,
+		       "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+		       &v[0],
+		       &v[1],
+		       &v[2],
+		       &v[3],
+		       &v[4],
+		       &v[5],
+		       &v[6],
+		       &v[7]);
 	if (count < 4)
 		return -1;
 	json_add(json,
 		 "\"cpu\":{\"user\":%llu,\"nice\":%llu,\"system\":%llu,"
 		 "\"idle\":%llu,\"iowait\":%llu,\"irq\":%llu,"
 		 "\"softirq\":%llu,\"steal\":%llu}",
-		 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+		 v[0],
+		 v[1],
+		 v[2],
+		 v[3],
+		 v[4],
+		 v[5],
+		 v[6],
+		 v[7]);
 	return 0;
 }
 
@@ -169,13 +187,19 @@ static int append_uptime(Json *json)
 static int append_memory(Json *json)
 {
 	char path[PATH_MAX], line[256], key[64];
-	unsigned long long value, values[7] = { 0 };
-	const char *keys[] = { "MemTotal", "MemFree", "Buffers", "Cached",
-			       "SwapTotal", "SwapFree", "Slab" };
+	unsigned long long value, values[7] = {0};
+	const char *keys[] = {"MemTotal",
+			      "MemFree",
+			      "Buffers",
+			      "Cached",
+			      "SwapTotal",
+			      "SwapFree",
+			      "Slab"};
 	FILE *stream;
 	int found = 0;
 
-	if (proc_path(path, sizeof path, "meminfo") || !(stream = fopen(path, "r")))
+	if (proc_path(path, sizeof path, "meminfo") ||
+	    !(stream = fopen(path, "r")))
 		return -1;
 	while (fgets(line, sizeof line, stream)) {
 		if (sscanf(line, "%63[^:]: %llu", key, &value) != 2)
@@ -193,7 +217,12 @@ static int append_memory(Json *json)
 		 "\"memory_kib\":{\"total\":%llu,\"free\":%llu,"
 		 "\"buffers\":%llu,\"cached\":%llu,\"swap_total\":%llu,"
 		 "\"swap_free\":%llu%s",
-		 values[0], values[1], values[2], values[3], values[4], values[5],
+		 values[0],
+		 values[1],
+		 values[2],
+		 values[3],
+		 values[4],
+		 values[5],
 		 found & (1 << 6) ? ",\"slab\":" : "");
 	if (found & (1 << 6))
 		json_add(json, "%llu", values[6]);
@@ -226,8 +255,21 @@ static void append_network(Json *json)
 			if (sscanf(colon + 1,
 				   "%llu %llu %llu %llu %llu %llu %llu %llu "
 				   "%llu %llu %llu %llu %llu %llu %llu %llu",
-				   &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
-				   &v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14],
+				   &v[0],
+				   &v[1],
+				   &v[2],
+				   &v[3],
+				   &v[4],
+				   &v[5],
+				   &v[6],
+				   &v[7],
+				   &v[8],
+				   &v[9],
+				   &v[10],
+				   &v[11],
+				   &v[12],
+				   &v[13],
+				   &v[14],
 				   &v[15]) != 16)
 				continue;
 			json_add(json, first ? "{" : ",{");
@@ -238,7 +280,14 @@ static void append_network(Json *json)
 				 "\"rx_errors\":%llu,\"rx_dropped\":%llu,"
 				 "\"tx_bytes\":%llu,\"tx_packets\":%llu,"
 				 "\"tx_errors\":%llu,\"tx_dropped\":%llu}",
-				 v[0], v[1], v[2], v[3], v[8], v[9], v[10], v[11]);
+				 v[0],
+				 v[1],
+				 v[2],
+				 v[3],
+				 v[8],
+				 v[9],
+				 v[10],
+				 v[11]);
 			first = 0;
 		}
 		fclose(stream);
@@ -258,7 +307,8 @@ static void append_disk(Json *json)
 {
 	char path[PATH_MAX], line[512], name[64];
 	unsigned major, minor;
-	unsigned long long r, rm, sr, rt, w, wm, sw, wt, active, io_ms, weighted;
+	unsigned long long r, rm, sr, rt, w, wm, sw, wt, active, io_ms,
+		weighted;
 	FILE *stream;
 	int first = 1;
 
@@ -267,10 +317,23 @@ static void append_disk(Json *json)
 	    (stream = fopen(path, "r"))) {
 		while (fgets(line, sizeof line, stream)) {
 			if (sscanf(line,
-				   "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu "
+				   "%u %u %63s %llu %llu %llu %llu %llu %llu "
+				   "%llu %llu "
 				   "%llu %llu %llu",
-				   &major, &minor, name, &r, &rm, &sr, &rt, &w, &wm, &sw,
-				   &wt, &active, &io_ms, &weighted) != 14 ||
+				   &major,
+				   &minor,
+				   name,
+				   &r,
+				   &rm,
+				   &sr,
+				   &rt,
+				   &w,
+				   &wm,
+				   &sw,
+				   &wt,
+				   &active,
+				   &io_ms,
+				   &weighted) != 14 ||
 			    !meaningful_disk(name))
 				continue;
 			if (first)
@@ -278,29 +341,42 @@ static void append_disk(Json *json)
 			else
 				json_add(json, ",");
 			json_add(json,
-				 "{\"major\":%u,\"minor\":%u,\"name\":", major, minor);
+				 "{\"major\":%u,\"minor\":%u,\"name\":",
+				 major,
+				 minor);
 			json_string(json, name);
 			json_add(json,
 				 ",\"reads\":%llu,\"sectors_read\":%llu,"
 				 "\"writes\":%llu,\"sectors_written\":%llu,"
-				 "\"io_ms\":%llu}", r, sr, w, sw, io_ms);
+				 "\"io_ms\":%llu}",
+				 r,
+				 sr,
+				 w,
+				 sw,
+				 io_ms);
 			first = 0;
 		}
 		fclose(stream);
 	}
 	if (first)
-		json_add(json, "false,\"reason\":\"No meaningful block-device statistics\",\"devices\":[]}");
+		json_add(json,
+			 "false,\"reason\":\"No meaningful block-device "
+			 "statistics\",\"devices\":[]}");
 	else
 		json_add(json, "]}");
 }
 
 /** Parse the required fields from one process stat record. */
-static int read_process_stat(const char *pid, char *comm, size_t comm_size,
-			     char *state, unsigned *ppid,
+static int read_process_stat(const char *pid,
+			     char *comm,
+			     size_t comm_size,
+			     char *state,
+			     unsigned *ppid,
 			     unsigned long long *utime,
 			     unsigned long long *stime,
 			     unsigned long long *start,
-			     unsigned long long *vsize, long long *rss)
+			     unsigned long long *vsize,
+			     long long *rss)
 {
 	char suffix[300], line[2048], *left, *right, *rest, *save, *token;
 	unsigned field = 3;
@@ -326,12 +402,20 @@ static int read_process_stat(const char *pid, char *comm, size_t comm_size,
 		value = strtoull(token, &end, 10);
 		if (errno || *end)
 			return -1;
-		if (field == 4) *ppid = (unsigned)value;
-		else if (field == 14) *utime = value;
-		else if (field == 15) *stime = value;
-		else if (field == 22) *start = value;
-		else if (field == 23) *vsize = value;
-		else if (field == 24) { *rss = (long long)value; return 0; }
+		if (field == 4)
+			*ppid = (unsigned)value;
+		else if (field == 14)
+			*utime = value;
+		else if (field == 15)
+			*stime = value;
+		else if (field == 22)
+			*start = value;
+		else if (field == 23)
+			*vsize = value;
+		else if (field == 24) {
+			*rss = (long long)value;
+			return 0;
+		}
 	}
 	return -1;
 }
@@ -345,7 +429,8 @@ static void read_cmdline(const char *pid, char *out, size_t size)
 
 	out[0] = 0;
 	snprintf(suffix, sizeof suffix, "%s/cmdline", pid);
-	if (proc_path(path, sizeof path, suffix) || !(stream = fopen(path, "rb")))
+	if (proc_path(path, sizeof path, suffix) ||
+	    !(stream = fopen(path, "rb")))
 		return;
 	length = fread(out, 1, size - 1, stream);
 	fclose(stream);
@@ -379,23 +464,42 @@ static unsigned append_processes(Json *json)
 
 		if (!*p || strspn(p, "0123456789") != strlen(p))
 			continue;
-		if (count >= MAX_PROCESSES) { skipped++; continue; }
-		if (read_process_stat(p, comm, sizeof comm, &state, &ppid, &utime,
-				      &stime, &start, &vsize, &rss)) {
+		if (count >= MAX_PROCESSES) {
+			skipped++;
+			continue;
+		}
+		if (read_process_stat(p,
+				      comm,
+				      sizeof comm,
+				      &state,
+				      &ppid,
+				      &utime,
+				      &stime,
+				      &start,
+				      &vsize,
+				      &rss)) {
 			skipped++;
 			continue;
 		}
 		read_cmdline(p, cmd, sizeof cmd);
 		json_add(json, first ? "{" : ",{");
-		json_add(json, "\"pid\":%s,\"ppid\":%u,\"start_ticks\":%llu,\"state\":\"%c\",\"comm\":",
-			 p, ppid, start, state);
+		json_add(json,
+			 "\"pid\":%s,\"ppid\":%u,\"start_ticks\":%llu,"
+			 "\"state\":\"%c\",\"comm\":",
+			 p,
+			 ppid,
+			 start,
+			 state);
 		json_string(json, comm);
 		json_add(json, ",\"cmd\":");
 		json_string(json, *cmd ? cmd : comm);
 		json_add(json,
 			 ",\"user_ticks\":%llu,\"system_ticks\":%llu,"
 			 "\"vsize_bytes\":%llu,\"rss_pages\":%lld}",
-			 utime, stime, vsize, rss);
+			 utime,
+			 stime,
+			 vsize,
+			 rss);
 		first = 0;
 		count++;
 	}
@@ -415,35 +519,67 @@ int monitor_handle(struct mg_connection *connection,
 	if (!equal(request->uri, "/api/monitor/snapshot"))
 		return 0;
 	if (!equal(request->method, "GET")) {
-		mg_http_reply(connection, 405, "Content-Type: application/json\r\nCache-Control: no-store\r\n",
+		mg_http_reply(connection,
+			      405,
+			      "Content-Type: "
+			      "application/json\r\nCache-Control: no-store\r\n",
 			      "{\"error\":\"Method not allowed\"}");
 		return 1;
 	}
 	json.data = malloc(JSON_CAPACITY);
 	if (!json.data) {
-		mg_http_reply(connection, 500, "Content-Type: application/json\r\nCache-Control: no-store\r\n",
+		mg_http_reply(connection,
+			      500,
+			      "Content-Type: "
+			      "application/json\r\nCache-Control: no-store\r\n",
 			      "{\"error\":\"Snapshot allocation failed\"}");
 		return 1;
 	}
-	json.length = 0; json.capacity = JSON_CAPACITY; json.failed = 0;
-	ticks = sysconf(_SC_CLK_TCK); pages = sysconf(_SC_PAGESIZE);
-	json_add(&json, "{\"schema\":1,"); append_boot(&json); json_add(&json, ",");
+	json.length = 0;
+	json.capacity = JSON_CAPACITY;
+	json.failed = 0;
+	ticks = sysconf(_SC_CLK_TCK);
+	pages = sysconf(_SC_PAGESIZE);
+	json_add(&json, "{\"schema\":1,");
+	append_boot(&json);
+	json_add(&json, ",");
 	if (append_uptime(&json) || json_add(&json, ",") || append_cpu(&json) ||
 	    json_add(&json, ",") || append_memory(&json)) {
 		free(json.data);
-		mg_http_reply(connection, 503, "Content-Type: application/json\r\nCache-Control: no-store\r\n",
-			      "{\"error\":\"Required procfs statistics unavailable\"}");
+		mg_http_reply(connection,
+			      503,
+			      "Content-Type: "
+			      "application/json\r\nCache-Control: no-store\r\n",
+			      "{\"error\":\"Required procfs statistics "
+			      "unavailable\"}");
 		return 1;
 	}
-	json_add(&json, ",\"clock_ticks_per_second\":%ld,\"page_size\":%ld,", ticks, pages);
-	append_network(&json); json_add(&json, ","); append_disk(&json); json_add(&json, ",");
+	json_add(&json,
+		 ",\"clock_ticks_per_second\":%ld,\"page_size\":%ld,",
+		 ticks,
+		 pages);
+	append_network(&json);
+	json_add(&json, ",");
+	append_disk(&json);
+	json_add(&json, ",");
 	skipped = append_processes(&json);
 	json_add(&json, ",\"skipped_processes\":%u}", skipped);
 	if (json.failed)
-		mg_http_reply(connection, 507, "Content-Type: application/json\r\nCache-Control: no-store\r\n",
-			      "{\"error\":\"Snapshot response limit exceeded\"}");
+		mg_http_reply(
+			connection,
+			507,
+			"Content-Type: application/json\r\nCache-Control: "
+			"no-store\r\n",
+			"{\"error\":\"Snapshot response limit exceeded\"}");
 	else
-		mg_http_reply(connection, 200, "Content-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n", "%.*s", (int)json.length, json.data);
+		mg_http_reply(
+			connection,
+			200,
+			"Content-Type: application/json\r\nCache-Control: "
+			"no-store\r\nX-Content-Type-Options: nosniff\r\n",
+			"%.*s",
+			(int)json.length,
+			json.data);
 	free(json.data);
 	return 1;
 }

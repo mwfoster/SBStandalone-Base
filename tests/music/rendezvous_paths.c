@@ -26,13 +26,17 @@ static int redirect(const char *path, char *out, size_t cap)
 	if (!r || !path || path[0] != '/')
 		return 0;
 	static const char *prefixes[] = {
-		"/dev/standalone-music-test", "/media/", "/media", "/dev/disk",
+		"/dev/standalone-music-test",
+		"/media/",
+		"/media",
+		"/dev/disk",
 	};
 	for (unsigned i = 0; i < 4; i++) {
 		size_t n = strlen(prefixes[i]);
 		if (!strncmp(path, prefixes[i], n) &&
 		    (path[n] == 0 || path[n] == '/')) {
-			if ((size_t)snprintf(out, cap, "%s/root%s", r, path) >= cap)
+			if ((size_t)snprintf(out, cap, "%s/root%s", r, path) >=
+			    cap)
 				return 0;
 			return 1;
 		}
@@ -60,8 +64,8 @@ static int redirect_root(const char *path, int flags, char *out, size_t cap)
 	return 1;
 }
 
-static int open_common(const char *path, int flags, mode_t mode, int at,
-		       int dirfd)
+static int
+open_common(const char *path, int flags, mode_t mode, int at, int dirfd)
 {
 	static int (*real_open)(const char *, int, ...) = NULL;
 	static int (*real_openat)(int, const char *, int, ...) = NULL;

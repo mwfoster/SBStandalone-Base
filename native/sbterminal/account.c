@@ -142,7 +142,7 @@ static int verify(const char *name,
 	if (hash_supported(hash)) {
 		struct crypt_data state;
 		memset(&state, 0, sizeof state);
-		errno=0;
+		errno = 0;
 		char *calculated = crypt_r(password, hash, &state);
 		int crypt_error = errno;
 		if (calculated && calculated[0] != '*') {

@@ -63,15 +63,27 @@ int sb_web_music_enabled(void)
 {
 	return registry != NULL;
 }
+
 int sb_web_music_shutdown(void)
 {
- if(!registry)return 1;
- test_now_set=0;
- uint64_t deadline=music_now()+5000;
- struct timespec pause={0,1000000};
- while(!sb_stream_registry_stop(registry)){if(music_now()>=deadline)return 0;nanosleep(&pause,NULL);}
- while(!sb_stream_registry_destroy(registry)){if(music_now()>=deadline)return 0;nanosleep(&pause,NULL);}
- registry=NULL;memset(clients,0,sizeof clients);return 1;
+	if (!registry)
+		return 1;
+	test_now_set = 0;
+	uint64_t deadline = music_now() + 5000;
+	struct timespec pause = {0, 1000000};
+	while (!sb_stream_registry_stop(registry)) {
+		if (music_now() >= deadline)
+			return 0;
+		nanosleep(&pause, NULL);
+	}
+	while (!sb_stream_registry_destroy(registry)) {
+		if (music_now() >= deadline)
+			return 0;
+		nanosleep(&pause, NULL);
+	}
+	registry = NULL;
+	memset(clients, 0, sizeof clients);
+	return 1;
 }
 
 static void retire(stream_client *s)
@@ -168,7 +180,10 @@ static int start(struct mg_connection *c, struct mg_http_message *m)
 		range[header->len] = 0;
 		selected = range;
 	}
-	if(resource.streaming&&header){range_error(c,resource.size);return 1;}
+	if (resource.streaming && header) {
+		range_error(c, resource.size);
+		return 1;
+	}
 	sb_music_http_range r = sb_music_http_select(resource.size, selected);
 	if (r.status == 416) {
 		range_error(c, resource.size);
@@ -247,7 +262,8 @@ static void pump(stream_client *s)
 				  s->range.status == 206 ? "Partial Content"
 							 : "OK",
 				  s->resource.mime,
-				  s->range.length,s->resource.streaming?"none":"bytes");
+				  s->range.length,
+				  s->resource.streaming ? "none" : "bytes");
 			if (s->range.status == 206)
 				mg_printf(c,
 					  "Content-Range: bytes %" PRIu64

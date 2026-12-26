@@ -49,8 +49,13 @@ typedef struct {
 	unsigned status, size, fallback_failed;
 } Result;
 
-static struct { char key[65]; uint64_t until; } fallback_backoff[16];
+static struct {
+	char key[65];
+	uint64_t until;
+} fallback_backoff[16];
+
 static unsigned fallback_backoff_next;
+
 static struct {
 	pid_t pid;
 	int pipe;
@@ -58,12 +63,12 @@ static struct {
 	unsigned clients_count;
 	int head[WAITER_LIMIT];
 	char key[65], directory[128];
-    char trace_parent[80];
+	char trace_parent[80];
 	unsigned char *data;
 	size_t received;
 	uint64_t deadline;
 	size_t input_limit;
-    int fallback_suppressed;
+	int fallback_suppressed;
 } job;
 
 /** Compare an HTTP token without reading beyond its bounded Mongoose string. */
@@ -175,7 +180,9 @@ static int resolve_public(const ImageUrl *u, char ip[INET_ADDRSTRLEN])
 	int ok = 0;
 #ifdef SB_IMAGE_TESTING
 	/* Test-only origin mapping is absent from release binaries. */
-	if ((!strcmp(u->host, "image.test") || !strcmp(u->host,"fallback.test")) && getenv("SB_IMAGE_TEST_IP")) {
+	if ((!strcmp(u->host, "image.test") ||
+	     !strcmp(u->host, "fallback.test")) &&
+	    getenv("SB_IMAGE_TEST_IP")) {
 		snprintf(ip, INET_ADDRSTRLEN, "%s", getenv("SB_IMAGE_TEST_IP"));
 		return 1;
 	}
@@ -202,7 +209,7 @@ typedef struct {
 	char *body;
 	size_t size;
 	unsigned status;
-    int upstream_status;
+	int upstream_status;
 	int done, capability;
 	char location[URL_LIMIT];
 	FILE *stream;
@@ -211,8 +218,8 @@ typedef struct {
 	size_t limit;
 	mg_sha1_ctx firmware_sha1;
 	mg_sha256_ctx firmware_sha256;
-    unsigned char digest1[20], digest256[32];
-    sb_http_trace trace;
+	unsigned char digest1[20], digest256[32];
+	sb_http_trace trace;
 } Fetch;
 
 /* Consume an HTTP entity into the private job file, keeping only a network
@@ -222,52 +229,93 @@ static void stream_body(struct mg_connection *c, Fetch *f)
 	while (c->recv.len && !f->done) {
 		if (f->chunked && !f->chunk_remaining) {
 			if (f->chunk_end) {
-				if (c->recv.len < 2) return;
-				if (memcmp(c->recv.buf, "\r\n", 2)) goto invalid;
+				if (c->recv.len < 2)
+					return;
+				if (memcmp(c->recv.buf, "\r\n", 2))
+					goto invalid;
 				mg_iobuf_del(&c->recv, 0, 2);
 				f->chunk_end = 0;
 			}
 			size_t i = 0, value = 0, digits = 0;
-			while (i + 1 < c->recv.len && !(c->recv.buf[i] == '\r' && c->recv.buf[i+1] == '\n')) i++;
-			if (i + 1 >= c->recv.len) { if (c->recv.len > 128) goto invalid; return; }
-			if (i > 128) goto invalid;
-			for (size_t j = 0; j < i && c->recv.buf[j] != ';'; j++) {
-				unsigned char ch = c->recv.buf[j];
-				unsigned d = ch >= '0' && ch <= '9' ? ch-'0' : ch >= 'a' && ch <= 'f' ? ch-'a'+10 : ch >= 'A' && ch <= 'F' ? ch-'A'+10 : 16;
-				if (d > 15) goto invalid;
-                if (value > f->limit/16) goto too_large;
-				value = value * 16 + d; digits++;
+			while (i + 1 < c->recv.len &&
+			       !(c->recv.buf[i] == '\r' &&
+				 c->recv.buf[i + 1] == '\n'))
+				i++;
+			if (i + 1 >= c->recv.len) {
+				if (c->recv.len > 128)
+					goto invalid;
+				return;
 			}
-			if (!digits) goto invalid;
-			mg_iobuf_del(&c->recv, 0, i+2);
-			if (!value) { f->done=1; c->is_closing=1; return; }
-			if (value > f->limit-f->size) goto too_large;
-			f->chunk_remaining=value;
+			if (i > 128)
+				goto invalid;
+			for (size_t j = 0; j < i && c->recv.buf[j] != ';';
+			     j++) {
+				unsigned char ch = c->recv.buf[j];
+				unsigned d =
+					ch >= '0' && ch <= '9'	 ? ch - '0'
+					: ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+					: ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
+								 : 16;
+				if (d > 15)
+					goto invalid;
+				if (value > f->limit / 16)
+					goto too_large;
+				value = value * 16 + d;
+				digits++;
+			}
+			if (!digits)
+				goto invalid;
+			mg_iobuf_del(&c->recv, 0, i + 2);
+			if (!value) {
+				f->done = 1;
+				c->is_closing = 1;
+				return;
+			}
+			if (value > f->limit - f->size)
+				goto too_large;
+			f->chunk_remaining = value;
 		}
-		size_t count=c->recv.len;
-		if (f->chunked && count > f->chunk_remaining) count=f->chunk_remaining;
-		if (!f->chunked && count > f->remaining) count=f->remaining;
-		if (count > f->limit-f->size) goto too_large;
-		if (count && fwrite(c->recv.buf,1,count,f->stream) != count) { f->status=503; goto stop; }
+		size_t count = c->recv.len;
+		if (f->chunked && count > f->chunk_remaining)
+			count = f->chunk_remaining;
+		if (!f->chunked && count > f->remaining)
+			count = f->remaining;
+		if (count > f->limit - f->size)
+			goto too_large;
+		if (count &&
+		    fwrite(c->recv.buf, 1, count, f->stream) != count) {
+			f->status = 503;
+			goto stop;
+		}
 		if (firmware_fetch) {
 			mg_sha1_update(&f->firmware_sha1, c->recv.buf, count);
-			mg_sha256_update(&f->firmware_sha256, c->recv.buf, count);
+			mg_sha256_update(
+				&f->firmware_sha256, c->recv.buf, count);
 		}
 		f->size += count;
-		mg_iobuf_del(&c->recv,0,count);
-		if (f->chunked) { f->chunk_remaining-=count; if (!f->chunk_remaining) f->chunk_end=1; }
-		else if (f->remaining != (size_t)-1) {
-			f->remaining-=count;
-			if (!f->remaining) { f->done=1; c->is_closing=1; return; }
+		mg_iobuf_del(&c->recv, 0, count);
+		if (f->chunked) {
+			f->chunk_remaining -= count;
+			if (!f->chunk_remaining)
+				f->chunk_end = 1;
+		} else if (f->remaining != (size_t)-1) {
+			f->remaining -= count;
+			if (!f->remaining) {
+				f->done = 1;
+				c->is_closing = 1;
+				return;
+			}
 		}
 	}
 	return;
 too_large:
-	f->status=413; goto stop;
+	f->status = 413;
+	goto stop;
 invalid:
-	f->status=502;
+	f->status = 502;
 stop:
-	f->done=1; c->is_closing=1;
+	f->done = 1;
+	c->is_closing = 1;
 }
 
 /** Receive bounded HTTP data with the existing Mongoose client implementation.
@@ -276,45 +324,73 @@ static void fetch_event(struct mg_connection *c, int event, void *data)
 {
 	Fetch *f = c->fn_data;
 	if (f->detached) {
-		if (event == MG_EV_READ && !f->done) stream_body(c,f);
-		if ((event == MG_EV_ERROR || event == MG_EV_CLOSE) && !f->done) {
-			if (event == MG_EV_ERROR || f->chunked || f->remaining != (size_t)-1) f->status=502;
-			f->done=1;
+		if (event == MG_EV_READ && !f->done)
+			stream_body(c, f);
+		if ((event == MG_EV_ERROR || event == MG_EV_CLOSE) &&
+		    !f->done) {
+			if (event == MG_EV_ERROR || f->chunked ||
+			    f->remaining != (size_t)-1)
+				f->status = 502;
+			f->done = 1;
 		}
 		return;
 	}
-	if (event == MG_EV_READ && c->recv.len > (f->stream && f->limit<SVG_LIMIT ? f->limit : SVG_LIMIT) + 16384u) {
+	if (event == MG_EV_READ &&
+	    c->recv.len >
+		    (f->stream && f->limit < SVG_LIMIT ? f->limit : SVG_LIMIT) +
+			    16384u) {
 		f->status = 413;
 		f->done = 1;
 		c->is_closing = 1;
 	} else if (event == MG_EV_HTTP_HDRS) {
 		struct mg_http_message *m = data;
-        f->upstream_status=mg_http_status(m);
-        sb_trace_header(&f->trace,mg_http_status(m),"",0);
-        const char *names[]={"Content-Type","Content-Length","Location"};
-        for (unsigned i=0;i<3;i++) {
-            struct mg_str *v=mg_http_get_header(m,names[i]);
-            if (v) {
-                char line[600];int n=snprintf(line,sizeof line,"%s: %.*s",names[i],(int)(v->len>512 ? 512 : v->len),v->buf);
-                sb_trace_header(&f->trace,0,line,(size_t)n);
-            }
-        }
+		f->upstream_status = mg_http_status(m);
+		sb_trace_header(&f->trace, mg_http_status(m), "", 0);
+		const char *names[] = {
+			"Content-Type", "Content-Length", "Location"};
+		for (unsigned i = 0; i < 3; i++) {
+			struct mg_str *v = mg_http_get_header(m, names[i]);
+			if (v) {
+				char line[600];
+				int n = snprintf(
+					line,
+					sizeof line,
+					"%s: %.*s",
+					names[i],
+					(int)(v->len > 512 ? 512 : v->len),
+					v->buf);
+				sb_trace_header(&f->trace, 0, line, (size_t)n);
+			}
+		}
 		struct mg_str *length = mg_http_get_header(m, "Content-Length");
-		if (length && header_size(*length) > (f->stream ? f->limit : SVG_LIMIT)) {
+		if (length &&
+		    header_size(*length) > (f->stream ? f->limit : SVG_LIMIT)) {
 			f->status = 413;
 			f->done = 1;
 			c->is_closing = 1;
 		}
-		if (f->stream && !f->done && mg_http_status(m)==200) {
-			struct mg_str *encoding=mg_http_get_header(m,"Transfer-Encoding");
-			if (encoding && !equal(*encoding,"chunked")) { f->status=502; f->done=1; c->is_closing=1; return; }
-			f->status=200;
-			f->remaining=length ? header_size(*length) : (size_t)-1;
-			f->chunked=encoding != NULL;
-			f->detached=1;
-			mg_iobuf_del(&c->recv,0,(size_t)(m->body.buf-m->message.buf));
-			stream_body(c,f);
-			if (!f->chunked && !f->remaining) { f->done=1; c->is_closing=1; }
+		if (f->stream && !f->done && mg_http_status(m) == 200) {
+			struct mg_str *encoding =
+				mg_http_get_header(m, "Transfer-Encoding");
+			if (encoding && !equal(*encoding, "chunked")) {
+				f->status = 502;
+				f->done = 1;
+				c->is_closing = 1;
+				return;
+			}
+			f->status = 200;
+			f->remaining =
+				length ? header_size(*length) : (size_t)-1;
+			f->chunked = encoding != NULL;
+			f->detached = 1;
+			mg_iobuf_del(&c->recv,
+				     0,
+				     (size_t)(m->body.buf - m->message.buf));
+			stream_body(c, f);
+			if (!f->chunked && !f->remaining) {
+				f->done = 1;
+				c->is_closing = 1;
+			}
 		}
 	} else if (event == MG_EV_HTTP_MSG && !f->done) {
 		struct mg_http_message *m = data;
@@ -356,7 +432,9 @@ static Fetch fetch_once(const char *address,
 			const char *host,
 			const char *path,
 			int public_only,
-			uint64_t deadline, const char *file, const char *parent)
+			uint64_t deadline,
+			const char *file,
+			const char *parent)
 {
 	struct mg_mgr mgr;
 	Fetch f = {0};
@@ -365,15 +443,23 @@ static Fetch fetch_once(const char *address,
 		mg_sha256_init(&f.firmware_sha256);
 	}
 	if (file) {
-		f.limit=job.input_limit;
-		int fd=open(file,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
-		if (fd < 0) { f.status=503; return f; }
-		f.stream=fdopen(fd,"wb");
-		if (!f.stream) { close(fd); f.status=503; return f; }
+		f.limit = job.input_limit;
+		int fd = open(
+			file, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+		if (fd < 0) {
+			f.status = 503;
+			return f;
+		}
+		f.stream = fdopen(fd, "wb");
+		if (!f.stream) {
+			close(fd);
+			f.status = 503;
+			return f;
+		}
 	}
-    char trace_url[URL_LIMIT+300];
-    snprintf(trace_url,sizeof trace_url,"http://%s%s",host,path);
-    sb_trace_begin(&f.trace,"image-fetch","GET",trace_url,parent);
+	char trace_url[URL_LIMIT + 300];
+	snprintf(trace_url, sizeof trace_url, "http://%s%s", host, path);
+	sb_trace_begin(&f.trace, "image-fetch", "GET", trace_url, parent);
 	mg_mgr_init(&mgr);
 	struct mg_connection *c =
 		mg_http_connect(&mgr, address, fetch_event, &f);
@@ -391,9 +477,13 @@ static Fetch fetch_once(const char *address,
 			"close\r\nX-SB-Trace-Id: %s\r\n\r\n",
 			path,
 			host,
-			public_only ? (firmware_fetch ?
-			"X-SB-Public-Fetch: 1\r\nX-SB-Firmware-Fetch: 1\r\n" :
-			"X-SB-Public-Fetch: 1\r\n") : "",f.trace.id);
+			public_only
+				? (firmware_fetch
+					   ? "X-SB-Public-Fetch: "
+					     "1\r\nX-SB-Firmware-Fetch: 1\r\n"
+					   : "X-SB-Public-Fetch: 1\r\n")
+				: "",
+			f.trace.id);
 	while (!f.done && mg_millis() < deadline)
 		mg_mgr_poll(&mgr, 20);
 	if (!f.done) {
@@ -401,26 +491,37 @@ static Fetch fetch_once(const char *address,
 		f.done = 1;
 	}
 	mg_mgr_free(&mgr);
-	if (f.stream && fclose(f.stream)) f.status=503;
+	if (f.stream && fclose(f.stream))
+		f.status = 503;
 	if (firmware_fetch) {
 		mg_sha1_final(f.digest1, &f.firmware_sha1);
 		mg_sha256_final(f.digest256, &f.firmware_sha256);
 	}
-	f.stream=NULL;
-    sb_trace_end(&f.trace,(int)f.status,(unsigned long long)f.size,f.status>=400 ? "image HTTP fetch failed" : NULL);
+	f.stream = NULL;
+	sb_trace_end(&f.trace,
+		     (int)f.status,
+		     (unsigned long long)f.size,
+		     f.status >= 400 ? "image HTTP fetch failed" : NULL);
 	return f;
 }
 
 /** Download with per-hop validation and a single overall eight-second deadline.
  */
-static Fetch download_bounded(ImageUrl u, const char *file, const char *parent, unsigned timeout_ms)
+static Fetch download_bounded(ImageUrl u,
+			      const char *file,
+			      const char *parent,
+			      unsigned timeout_ms)
 {
 	uint64_t deadline = mg_millis() + timeout_ms;
 	Fetch f = {0};
 	for (unsigned hop = 0; hop <= 3; hop++) {
 		char ip[INET_ADDRSTRLEN], address[128], path[URL_LIMIT + 16];
 		if (!resolve_public(&u, ip)) {
-            sb_trace_log("event=dns id=%s host=%s error=\"resolution failed or destination rejected\"",parent,u.host);
+			sb_trace_log(
+				"event=dns id=%s host=%s error=\"resolution "
+				"failed or destination rejected\"",
+				parent,
+				u.host);
 			f.status = 403;
 			return f;
 		}
@@ -430,8 +531,13 @@ static Fetch download_bounded(ImageUrl u, const char *file, const char *parent, 
 				proxy = "http://127.0.0.1:8765";
 			/* Require the opt-in SSRF guard before sending a source
 			 * URL. */
-			f = fetch_once(
-				proxy, "127.0.0.1", "/health", 0, deadline, NULL,parent);
+			f = fetch_once(proxy,
+				       "127.0.0.1",
+				       "/health",
+				       0,
+				       deadline,
+				       NULL,
+				       parent);
 			free(f.body);
 			f.body = NULL;
 			if (f.status != 200 || !f.capability) {
@@ -446,9 +552,14 @@ static Fetch download_bounded(ImageUrl u, const char *file, const char *parent, 
 				f.status = 400;
 				return f;
 			}
-			f = fetch_once(
-				proxy, "127.0.0.1", path, 1, deadline, file,parent);
-            goto redirect_handling;
+			f = fetch_once(proxy,
+				       "127.0.0.1",
+				       path,
+				       1,
+				       deadline,
+				       file,
+				       parent);
+			goto redirect_handling;
 		}
 		unsigned port = 80;
 #ifdef SB_IMAGE_TESTING
@@ -457,8 +568,9 @@ static Fetch download_bounded(ImageUrl u, const char *file, const char *parent, 
 			port = (unsigned)atoi(getenv("SB_IMAGE_TEST_PORT"));
 #endif
 		snprintf(address, sizeof address, "http://%s:%u", ip, port);
-		f = fetch_once(address, u.host, u.path, 0, deadline, file,parent);
-redirect_handling:
+		f = fetch_once(
+			address, u.host, u.path, 0, deadline, file, parent);
+	redirect_handling:
 		if (f.status < 300 || f.status >= 400)
 			return f;
 		if (hop == 3 || !f.location[0]) {
@@ -500,8 +612,11 @@ int sb_fetch_public_url_valid(const char *url)
  * path is a private temporary file; received gets the actual byte count.
  * The caller validates the trusted digest and native container separately.
  */
-int sb_fetch_firmware_file(const char *url, const char *path, unsigned *received,
-                           char sha1[41], char sha256[65])
+int sb_fetch_firmware_file(const char *url,
+			   const char *path,
+			   unsigned *received,
+			   char sha1[41],
+			   char sha256[65])
 {
 	ImageUrl parsed;
 	if (!parse_url(url, &parsed))
@@ -569,8 +684,12 @@ static int write_all(int fd, const void *data, size_t size)
 
 /** Execute local-file conversion without a shell; watchdog kills the whole
  * group. */
-static unsigned
-convert_file(const char *input, const char *output, int width, int height, const char *trace_id, int *exit_code)
+static unsigned convert_file(const char *input,
+			     const char *output,
+			     int width,
+			     int height,
+			     const char *trace_id,
+			     int *exit_code)
 {
 	char executable[1024], w[16], h[16];
 	const char *override = getenv("SB_IMAGE_RENDERER");
@@ -595,7 +714,7 @@ convert_file(const char *input, const char *output, int width, int height, const
 	if (pid < 0)
 		return 503;
 	if (!pid) {
-        setenv("SB_IMAGE_TRACE_ID",trace_id,1);
+		setenv("SB_IMAGE_TRACE_ID", trace_id, 1);
 		execl(executable,
 		      executable,
 		      "--input",
@@ -615,83 +734,172 @@ convert_file(const char *input, const char *output, int width, int height, const
 			return 503;
 	if (!WIFEXITED(status))
 		return 503;
-    int code=WEXITSTATUS(status);
-    *exit_code=code;
-    if (code) sb_trace_log("event=image_renderer id=%s category=%s exit=%d",trace_id,
-        code==69 ? "unsupported_format" : code==65 ? "invalid_image" :
-        code==74 ? "decoder_failure" : code==73 ? "encoding_failure" :
-        code==75 ? "resource_limit" : "renderer_unavailable",code);
-	return WEXITSTATUS(status) == 0	   ? 200
-	       : (WEXITSTATUS(status) == 65 || WEXITSTATUS(status) == 69 || WEXITSTATUS(status) == 74) ? 415
-					   : 503;
+	int code = WEXITSTATUS(status);
+	*exit_code = code;
+	if (code)
+		sb_trace_log("event=image_renderer id=%s category=%s exit=%d",
+			     trace_id,
+			     code == 69	  ? "unsupported_format"
+			     : code == 65 ? "invalid_image"
+			     : code == 74 ? "decoder_failure"
+			     : code == 73 ? "encoding_failure"
+			     : code == 75 ? "resource_limit"
+					  : "renderer_unavailable",
+			     code);
+	return WEXITSTATUS(status) == 0 ? 200
+	       : (WEXITSTATUS(status) == 65 || WEXITSTATUS(status) == 69 ||
+		  WEXITSTATUS(status) == 74)
+		       ? 415
+		       : 503;
 }
 
 /* Fallback URLs must be public and credential-free. Query keys are checked
  * after decoding, so percent-encoded credential names cannot bypass policy. */
-static int fallback_source_safe(const ImageUrl *source, const ImageUrl *service) {
-    char ip[INET_ADDRSTRLEN];
-    if (!strcmp(source->host,"api.lms-community.org") || !strcmp(source->host,service->host)) return 0;
-    if (!resolve_public(source,ip)) return 0;
-    const char *query=strchr(source->path,'?');
-    if (query) {
-        char decoded[URL_LIMIT];
-        int n=mg_url_decode(query+1,strlen(query+1),decoded,sizeof decoded,1);
-        if (n<0 || (size_t)n!=strlen(decoded)) return 0;
-        for (int i=0;i<n;i++) decoded[i]=(char)tolower((unsigned char)decoded[i]);
-        const char *secret[]={"token","auth","signature","credential","secret","password","api_key","apikey","session","cookie","jwt","sig=","key=","code="};
-        for (unsigned i=0;i<sizeof secret/sizeof *secret;i++) if (strstr(decoded,secret[i])) return 0;
-        /* Unknown query keys may carry opaque credentials. Only ordinary image
-         * sizing/version parameters are eligible for sharing externally. */
-        char *cursor=decoded;
-        while (*cursor) {
-            char *end=strchr(cursor,'&');if (end) *end=0;
-            char *value=strchr(cursor,'=');if (!value) return 0;*value=0;
-            const char *allowed[]={"w","h","width","height","size","format","quality","fit","crop","auto","v","lang"};
-            int known=0;
-            for (unsigned i=0;i<sizeof allowed/sizeof *allowed;i++) if (!strcmp(cursor,allowed[i])) known=1;
-            if (!known) return 0;
-            if (!end) break;
-            cursor=end+1;
-        }
-    }
-    return 1;
+static int fallback_source_safe(const ImageUrl *source, const ImageUrl *service)
+{
+	char ip[INET_ADDRSTRLEN];
+	if (!strcmp(source->host, "api.lms-community.org") ||
+	    !strcmp(source->host, service->host))
+		return 0;
+	if (!resolve_public(source, ip))
+		return 0;
+	const char *query = strchr(source->path, '?');
+	if (query) {
+		char decoded[URL_LIMIT];
+		int n = mg_url_decode(query + 1,
+				      strlen(query + 1),
+				      decoded,
+				      sizeof decoded,
+				      1);
+		if (n < 0 || (size_t)n != strlen(decoded))
+			return 0;
+		for (int i = 0; i < n; i++)
+			decoded[i] = (char)tolower((unsigned char)decoded[i]);
+		const char *secret[] = {"token",
+					"auth",
+					"signature",
+					"credential",
+					"secret",
+					"password",
+					"api_key",
+					"apikey",
+					"session",
+					"cookie",
+					"jwt",
+					"sig=",
+					"key=",
+					"code="};
+		for (unsigned i = 0; i < sizeof secret / sizeof *secret; i++)
+			if (strstr(decoded, secret[i]))
+				return 0;
+		/* Unknown query keys may carry opaque credentials. Only
+		 * ordinary image sizing/version parameters are eligible for
+		 * sharing externally. */
+		char *cursor = decoded;
+		while (*cursor) {
+			char *end = strchr(cursor, '&');
+			if (end)
+				*end = 0;
+			char *value = strchr(cursor, '=');
+			if (!value)
+				return 0;
+			*value = 0;
+			const char *allowed[] = {"w",
+						 "h",
+						 "width",
+						 "height",
+						 "size",
+						 "format",
+						 "quality",
+						 "fit",
+						 "crop",
+						 "auto",
+						 "v",
+						 "lang"};
+			int known = 0;
+			for (unsigned i = 0;
+			     i < sizeof allowed / sizeof *allowed;
+			     i++)
+				if (!strcmp(cursor, allowed[i]))
+					known = 1;
+			if (!known)
+				return 0;
+			if (!end)
+				break;
+			cursor = end + 1;
+		}
+	}
+	return 1;
 }
-static int fallback_url(const ImageUrl *source, const Settings *settings, int width, int height, ImageUrl *out) {
-    ImageUrl service;
-    const char *base=settings->artwork_external_fallback_base_url;
-    if (!parse_url(base,&service) || !service.https || strchr(base,'?') || base[strlen(base)-1]!='/') return 0;
-    if (!fallback_source_safe(source,&service)) return 0;
-    char text[URL_LIMIT]; size_t used=strlen(base);
-    memcpy(text,base,used);
-    const unsigned char *p=(const unsigned char *)source->normalized;
-    for (;*p;p++) {
-        int plain=isalnum(*p) || *p=='-' || *p=='_' || *p=='.' || *p=='~';
-        if (used+(plain ? 1u : 3u)+16>=sizeof text) return 0;
-        if (plain) text[used++]=(char)*p;
-        else { snprintf(text+used,4,"%%%02X",*p);used+=3; }
-    }
-    /* Width is never greater than the display's smaller bound: portrait and
-     * square results stay bounded before the final local aspect-fit pass. */
-    unsigned bound=(unsigned)(width<height ? width : height);
-    if (bound>240) bound=240;
-    snprintf(text+used,sizeof text-used,"?w=%u",bound);
-    return parse_url(text,out);
+
+static int fallback_url(const ImageUrl *source,
+			const Settings *settings,
+			int width,
+			int height,
+			ImageUrl *out)
+{
+	ImageUrl service;
+	const char *base = settings->artwork_external_fallback_base_url;
+	if (!parse_url(base, &service) || !service.https || strchr(base, '?') ||
+	    base[strlen(base) - 1] != '/')
+		return 0;
+	if (!fallback_source_safe(source, &service))
+		return 0;
+	char text[URL_LIMIT];
+	size_t used = strlen(base);
+	memcpy(text, base, used);
+	const unsigned char *p = (const unsigned char *)source->normalized;
+	for (; *p; p++) {
+		int plain = isalnum(*p) || *p == '-' || *p == '_' ||
+			    *p == '.' || *p == '~';
+		if (used + (plain ? 1u : 3u) + 16 >= sizeof text)
+			return 0;
+		if (plain)
+			text[used++] = (char)*p;
+		else {
+			snprintf(text + used, 4, "%%%02X", *p);
+			used += 3;
+		}
+	}
+	/* Width is never greater than the display's smaller bound: portrait and
+	 * square results stay bounded before the final local aspect-fit pass.
+	 */
+	unsigned bound = (unsigned)(width < height ? width : height);
+	if (bound > 240)
+		bound = 240;
+	snprintf(text + used, sizeof text - used, "?w=%u", bound);
+	return parse_url(text, out);
 }
+
 /* A rejected XML/SVG must not bypass the existing SVG feature/security
  * policy through an external converter. This only classifies failure; it
  * does not change SVG parsing or rendering. */
-static int rejected_xml(const char *file) {
-    unsigned char bytes[512];FILE *f=fopen(file,"rb");if (!f) return 1;
-    size_t n=fread(bytes,1,sizeof bytes,f);fclose(f);
-    size_t i=n>=3 && !memcmp(bytes,"\357\273\277",3) ? 3 : 0;
-    while (i<n && isspace(bytes[i])) i++;
-    return i==n || bytes[i]=='<';
+static int rejected_xml(const char *file)
+{
+	unsigned char bytes[512];
+	FILE *f = fopen(file, "rb");
+	if (!f)
+		return 1;
+	size_t n = fread(bytes, 1, sizeof bytes, f);
+	fclose(f);
+	size_t i = n >= 3 && !memcmp(bytes, "\357\273\277", 3) ? 3 : 0;
+	while (i < n && isspace(bytes[i]))
+		i++;
+	return i == n || bytes[i] == '<';
 }
-static int raster_signature(const char *file) {
-    unsigned char bytes[8];FILE *f=fopen(file,"rb");
-    if (!f) return 0;
-    size_t n=fread(bytes,1,sizeof bytes,f);fclose(f);
-    return n!=8 ? 0 : !memcmp(bytes,"\211PNG\r\n\032\n",8) ? 1 : (bytes[0]==255 && bytes[1]==216) ? 2 : 0;
+
+static int raster_signature(const char *file)
+{
+	unsigned char bytes[8];
+	FILE *f = fopen(file, "rb");
+	if (!f)
+		return 0;
+	size_t n = fread(bytes, 1, sizeof bytes, f);
+	fclose(f);
+	return n != 8					? 0
+	       : !memcmp(bytes, "\211PNG\r\n\032\n", 8) ? 1
+	       : (bytes[0] == 255 && bytes[1] == 216)	? 2
+							: 0;
 }
 
 /** Run all blocking download, filesystem and conversion work off-loop.
@@ -704,30 +912,41 @@ static void worker(int pipe_fd,
 		   int height)
 {
 	Result result = {200, 0, 0};
-    Settings settings; settings_load(&settings);
-    int renderer_exit=-1,eligible=0,external=0;
-    unsigned local_status=200;
-    const char *local_reason="success";
+	Settings settings;
+	settings_load(&settings);
+	int renderer_exit = -1, eligible = 0, external = 0;
+	unsigned local_status = 200;
+	const char *local_reason = "success";
 	char input[180], output[180];
 	unsigned char *png = NULL;
 	size_t png_size = 0;
 	Fetch fetched = {0};
-    sb_http_trace trace;
-    char trace_url[URL_LIMIT+300];
-    if (body) snprintf(trace_url,sizeof trace_url,"local-upload");
-    else snprintf(trace_url,sizeof trace_url,"%s://%s%s",source->https ? "https" : "http",source->host,source->path);
-    sb_trace_begin(&trace,"image-render","RENDER",trace_url,job.trace_parent);
+	sb_http_trace trace;
+	char trace_url[URL_LIMIT + 300];
+	if (body)
+		snprintf(trace_url, sizeof trace_url, "local-upload");
+	else
+		snprintf(trace_url,
+			 sizeof trace_url,
+			 "%s://%s%s",
+			 source->https ? "https" : "http",
+			 source->host,
+			 source->path);
+	sb_trace_begin(
+		&trace, "image-render", "RENDER", trace_url, job.trace_parent);
 	snprintf(input, sizeof input, "%s/input.svg", job.directory);
 	snprintf(output, sizeof output, "%s/output.png", job.directory);
 	fprintf(stderr,
-		"[image] rendering; %s host=%s requested=%dx%d input_limit=%u\n",
+		"[image] rendering; %s host=%s requested=%dx%d "
+		"input_limit=%u\n",
 		body ? "local" : "remote",
 		body ? "upload" : source->host,
 		width,
-		height, (unsigned)job.input_limit);
+		height,
+		(unsigned)job.input_limit);
 	if (!body) {
 		fprintf(stderr, "[svg-image] download start\n");
-		fetched = download_bounded(*source, input,trace.id,8000);
+		fetched = download_bounded(*source, input, trace.id, 8000);
 		if (fetched.status != 200 || !fetched.size) {
 			result.status = fetched.status == 403 ||
 							fetched.status == 413 ||
@@ -735,9 +954,12 @@ static void worker(int pipe_fd,
 							fetched.status == 504
 						? fetched.status
 						: 502;
-            eligible=fetched.status==413 && (fetched.upstream_status==200 || fetched.upstream_status==413);
-            local_reason=eligible ? "payload_too_large" : "fetch_failure";
-            goto local_done;
+			eligible = fetched.status == 413 &&
+				   (fetched.upstream_status == 200 ||
+				    fetched.upstream_status == 413);
+			local_reason = eligible ? "payload_too_large"
+						: "fetch_failure";
+			goto local_done;
 		}
 		body_size = fetched.size;
 		fprintf(stderr,
@@ -745,7 +967,8 @@ static void worker(int pipe_fd,
 			body_size);
 	}
 	if (body) {
-		int fd = open(input, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		int fd = open(
+			input, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 		if (fd < 0) {
 			result.status = 503;
 			goto send;
@@ -756,50 +979,116 @@ static void worker(int pipe_fd,
 			goto send;
 		}
 	}
-	result.status = convert_file(input, output, width, height,trace.id,&renderer_exit);
-    eligible=renderer_exit==65 || renderer_exit==69 || renderer_exit==74 || renderer_exit==75;
-    local_reason=renderer_exit==75 ? "decoder_resource_limit" : renderer_exit==69 ? "unsupported_format" : "conversion_failure";
+	result.status = convert_file(
+		input, output, width, height, trace.id, &renderer_exit);
+	eligible = renderer_exit == 65 || renderer_exit == 69 ||
+		   renderer_exit == 74 || renderer_exit == 75;
+	local_reason = renderer_exit == 75   ? "decoder_resource_limit"
+		       : renderer_exit == 69 ? "unsupported_format"
+					     : "conversion_failure";
 local_done:
-    local_status=result.status;
-    if (renderer_exit==65 && rejected_xml(input)) eligible=0;
-    if (result.status!=200 && !body && eligible && settings.artwork_external_fallback_enabled && job.fallback_suppressed)
-        sb_trace_log("event=artwork_fallback id=%s state=skipped reason=backoff",trace.id);
-    if (result.status!=200 && !body && eligible && settings.artwork_external_fallback_enabled && !job.fallback_suppressed) {
-        ImageUrl fallback;
-        if (fallback_url(source,&settings,width,height,&fallback)) {
-            unsigned original_status=result.status;
-            sb_trace_log("event=artwork_local id=%s status=%u reason=%s",trace.id,result.status,local_reason);
-            sb_trace_log("event=artwork_fallback id=%s state=attempted provider=lms-community",trace.id);
-            /* Release original storage before fetching the bounded replacement. */
-            unlink(input);unlink(output);free(fetched.body);fetched.body=NULL;
-            size_t original_limit=job.input_limit;
-            job.input_limit=settings.artwork_external_fallback_max_bytes;
-            if (job.input_limit>original_limit) job.input_limit=original_limit;
-            Fetch replacement=download_bounded(fallback,input,trace.id,(unsigned)settings.artwork_external_fallback_timeout*1000);
-            job.input_limit=original_limit;
-            int replacement_exit=-1;
-            unsigned converted=415;
-            int format=replacement.status==200 && replacement.size ? raster_signature(input) : 0;
-            int valid=format!=0;
-            if (valid) converted=convert_file(input,output,width,height,trace.id,&replacement_exit);
-            sb_trace_log("event=artwork_fallback_result id=%s status=%u bytes=%zu format=%s conversion=%u",trace.id,replacement.status,replacement.size,format==1 ? "image/png" : format==2 ? "image/jpeg" : "invalid",converted);
-            free(replacement.body);
-            if (valid && converted==200) { result.status=200;external=1; }
-            else { result.status=original_status;result.fallback_failed=1; }
-        } else sb_trace_log("event=artwork_fallback id=%s state=skipped reason=privacy_or_url_policy",trace.id);
-    }
+	local_status = result.status;
+	if (renderer_exit == 65 && rejected_xml(input))
+		eligible = 0;
+	if (result.status != 200 && !body && eligible &&
+	    settings.artwork_external_fallback_enabled &&
+	    job.fallback_suppressed)
+		sb_trace_log("event=artwork_fallback id=%s state=skipped "
+			     "reason=backoff",
+			     trace.id);
+	if (result.status != 200 && !body && eligible &&
+	    settings.artwork_external_fallback_enabled &&
+	    !job.fallback_suppressed) {
+		ImageUrl fallback;
+		if (fallback_url(source, &settings, width, height, &fallback)) {
+			unsigned original_status = result.status;
+			sb_trace_log(
+				"event=artwork_local id=%s status=%u reason=%s",
+				trace.id,
+				result.status,
+				local_reason);
+			sb_trace_log("event=artwork_fallback id=%s "
+				     "state=attempted provider=lms-community",
+				     trace.id);
+			/* Release original storage before fetching the bounded
+			 * replacement. */
+			unlink(input);
+			unlink(output);
+			free(fetched.body);
+			fetched.body = NULL;
+			size_t original_limit = job.input_limit;
+			job.input_limit =
+				settings.artwork_external_fallback_max_bytes;
+			if (job.input_limit > original_limit)
+				job.input_limit = original_limit;
+			Fetch replacement = download_bounded(
+				fallback,
+				input,
+				trace.id,
+				(unsigned)settings
+						.artwork_external_fallback_timeout *
+					1000);
+			job.input_limit = original_limit;
+			int replacement_exit = -1;
+			unsigned converted = 415;
+			int format =
+				replacement.status == 200 && replacement.size
+					? raster_signature(input)
+					: 0;
+			int valid = format != 0;
+			if (valid)
+				converted = convert_file(input,
+							 output,
+							 width,
+							 height,
+							 trace.id,
+							 &replacement_exit);
+			sb_trace_log(
+				"event=artwork_fallback_result id=%s status=%u "
+				"bytes=%zu format=%s conversion=%u",
+				trace.id,
+				replacement.status,
+				replacement.size,
+				format == 1   ? "image/png"
+				: format == 2 ? "image/jpeg"
+					      : "invalid",
+				converted);
+			free(replacement.body);
+			if (valid && converted == 200) {
+				result.status = 200;
+				external = 1;
+			} else {
+				result.status = original_status;
+				result.fallback_failed = 1;
+			}
+		} else
+			sb_trace_log(
+				"event=artwork_fallback id=%s state=skipped "
+				"reason=privacy_or_url_policy",
+				trace.id);
+	}
 	if (result.status != 200)
 		goto send;
 	png = read_png(output, &png_size);
 	if (!png) {
 		result.status = external ? local_status : 503;
-        result.fallback_failed=external;
+		result.fallback_failed = external;
 		goto send;
 	}
 send:
 	result.size = png ? (unsigned)png_size : 0;
-    sb_trace_log("event=image_result id=%s status=%u input_bytes=%zu output_bytes=%u source=%s",trace.id,result.status,body_size,result.size,external ? "external_fallback" : "local");
-    sb_trace_end(&trace,(int)result.status,result.size,result.status>=400 ? "image fetch or decode failed" : NULL);
+	sb_trace_log("event=image_result id=%s status=%u input_bytes=%zu "
+		     "output_bytes=%u source=%s",
+		     trace.id,
+		     result.status,
+		     body_size,
+		     result.size,
+		     external ? "external_fallback" : "local");
+	sb_trace_end(&trace,
+		     (int)result.status,
+		     result.size,
+		     result.status >= 400 ? "image fetch or decode failed"
+					  : NULL);
 	if (write_all(pipe_fd, &result, sizeof result) && png)
 		write_all(pipe_fd, png, png_size);
 	if (result.status != 200 || getenv("SB_IMAGE_DIAGNOSTICS"))
@@ -937,16 +1226,20 @@ int image_render_handle(struct mg_connection *c, struct mg_http_message *m)
 			return 1;
 		}
 	} else {
-        job.fallback_suppressed=0;
-        for (unsigned i=0;i<16;i++) if (fallback_backoff[i].until>mg_millis() && !strcmp(fallback_backoff[i].key,key)) job.fallback_suppressed=1;
+		job.fallback_suppressed = 0;
+		for (unsigned i = 0; i < 16; i++)
+			if (fallback_backoff[i].until > mg_millis() &&
+			    !strcmp(fallback_backoff[i].key, key))
+				job.fallback_suppressed = 1;
 		int pipes[2];
 		job.data = malloc(PNG_LIMIT + sizeof(Result));
 		if (!job.data) {
 			image_error(c, 503);
 			return 1;
 		}
-		/* Temporary conversion files stay in RAM, never persistent storage. */
-		job.input_limit=512u*1024u;
+		/* Temporary conversion files stay in RAM, never persistent
+		 * storage. */
+		job.input_limit = 512u * 1024u;
 		strcpy(job.directory, "/tmp/sb-svg.XXXXXX");
 		if (!mkdtemp(job.directory)) {
 			free(job.data);
@@ -962,13 +1255,22 @@ int image_render_handle(struct mg_connection *c, struct mg_http_message *m)
 			image_error(c, 503);
 			return 1;
 		}
-        struct mg_str *trace_parent=mg_http_get_header(m,"X-SB-Trace-Id");
-        job.trace_parent[0]=0;
-        if (trace_parent && trace_parent->len<sizeof job.trace_parent) {
-            size_t n=0;
-            while (n<trace_parent->len && (isalnum((unsigned char)trace_parent->buf[n]) || trace_parent->buf[n]=='-' || trace_parent->buf[n]=='_')) n++;
-            if (n==trace_parent->len) { memcpy(job.trace_parent,trace_parent->buf,n);job.trace_parent[n]=0; }
-        }
+		struct mg_str *trace_parent =
+			mg_http_get_header(m, "X-SB-Trace-Id");
+		job.trace_parent[0] = 0;
+		if (trace_parent &&
+		    trace_parent->len < sizeof job.trace_parent) {
+			size_t n = 0;
+			while (n < trace_parent->len &&
+			       (isalnum((unsigned char)trace_parent->buf[n]) ||
+				trace_parent->buf[n] == '-' ||
+				trace_parent->buf[n] == '_'))
+				n++;
+			if (n == trace_parent->len) {
+				memcpy(job.trace_parent, trace_parent->buf, n);
+				job.trace_parent[n] = 0;
+			}
+		}
 		job.pid = fork();
 		if (!job.pid) {
 			setpgid(0, 0);
@@ -1023,12 +1325,16 @@ void image_render_tick(struct mg_mgr *mgr)
 {
 	if (!job.pid)
 		return;
-    unsigned live=0;
-    for (unsigned i=0;i<job.clients_count;i++)
-        for (struct mg_connection *c=mgr->conns;c;c=c->next)
-            if (c->id==job.clients[i] && !c->is_closing) live++;
-    int ended = 0, timed_out = mg_millis() >= job.deadline;
-    if (!live) { kill(-job.pid,SIGKILL);ended=1; }
+	unsigned live = 0;
+	for (unsigned i = 0; i < job.clients_count; i++)
+		for (struct mg_connection *c = mgr->conns; c; c = c->next)
+			if (c->id == job.clients[i] && !c->is_closing)
+				live++;
+	int ended = 0, timed_out = mg_millis() >= job.deadline;
+	if (!live) {
+		kill(-job.pid, SIGKILL);
+		ended = 1;
+	}
 	for (unsigned i = 0;
 	     i < 16 && job.received < PNG_LIMIT + sizeof(Result);
 	     i++) {
@@ -1063,11 +1369,14 @@ void image_render_tick(struct mg_mgr *mgr)
 		    job.received != sizeof result + result.size)
 			result.status = 503;
 	}
-    if (result.fallback_failed || timed_out) {
-        unsigned i=fallback_backoff_next++%16;
-        snprintf(fallback_backoff[i].key,sizeof fallback_backoff[i].key,"%s",job.key);
-        fallback_backoff[i].until=mg_millis()+60000;
-    }
+	if (result.fallback_failed || timed_out) {
+		unsigned i = fallback_backoff_next++ % 16;
+		snprintf(fallback_backoff[i].key,
+			 sizeof fallback_backoff[i].key,
+			 "%s",
+			 job.key);
+		fallback_backoff[i].until = mg_millis() + 60000;
+	}
 	if (result.status != 200 && !timed_out)
 		fprintf(stderr,
 			"[svg-image] job failed status=%u\n",

@@ -244,7 +244,7 @@ static int id_equal(const sb_music_stream_id *a, const sb_music_stream_id *b)
 	       a->owner_generation == b->owner_generation &&
 	       a->connection_generation == b->connection_generation &&
 	       a->media_generation == b->media_generation &&
-	       sb_music_track_equal(&a->track,&b->track);
+	       sb_music_track_equal(&a->track, &b->track);
 }
 
 static void
@@ -530,9 +530,8 @@ int sb_transport_event(sb_transport *t,
 			 * slide the drain window. Silent elsewhere: PLAYING
 			 * and PAUSED carry no deadline, and an already
 			 * expired window must still time out via the tick. */
-			if (t->state == SB_T_DRAINING &&
-			    t->deadline_ms && now < t->deadline_ms &&
-			    now <= UINT64_MAX - 10000)
+			if (t->state == SB_T_DRAINING && t->deadline_ms &&
+			    now < t->deadline_ms && now <= UINT64_MAX - 10000)
 				t->deadline_ms = now + 10000;
 			break;
 		default:
@@ -591,8 +590,8 @@ int sb_transport_stopped(sb_transport *t,
 int sb_transport_release_stream(sb_transport *t)
 {
 	if (!t || !t->enabled || !t->attached || !t->used_connection ||
-	    !t->stream.terminal_seen || (t->state != SB_T_STOPPED &&
-					 t->state != SB_T_ERROR))
+	    !t->stream.terminal_seen ||
+	    (t->state != SB_T_STOPPED && t->state != SB_T_ERROR))
 		return 0;
 	t->used_connection = 0;
 	t->quiescent = 0;

@@ -256,7 +256,8 @@ int main(int argc, char **argv)
 	    (!memcmp(signature, "\211PNG\r\n\032\n", 8) ||
 	     (signature[0] == 255 && signature[1] == 216))) {
 		/* Large scanline-decoded rasters need more CPU on ARM926 than a
-		 * small SVG. Keep a hard bound within the service's 20s deadline. */
+		 * small SVG. Keep a hard bound within the service's 20s
+		 * deadline. */
 		cpu.rlim_cur = 10;
 		if (setrlimit(RLIMIT_CPU, &cpu)) {
 			close(fd);
@@ -266,7 +267,8 @@ int main(int argc, char **argv)
 			close(fd);
 			return fail(65, "raster input exceeds 8 MiB");
 		}
-		return raster_render(fd, output, (unsigned)width, (unsigned)height);
+		return raster_render(
+			fd, output, (unsigned)width, (unsigned)height);
 	}
 	if (st.st_size <= 0 || st.st_size > INPUT_LIMIT) {
 		close(fd);

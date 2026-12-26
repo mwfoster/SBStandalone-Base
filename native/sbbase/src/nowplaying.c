@@ -127,25 +127,48 @@ np_manager *np_create(unsigned lease_seconds, unsigned command_limit)
 	if (!m)
 		return NULL;
 	m->lease_seconds = lease_seconds ? lease_seconds : 120;
-	m->power=1;m->volume=50;
+	m->power = 1;
+	m->volume = 50;
 	m->command_limit = command_limit && command_limit <= NP_COMMANDS_MAX
 				   ? command_limit
 				   : NP_COMMANDS_MAX;
 	return m;
 }
 
-int np_player_power(np_manager *m){return m->power;}
-int np_player_volume(np_manager *m){return m->volume;}
-uint32_t np_player_sequence(np_manager *m){return m->sequence;}
-int np_set_player_power(np_manager *m,int on,uint32_t sequence)
+int np_player_power(np_manager *m)
 {
- if((on!=0&&on!=1)||(sequence&&sequence<m->sequence))return 0;
- m->power=on;if(sequence)m->sequence=sequence;return 1;
+	return m->power;
 }
-int np_set_player_volume(np_manager *m,int volume,uint32_t sequence)
+
+int np_player_volume(np_manager *m)
 {
- if(volume < -100||volume>100||(sequence&&sequence<m->sequence))return 0;
- m->volume=volume;if(sequence)m->sequence=sequence;return 1;
+	return m->volume;
+}
+
+uint32_t np_player_sequence(np_manager *m)
+{
+	return m->sequence;
+}
+
+int np_set_player_power(np_manager *m, int on, uint32_t sequence)
+{
+	if ((on != 0 && on != 1) || (sequence && sequence < m->sequence))
+		return 0;
+	m->power = on;
+	if (sequence)
+		m->sequence = sequence;
+	return 1;
+}
+
+int np_set_player_volume(np_manager *m, int volume, uint32_t sequence)
+{
+	if (volume < -100 || volume > 100 ||
+	    (sequence && sequence < m->sequence))
+		return 0;
+	m->volume = volume;
+	if (sequence)
+		m->sequence = sequence;
+	return 1;
 }
 
 /**
@@ -455,15 +478,21 @@ static int string_value(const char *j, const jtok *t, char *o, size_t cap)
 					return 0;
 				if (v >= 0xd800 && v <= 0xdbff) {
 					int low;
-					if (i + 10 >= t->end || j[i+5] != '\\' || j[i+6] != 'u' ||
-					    (low = hex4(j+i+7)) < 0xdc00 || low > 0xdfff) return 0;
-					v = 0x10000 + ((v-0xd800)<<10) + low-0xdc00;
+					if (i + 10 >= t->end ||
+					    j[i + 5] != '\\' ||
+					    j[i + 6] != 'u' ||
+					    (low = hex4(j + i + 7)) < 0xdc00 ||
+					    low > 0xdfff)
+						return 0;
+					v = 0x10000 + ((v - 0xd800) << 10) +
+					    low - 0xdc00;
 					i += 6;
 				}
 				if (!v || (v >= 0xd800 && v <= 0xdfff) ||
-				    n + (v < 0x80    ? 1u
-					 : v < 0x800 ? 2u
-						     : v < 0x10000 ? 3u : 4u) >=
+				    n + (v < 0x80      ? 1u
+					 : v < 0x800   ? 2u
+					 : v < 0x10000 ? 3u
+						       : 4u) >=
 					    cap)
 					return 0;
 				n = put_utf8(o, cap, n, (unsigned)v);
@@ -498,26 +527,71 @@ static int string_value(const char *j, const jtok *t, char *o, size_t cap)
  * @param d Object referenced by d.
  * @return Zero on success; otherwise a nonzero status or error code.
  */
-int np_json_first_item_field(const char *json,size_t len,const char *key,char *out,size_t capacity)
+int np_json_first_item_field(const char *json,
+			     size_t len,
+			     const char *key,
+			     char *out,
+			     size_t capacity)
 {
- return np_json_item_field(json,len,0,key,out,capacity);
+	return np_json_item_field(json, len, 0, key, out, capacity);
 }
-static int projection_field(const char *json,size_t len,unsigned index,int root,const char *key,char *out,size_t capacity)
+
+static int projection_field(const char *json,
+			    size_t len,
+			    unsigned index,
+			    int root,
+			    const char *key,
+			    char *out,
+			    size_t capacity)
 {
- jtok tokens[2048];int count=parse_json(json,len,tokens,2048);if(count<=0)return 0;
- int object=0;
- if(!root){int items=member(json,tokens,count,0,"items");if(items<0||tokens[items].type!=J_ARRAY)return 0;
-  object=items+1;while(index--&&object<count)object=subtree(tokens,count,object);
-  if(object>=count||tokens[object].type!=J_OBJECT||tokens[object].parent!=items)return 0;
- }
- int value=member(json,tokens,count,object,key);if(value<0)return 0;
- if(tokens[value].type==J_STRING)return string_value(json,&tokens[value],out,capacity);
- size_t n=(size_t)(tokens[value].end-tokens[value].start);if(tokens[value].type!=J_PRIMITIVE||n>=capacity)return 0;memcpy(out,json+tokens[value].start,n);out[n]=0;return 1;
+	jtok tokens[2048];
+	int count = parse_json(json, len, tokens, 2048);
+	if (count <= 0)
+		return 0;
+	int object = 0;
+	if (!root) {
+		int items = member(json, tokens, count, 0, "items");
+		if (items < 0 || tokens[items].type != J_ARRAY)
+			return 0;
+		object = items + 1;
+		while (index-- && object < count)
+			object = subtree(tokens, count, object);
+		if (object >= count || tokens[object].type != J_OBJECT ||
+		    tokens[object].parent != items)
+			return 0;
+	}
+	int value = member(json, tokens, count, object, key);
+	if (value < 0)
+		return 0;
+	if (tokens[value].type == J_STRING)
+		return string_value(json, &tokens[value], out, capacity);
+	size_t n = (size_t)(tokens[value].end - tokens[value].start);
+	if (tokens[value].type != J_PRIMITIVE || n >= capacity)
+		return 0;
+	memcpy(out, json + tokens[value].start, n);
+	out[n] = 0;
+	return 1;
 }
-int np_json_item_field(const char *json,size_t len,unsigned index,const char *key,char *out,size_t capacity)
-{return projection_field(json,len,index,0,key,out,capacity);}
-int np_json_root_field(const char *json,size_t len,const char *key,char *out,size_t capacity)
-{return projection_field(json,len,0,1,key,out,capacity);}
+
+int np_json_item_field(const char *json,
+		       size_t len,
+		       unsigned index,
+		       const char *key,
+		       char *out,
+		       size_t capacity)
+{
+	return projection_field(json, len, index, 0, key, out, capacity);
+}
+
+int np_json_root_field(const char *json,
+		       size_t len,
+		       const char *key,
+		       char *out,
+		       size_t capacity)
+{
+	return projection_field(json, len, 0, 1, key, out, capacity);
+}
+
 static int boolean(const char *j, const jtok *t, int *d)
 {
 	int n = t->end - t->start;
@@ -703,7 +777,8 @@ int np_public_json(np_manager *m, char *out, size_t cap)
 int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 {
 	const np_status *s = &m->s;
-	char ti[512], ar[512], al[512], st[512], aw[768], text[1600], identity[NP_ID_MAX*6];
+	char ti[512], ar[512], al[512], st[512], aw[768], text[1600],
+		identity[NP_ID_MAX * 6];
 	const char *display_album;
 	uint64_t pos = np_position(m);
 	int length;
@@ -718,9 +793,16 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 				"shuffle\":0,\"mixer "
 				"volume\":%d,\"digital_volume_control\":1,"
 				"\"player_needs_upgrade\":0,\"player_is_"
-				"upgrading\":0,\"seq_no\":%u}",m->power,m->volume,m->sequence);
+				"upgrading\":0,\"seq_no\":%u}",
+				m->power,
+				m->volume,
+				m->sequence);
 	esc(ti, sizeof ti, s->track.title);
-	esc(identity,sizeof identity,s->track.id[0]?s->track.id:s->station.id[0]?s->station.id:s->source);
+	esc(identity,
+	    sizeof identity,
+	    s->track.id[0]     ? s->track.id
+	    : s->station.id[0] ? s->station.id
+			       : s->source);
 	esc(ar, sizeof ar, s->track.artist);
 	esc(al, sizeof al, s->track.album);
 	esc(st,
@@ -750,20 +832,24 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 		"volume\":%d,\"digital_volume_control\":1,\"use_volume_"
 		"control\":1,\"player_needs_upgrade\":0,\"player_is_"
 		"upgrading\":0,\"seq_no\":%u,\"item_loop\":[{\"text\":\"%s\","
-		"\"id\":\"%s\",\"track\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\","
+		"\"id\":\"%s\",\"track\":\"%s\",\"artist\":\"%s\",\"album\":\"%"
+		"s\","
 		"\"duration\":%.3f,\"icon\":\"%s\",\"params\":{\"track_id\":-1,"
 		"\"playlist_index\":0}}],\"base\":{\"actions\":{\"more\":{"
 		"\"cmd\":[\"contextmenu\"],\"itemsParams\":\"params\","
 		"\"params\":{"
 		"\"menu\":\"track\",\"context\":\"playlist\"},\"window\":{"
 		"\"isContextMenu\":1}}}}}",
-		m->power,lms_mode(s->state),
+		m->power,
+		lms_mode(s->state),
 		s->state == NP_PLAYING ? 1 : 0,
 		(double)pos / 1000.0,
 		s->duration_known ? (double)s->duration_ms / 1000.0 : 0.0,
 		(unsigned long long)s->playlist_revision,
 		strcmp(s->source, "demo") ? 1 : 0,
-		s->live && st[0] ? st : ti,m->volume,m->sequence,
+		s->live && st[0] ? st : ti,
+		m->volume,
+		m->sequence,
 		text,
 		identity,
 		ti,
@@ -771,10 +857,31 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 		display_album,
 		s->duration_known ? (double)s->duration_ms / 1000.0 : 0.0,
 		aw);
-	if(length>=0&&(size_t)length<cap){
-	 char provider[NP_SOURCE_MAX*6];esc(provider,sizeof provider,s->source);
-	 int extra=snprintf(out+length-1,cap-(size_t)length+1,",\"playlist_provider\":\"%s\",\"provider_generation\":\"%llu\",\"remoteMeta\":{\"shuffle\":true,\"repeat\":true,\"buttons\":{\"fwd\":%d,\"rew\":%d,\"shuffle\":{\"jiveStyle\":\"shuffleDisabled\",\"command\":[\"jiveblankcommand\"]},\"repeat\":{\"jiveStyle\":\"repeatDisabled\",\"command\":[\"jiveblankcommand\"]}}},\"playlist_capabilities\":{\"select\":false,\"remove\":false,\"move\":false,\"clear\":false,\"next\":%s,\"previous\":%s}}",provider,(unsigned long long)s->generation,s->capabilities.next?1:0,s->capabilities.previous?1:0,s->capabilities.next?"true":"false",s->capabilities.previous?"true":"false");
-	 if(extra<0||(size_t)extra>=cap-(size_t)length+1)length=-1;else length+=extra-1;
+	if (length >= 0 && (size_t)length < cap) {
+		char provider[NP_SOURCE_MAX * 6];
+		esc(provider, sizeof provider, s->source);
+		int extra = snprintf(
+			out + length - 1,
+			cap - (size_t)length + 1,
+			",\"playlist_provider\":\"%s\",\"provider_generation\":"
+			"\"%llu\",\"remoteMeta\":{\"shuffle\":true,\"repeat\":"
+			"true,\"buttons\":{\"fwd\":%d,\"rew\":%d,\"shuffle\":{"
+			"\"jiveStyle\":\"shuffleDisabled\",\"command\":["
+			"\"jiveblankcommand\"]},\"repeat\":{\"jiveStyle\":"
+			"\"repeatDisabled\",\"command\":[\"jiveblankcommand\"]}"
+			"}},\"playlist_capabilities\":{\"select\":false,"
+			"\"remove\":false,\"move\":false,\"clear\":false,"
+			"\"next\":%s,\"previous\":%s}}",
+			provider,
+			(unsigned long long)s->generation,
+			s->capabilities.next ? 1 : 0,
+			s->capabilities.previous ? 1 : 0,
+			s->capabilities.next ? "true" : "false",
+			s->capabilities.previous ? "true" : "false");
+		if (extra < 0 || (size_t)extra >= cap - (size_t)length + 1)
+			length = -1;
+		else
+			length += extra - 1;
 	}
 	if (length < 0 || (size_t)length >= cap) {
 		snprintf(out,
@@ -1939,13 +2046,15 @@ int np_lms_arguments(const char *json,
 		return -1;
 	data = member(json, tokens, n, 0, "data");
 	request = member(json, tokens, n, data, "request");
-	if (request < 0 || tokens[request].type != J_ARRAY || tokens[request].size != 2)
+	if (request < 0 || tokens[request].type != J_ARRAY ||
+	    tokens[request].size != 2)
 		return -1;
 	i = request + 1;
 	if (i >= n || !string_value(json, &tokens[i], player, capacity))
 		return -1;
 	args = subtree(tokens, n, i);
-	if (args >= n || tokens[args].type != J_ARRAY || tokens[args].parent != request)
+	if (args >= n || tokens[args].type != J_ARRAY ||
+	    tokens[args].parent != request)
 		return -1;
 	for (i = args + 1; i < n && tokens[i].start < tokens[args].end; i++) {
 		if (count == maximum)
@@ -1954,15 +2063,22 @@ int np_lms_arguments(const char *json,
 			if (!string_value(
 				    json, &tokens[i], arguments[count], 512))
 				return -1;
-		} else if (tokens[i].type == J_PRIMITIVE &&
-			   count==2 && !strcmp(arguments[0],"power") &&
-			   ((tokens[i].end-tokens[i].start==5&&!memcmp(json+tokens[i].start,"false",5))||
-			    (tokens[i].end-tokens[i].start==4&&!memcmp(json+tokens[i].start,"true",4)))) {
-			size_t length=(size_t)(tokens[i].end-tokens[i].start);
-			memcpy(arguments[count],json+tokens[i].start,length);arguments[count][length]=0;
+		} else if (tokens[i].type == J_PRIMITIVE && count == 2 &&
+			   !strcmp(arguments[0], "power") &&
+			   ((tokens[i].end - tokens[i].start == 5 &&
+			     !memcmp(json + tokens[i].start, "false", 5)) ||
+			    (tokens[i].end - tokens[i].start == 4 &&
+			     !memcmp(json + tokens[i].start, "true", 4)))) {
+			size_t length =
+				(size_t)(tokens[i].end - tokens[i].start);
+			memcpy(arguments[count],
+			       json + tokens[i].start,
+			       length);
+			arguments[count][length] = 0;
 		} else if (tokens[i].type == J_PRIMITIVE &&
 			   tokens[i].end - tokens[i].start < 512 &&
-			   (json[tokens[i].start] == '-' || isdigit((unsigned char)json[tokens[i].start]))) {
+			   (json[tokens[i].start] == '-' ||
+			    isdigit((unsigned char)json[tokens[i].start]))) {
 			size_t length =
 				(size_t)(tokens[i].end - tokens[i].start);
 			memcpy(arguments[count],
@@ -2147,12 +2263,16 @@ int np_lms_query_json(
 			   "\"mode\":\"%s\",\"time\":%.3f,\"duration\":%.3f,"
 			   "\"playlist_tracks\":%d,"
 			   "\"playlist_cur_index\":0,\"count\":%d,\"offset\":0,"
-			   "\"remote\":1,\"mixer volume\":%d,\"seq_no\":%u,\"current_title\":",
-			   m->power,lms_mode(s->state),
+			   "\"remote\":1,\"mixer "
+			   "volume\":%d,\"seq_no\":%u,\"current_title\":",
+			   m->power,
+			   lms_mode(s->state),
 			   np_position(m) / 1000.0,
 			   s->duration_known ? s->duration_ms / 1000.0 : 0,
 			   count ? 1 : 0,
-			   count ? 1 : 0,m->volume,m->sequence);
+			   count ? 1 : 0,
+			   m->volume,
+			   m->sequence);
 		write_string(&w,
 			     s->station.name[0]		      ? s->station.name
 			     : s->live && s->track.station[0] ? s->track.station

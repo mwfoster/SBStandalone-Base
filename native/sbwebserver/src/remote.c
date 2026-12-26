@@ -133,8 +133,10 @@ static void field(struct mg_str b, const char *k, char *out, size_t n)
  * @param m HTTP request message.
  * @return Zero on success; otherwise a nonzero status or error code.
  */
-static int origin_ok(struct mg_connection *c,struct mg_http_message *m)
-{return auth_origin_ok(c,m);}
+static int origin_ok(struct mg_connection *c, struct mg_http_message *m)
+{
+	return auth_origin_ok(c, m);
+}
 
 /**
  * @brief Handle loopback.
@@ -306,8 +308,7 @@ void remote_init(const char *dir)
 	FILE *f;
 	memset(&R, 0, sizeof R);
 	remote_fb_init(&R.fb);
-	snprintf(
-		R.marker, sizeof R.marker, "%s/remote-active", sb_run_dir());
+	snprintf(R.marker, sizeof R.marker, "%s/remote-active", sb_run_dir());
 	snprintf(R.bmp, sizeof R.bmp, "%s/remote-screen.bmp", sb_run_dir());
 	snprintf(path,
 		 sizeof path,
@@ -379,7 +380,7 @@ handle_session(struct mg_connection *c, struct mg_http_message *m, int readonly)
 {
 	char id[49], source[12];
 	Lease *l;
-	if (!origin_ok(c,m)) {
+	if (!origin_ok(c, m)) {
 		json_error(c, 403, "Cross-origin request rejected");
 		return;
 	}
@@ -417,14 +418,18 @@ handle_session(struct mg_connection *c, struct mg_http_message *m, int readonly)
 static int valid_control(const char *c, const char *p)
 {
 #ifdef SB_TARGET_FAB4
-    unsigned x, y; int end = 0;
-    if (sscanf(c, "touch_%u_%u%n", &x, &y, &end) == 2 && end > 0 && !c[end]) {
-        if (x >= 480 || y >= 272) return 0;
-        return !strcmp(p,"down") || !strcmp(p,"drag") || !strcmp(p,"up") ||
-               !strcmp(p,"tap") || !strcmp(p,"hold");
-    }
+	unsigned x, y;
+	int end = 0;
+	if (sscanf(c, "touch_%u_%u%n", &x, &y, &end) == 2 && end > 0 &&
+	    !c[end]) {
+		if (x >= 480 || y >= 272)
+			return 0;
+		return !strcmp(p, "down") || !strcmp(p, "drag") ||
+		       !strcmp(p, "up") || !strcmp(p, "tap") ||
+		       !strcmp(p, "hold");
+	}
 #endif
-    static const char *controls[] = {"home",
+	static const char *controls[] = {"home",
 					 "back",
 					 "encoder_cw",
 					 "encoder_ccw",
@@ -478,7 +483,10 @@ handle_input(struct mg_connection *c, struct mg_http_message *m, int readonly)
 {
 	if (firmware_remote_locked()) {
 		R.qread = R.qwrite;
-		json_error(c, 423, "Remote controls are locked for physical firmware authorization");
+		json_error(c,
+			   423,
+			   "Remote controls are locked for physical firmware "
+			   "authorization");
 		return;
 	}
 	char id[49], control[20], phase[12];
@@ -489,7 +497,7 @@ handle_input(struct mg_connection *c, struct mg_http_message *m, int readonly)
 		json_error(c, 403, "Web management is read-only");
 		return;
 	}
-	if (!origin_ok(c,m)) {
+	if (!origin_ok(c, m)) {
 		json_error(c, 403, "Cross-origin request rejected");
 		return;
 	}
@@ -556,14 +564,15 @@ static void raw_frame(struct mg_connection *c, RemoteFrame *f)
 		"%llu\r\nX-Frame-Timestamp: %llu\r\nX-Capture-Us: "
 		"%llu\r\nX-Framebuffer: %s\r\nX-Framebuffer-Page: "
 		"%u\r\nConnection: close\r\n\r\n",
-        f->bpp == 32 ? "application/x-bgrx8888" : "application/x-rgb565",
-        (unsigned long)f->length,
-        f->width,
+		f->bpp == 32 ? "application/x-bgrx8888"
+			     : "application/x-rgb565",
+		(unsigned long)f->length,
+		f->width,
 		f->height,
-        f->stride,
-        f->bpp == 32 ? "BGRX8888" : "RGB565",
-        f->bpp == 32 ? "logical-landscape" : "physical-portrait",
-        (unsigned long long)f->sequence,
+		f->stride,
+		f->bpp == 32 ? "BGRX8888" : "RGB565",
+		f->bpp == 32 ? "logical-landscape" : "physical-portrait",
+		(unsigned long long)f->sequence,
 		(unsigned long long)f->captured_ms,
 		(unsigned long long)f->capture_us,
 		f->device,
@@ -686,11 +695,13 @@ static void status(struct mg_connection *c)
 	int bridge;
 	snprintf(heartbeat,
 		 sizeof heartbeat,
-		 "%s/remote-bridge-heartbeat", sb_run_dir());
+		 "%s/remote-bridge-heartbeat",
+		 sb_run_dir());
 	bridge = !stat(heartbeat, &st) && time(NULL) - st.st_mtime < 4;
 	snprintf(b,
 		 sizeof b,
-		 "{\"platform\":\"" REMOTE_PLATFORM "\",\"clients\":%u,\"capture_active\":%s,\"bmp_requested\":%s,"
+		 "{\"platform\":\"" REMOTE_PLATFORM
+		 "\",\"clients\":%u,\"capture_active\":%s,\"bmp_requested\":%s,"
 		 "\"jive_bridge\":%s,\"frame_sequence\":%llu,\"queue_depth\":%"
 		 "u,\"last_error\":\"%s\"}",
 		 active_leases(),

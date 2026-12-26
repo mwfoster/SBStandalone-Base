@@ -37,7 +37,8 @@ void hls_id3_init(hls_id3 *, hls_metadata_output, void *);
 void hls_id3_feed(hls_id3 *, const unsigned char *, size_t);
 void hls_id3_reset(hls_id3 *);
 /* Registry uses two bounded heap slots, random 128-bit opaque identities and
- * immediate cancellation retirement, bounded natural-EOF retention. No writes. */
+ * immediate cancellation retirement, bounded natural-EOF retention. No writes.
+ */
 void *hls_metadata_open(char id[33]);
 void hls_metadata_publish(void *, const hls_metadata *, uint64_t position_ms);
 void hls_metadata_close(void *);

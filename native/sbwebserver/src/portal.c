@@ -142,7 +142,8 @@ static int os_seed(void)
 		witness = "/tmp/sb-web-entropy";
 	if (mkdir(witness, 0700) && errno != EEXIST)
 		return 0;
-	int dir = open(witness, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int dir =
+		open(witness, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	struct stat st;
 	if (dir < 0)
 		return 0;
@@ -161,10 +162,13 @@ static int os_seed(void)
 			close(dir);
 			return RAND_status() == 1;
 		}
-		/* A private witness from an earlier boot (persistent /tmp) means
-		 * this is a new boot: reseed. Unsafe witnesses still fail closed. */
+		/* A private witness from an earlier boot (persistent /tmp)
+		 * means this is a new boot: reseed. Unsafe witnesses still fail
+		 * closed. */
 		if (n < 0 || unlinkat(dir, "ready", 0)) {
-			fprintf(stderr, "Unsafe entropy witness in %s\n", witness);
+			fprintf(stderr,
+				"Unsafe entropy witness in %s\n",
+				witness);
 			close(dir);
 			return 0;
 		}
@@ -178,7 +182,8 @@ static int os_seed(void)
 	size_t got = 0;
 	int fd = open("/dev/random", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd >= 0) {
-		/* Do not consume and discard a short pool on every boot retry. */
+		/* Do not consume and discard a short pool on every boot retry.
+		 */
 		int credited = 0;
 		if (ioctl(fd, RNDGETENTCNT, &credited) || credited < 128) {
 			close(fd);
@@ -655,11 +660,16 @@ static void portal_try_start(void *unused)
 	char url[64];
 
 #ifdef SB_TERMINAL_TESTING
-    snprintf(url,sizeof url,"http://%s:%d",getenv("SB_TERMINAL_TEST_ROOT")?"127.0.0.1":"0.0.0.0",P.port);
+	snprintf(url,
+		 sizeof url,
+		 "http://%s:%d",
+		 getenv("SB_TERMINAL_TEST_ROOT") ? "127.0.0.1" : "0.0.0.0",
+		 P.port);
 #else
-    snprintf(url, sizeof url, "http://0.0.0.0:%d", P.port);
+	snprintf(url, sizeof url, "http://0.0.0.0:%d", P.port);
 #endif
-	struct mg_connection *listener = mg_http_listen(G.mgr, url, G.fn, G.data);
+	struct mg_connection *listener =
+		mg_http_listen(G.mgr, url, G.fn, G.data);
 	if (listener) {
 		listener->data[0] = 1;
 		P.available = 1;
@@ -795,8 +805,9 @@ int portal_event(struct mg_connection *c, int ev, void *data)
 				if (ev == MG_EV_CLOSE)
 					P.ids[i] = 0;
 				else if (ev == MG_EV_HTTP_MSG ||
-				         ((ev == MG_EV_READ || ev == MG_EV_WRITE) &&
-				          !c->is_tls_hs && !c->data[1]))
+					 ((ev == MG_EV_READ ||
+					   ev == MG_EV_WRITE) &&
+					  !c->is_tls_hs && !c->data[1]))
 					P.started[i] = mg_millis();
 				else if ((c->is_tls_hs || c->data[1]) &&
 					 mg_millis() - P.started[i] > 10000)
@@ -831,9 +842,14 @@ int portal_handle(struct mg_connection *c,
 			char url[64];
 
 #ifdef SB_TERMINAL_TESTING
-    snprintf(url,sizeof url,"http://%s:%d",getenv("SB_TERMINAL_TEST_ROOT")?"127.0.0.1":"0.0.0.0",P.port);
+			snprintf(url,
+				 sizeof url,
+				 "http://%s:%d",
+				 getenv("SB_TERMINAL_TEST_ROOT") ? "127.0.0.1"
+								 : "0.0.0.0",
+				 P.port);
 #else
-    snprintf(url, sizeof url, "http://0.0.0.0:%d", P.port);
+			snprintf(url, sizeof url, "http://0.0.0.0:%d", P.port);
 #endif
 			struct mg_connection *listener =
 				mg_http_listen(G.mgr, url, G.fn, G.data);

@@ -21,7 +21,10 @@ static int sb_firmware_state(char url[256], char installed[64])
 	const char *path = getenv("SB_FIRMWARE_STATE");
 	char fallback[512];
 	if (!path) {
-		snprintf(fallback, sizeof fallback, "%s/firmware.state", sb_run_dir());
+		snprintf(fallback,
+			 sizeof fallback,
+			 "%s/firmware.state",
+			 sb_run_dir());
 		path = fallback;
 	}
 	url[0] = installed[0] = 0;

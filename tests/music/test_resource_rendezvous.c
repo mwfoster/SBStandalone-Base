@@ -78,8 +78,7 @@ static void duplicate_refused(void)
 	int first = sb_resource_rendezvous_listen();
 	assert(first >= 0);
 	errno = 0;
-	assert(sb_resource_rendezvous_listen() < 0 &&
-	       errno == EADDRINUSE);
+	assert(sb_resource_rendezvous_listen() < 0 && errno == EADDRINUSE);
 	close(first);
 	sb_resource_rendezvous_cleanup();
 }
@@ -150,6 +149,7 @@ int main(void)
 	unlink(path);
 	rmdir(dir);
 	rmdir(template);
-	puts("resource rendezvous listen/accept/connect/fd-passing/refusal tests passed");
+	puts("resource rendezvous listen/accept/connect/fd-passing/refusal "
+	     "tests passed");
 	return 0;
 }

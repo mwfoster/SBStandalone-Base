@@ -49,14 +49,16 @@ int sb_ob_open(sb_ownership_bridge *b, sb_physical_owner *o, const char *path)
 	    (st.st_mode & 0777) != 0700)
 		goto fail;
 	/* A lock held for the process lifetime proves liveness: a token left by
-	 * a crash or SIGKILL is stale once the lock can be taken, and is removed
-	 * instead of blocking every restart (SB-020). */
+	 * a crash or SIGKILL is stale once the lock can be taken, and is
+	 * removed instead of blocking every restart (SB-020). */
 	{
 		char lock_name[sizeof b->token_name + 8];
 		struct flock lock = {0};
 		snprintf(lock_name, sizeof lock_name, "%s.lock", b->token_name);
-		lock_fd = openat(dir, lock_name,
-				 O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		lock_fd = openat(dir,
+				 lock_name,
+				 O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+				 0600);
 		lock.l_type = F_WRLCK;
 		lock.l_whence = SEEK_SET;
 		if (lock_fd < 0 || fcntl(lock_fd, F_SETLK, &lock))
@@ -199,7 +201,8 @@ int sb_ob_snapshot(sb_ownership_bridge *b,
 								   : "false",
 		b->unavailable_mask,
 		b->startup_native_absent_mask,
-		b->idle_only ? "true" : "false", b->idle_admitted ? "true" : "false");
+		b->idle_only ? "true" : "false",
+		b->idle_admitted ? "true" : "false");
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -221,15 +224,16 @@ void sb_ob_tick(sb_ownership_bridge *b, uint64_t now)
 			if (i == SB_OWNER_MUSIC && b->music_begin &&
 			    b->owner->value.current == SB_OWNER_MUSIC)
 				(void)b->music_begin(b->music_context, now);
-			sb_owner_crashed(
-				b->owner, (sb_music_owner)i, gone);
+			sb_owner_crashed(b->owner, (sb_music_owner)i, gone);
 			a->incarnation = 0;
 			b->idle_mask &= ~(1u << i);
 			if (i == SB_OWNER_MUSIC)
 				b->idle_admitted = 0;
 			fprintf(stderr,
-				"MUSIC_OWNERSHIP adapter=%u incarnation=%llu timed-out\n",
-				i, (unsigned long long)gone);
+				"MUSIC_OWNERSHIP adapter=%u incarnation=%llu "
+				"timed-out\n",
+				i,
+				(unsigned long long)gone);
 		}
 	}
 }
@@ -376,23 +380,35 @@ int sb_ob_command(sb_ownership_bridge *b,
 				 b->music_begin &&
 				 b->music_begin(b->music_context, now);
 		} else if (!strcmp(op, "admit-idle")) {
-			/* Authenticated Music binding attests real application fencing,
-			 * exact hooks and independent firmware observations. This is
-			 * never an ACK on behalf of unregistered external applications. */
+			/* Authenticated Music binding attests real application
+			 * fencing, exact hooks and independent firmware
+			 * observations. This is never an ACK on behalf of
+			 * unregistered external applications. */
 			const unsigned external = (1u << SB_OWNER_RADIO) |
-				(1u << SB_OWNER_SPOTIFY) | (1u << SB_OWNER_QOBUZ);
-			if (!b->idle_only || who != SB_OWNER_MUSIC || n[5] || n[7] != 7 ||
-			    !o->connected || o->suspended || b->admission_holds || b->alarm_hold ||
-			    o->value.current != SB_OWNER_NONE || o->value.requested != SB_OWNER_NONE ||
+						  (1u << SB_OWNER_SPOTIFY) |
+						  (1u << SB_OWNER_QOBUZ);
+			if (!b->idle_only || who != SB_OWNER_MUSIC || n[5] ||
+			    n[7] != 7 || !o->connected || o->suspended ||
+			    b->admission_holds || b->alarm_hold ||
+			    o->value.current != SB_OWNER_NONE ||
+			    o->value.requested != SB_OWNER_NONE ||
 			    b->reconnect_pending || b->idle_admitted ||
 			    b->unavailable_mask != external ||
-			    b->startup_native_absent_mask != ((1u<<SB_OWNER_SPOTIFY)|(1u<<SB_OWNER_QOBUZ)) ||
-			    o->registrations[SB_OWNER_RADIO] || o->registrations[SB_OWNER_SPOTIFY] ||
-			    o->registrations[SB_OWNER_QOBUZ] || !b->music_ready ||
+			    b->startup_native_absent_mask !=
+				    ((1u << SB_OWNER_SPOTIFY) |
+				     (1u << SB_OWNER_QOBUZ)) ||
+			    o->registrations[SB_OWNER_RADIO] ||
+			    o->registrations[SB_OWNER_SPOTIFY] ||
+			    o->registrations[SB_OWNER_QOBUZ] ||
+			    !b->music_ready ||
 			    !b->music_ready(b->music_context))
 				return 409;
-			result = b->music_proof && b->music_proof(b->music_context,
-				a->incarnation, n[4], n[3], now);
+			result = b->music_proof &&
+				 b->music_proof(b->music_context,
+						a->incarnation,
+						n[4],
+						n[3],
+						now);
 			if (result) {
 				o->baseline_idle = 1;
 				b->idle_admitted = 1;
@@ -484,7 +500,9 @@ int sb_ob_command(sb_ownership_bridge *b,
 				result = 1;
 			}
 		} else if (!strcmp(op, "fault")) {
-			if (who == SB_OWNER_MUSIC && o->value.current == SB_OWNER_MUSIC && b->music_begin)
+			if (who == SB_OWNER_MUSIC &&
+			    o->value.current == SB_OWNER_MUSIC &&
+			    b->music_begin)
 				(void)b->music_begin(b->music_context, now);
 			result = sb_owner_crashed(
 				o, (sb_music_owner)who, a->incarnation);
@@ -493,8 +511,7 @@ int sb_ob_command(sb_ownership_bridge *b,
 			 * can never release. Latch a reconnect requirement
 			 * so re-proof clears it; a fault with no grant
 			 * held leaves admission alone. */
-			if (result &&
-			    o->value.current == (sb_music_owner)who)
+			if (result && o->value.current == (sb_music_owner)who)
 				b->reconnect_pending = 1;
 			a->incarnation = 0;
 			b->idle_mask &= ~(1u << who);

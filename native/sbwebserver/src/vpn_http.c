@@ -42,14 +42,14 @@ static void reply(struct mg_connection *c, int code, const char *message)
 		MG_ESC(message));
 }
 
-
 void vpn_http_handle(struct mg_connection *c,
 		     struct mg_http_message *m,
 		     int internal,
 		     int readonly)
 {
 	int native = prefix(m->uri, "/api/internal/vpn");
-	if ((native && !internal) || (!native && !auth_session_ok(c, m, NULL))) {
+	if ((native && !internal) ||
+	    (!native && !auth_session_ok(c, m, NULL))) {
 		reply(c,
 		      401,
 		      "Browser pairing or trusted applet capability required");
@@ -90,7 +90,7 @@ void vpn_http_handle(struct mg_connection *c,
 	    (!strcmp(path, "/profiles") || !strncmp(path, "/profiles/", 10)) &&
 	    !(strlen(path) == 51 && !strcmp(path + 42, "/validate") &&
 	      !strcmp(method, "POST")) &&
-	    !auth_sensitive_transport(c,m)) {
+	    !auth_sensitive_transport(c, m)) {
 		reply(c,
 		      426,
 		      "Profile and credential provisioning requires a paired "
@@ -122,7 +122,10 @@ void vpn_http_handle(struct mg_connection *c,
 		return;
 	}
 	char run_socket[256];
-	snprintf(run_socket, sizeof run_socket, "%s/vpn/control.sock", sb_run_dir());
+	snprintf(run_socket,
+		 sizeof run_socket,
+		 "%s/vpn/control.sock",
+		 sb_run_dir());
 	const char *socket_path = run_socket;
 #ifdef SB_VPN_TESTING
 	if (getenv("SB_VPN_TEST_SOCKET"))
