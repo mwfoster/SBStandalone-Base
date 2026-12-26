@@ -58,10 +58,11 @@ typedef struct {
 #include "../common/sha256.h"
 
 /**
- * @brief Handle sha file.
- * @param n Capacity or item count associated with the operation.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Computes the SHA-256 of a file.
+ *
+ * @param n Path of the file (used as given, not root-prefixed).
+ * @param out Receives 64 lowercase hex digits and a NUL on success.
+ * @return 0 on success, -1 when the file cannot be opened or read.
  */
 static int sha_file(const char *n, char out[65])
 {
@@ -82,8 +83,13 @@ static int sha_file(const char *n, char out[65])
 }
 
 /**
- * @brief Get the active configuration storage root.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the filesystem root prefix used for all inspected paths.
+ *
+ * Host tests set SB_STORAGE_ROOT to a fixture tree; several collectors then
+ * read test_* fixture files instead of measuring the host.
+ *
+ * @return $SB_STORAGE_ROOT when set and non-empty, otherwise ""; never
+ *         NULL.
  */
 static const char *root(void)
 {
@@ -92,10 +98,11 @@ static const char *root(void)
 }
 
 /**
- * @brief Build a path below the active configuration root.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @param p Input text for p.
+ * @brief Prefixes an absolute path with the storage root.
+ *
+ * @param out Receives the NUL-terminated path; truncated if n is small.
+ * @param n Size of out in bytes.
+ * @param p Absolute path on the device.
  */
 static void path(char *out, size_t n, const char *p)
 {
@@ -103,11 +110,16 @@ static void path(char *out, size_t n, const char *p)
 }
 
 /**
- * @brief Read text.
- * @param n Capacity or item count associated with the operation.
- * @param out Destination buffer for the result.
- * @param z Size or count for z.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads a whole small text file below the storage root.
+ *
+ * Trailing CR, LF, space and tab characters are stripped. Files that
+ * contain a NUL byte or do not fit in z - 1 bytes are rejected.
+ *
+ * @param n Absolute device path of the file.
+ * @param out Receives the NUL-terminated text (set to "" on read errors;
+ *            untouched when the file cannot be opened).
+ * @param z Size of out in bytes; must be at least 1.
+ * @return 0 on success, -1 on failure.
  */
 static int read_text(const char *n, char *out, size_t z)
 {
@@ -130,36 +142,58 @@ static int read_text(const char *n, char *out, size_t z)
 	return 0;
 }
 
-/* SqueezeOS appends builder and source revision lines to this file. Only
- * its bounded first line is the firmware identity used by the existing API. */
+/**
+ * @brief Reads the first line of a text file below the storage root.
+ *
+ * SqueezeOS appends builder and source revision lines to
+ * /etc/squeezeos.version; only its bounded first line is the firmware
+ * identity used by the existing API. Trailing whitespace is stripped.
+ *
+ * @param name Absolute device path of the file.
+ * @param out Receives the NUL-terminated line ("" on read errors).
+ * @param size Size of out in bytes; must be at least 2.
+ * @return 0 on success, -1 when the file cannot be read, the line contains
+ *         a NUL byte or is too long for out.
+ */
 static int read_first_line(const char *name, char *out, size_t size)
 {
 	char p[PATH_MAX];
 	FILE *f;
 	size_t length = 0;
 	int ch;
-	if (size < 2) return -1;
+	if (size < 2)
+		return -1;
 	path(p, sizeof p, name);
 	f = fopen(p, "r");
-	if (!f) return -1;
+	if (!f)
+		return -1;
 	while ((ch = fgetc(f)) != EOF && ch != '\n') {
 		if (!ch || length + 1 >= size) {
-			fclose(f); out[0] = 0; return -1;
+			fclose(f);
+			out[0] = 0;
+			return -1;
 		}
 		out[length++] = (char)ch;
 	}
-	if (ferror(f)) { fclose(f); out[0] = 0; return -1; }
+	if (ferror(f)) {
+		fclose(f);
+		out[0] = 0;
+		return -1;
+	}
 	fclose(f);
 	out[length] = 0;
-	while (length && strchr("\r\n \t", out[length-1])) out[--length] = 0;
+	while (length && strchr("\r\n \t", out[length - 1]))
+		out[--length] = 0;
 	return 0;
 }
 
 /**
- * @brief Read long.
- * @param n Capacity or item count associated with the operation.
- * @param d Numeric value for d.
- * @return Value produced by the operation.
+ * @brief Reads a non-negative decimal number from a file.
+ *
+ * @param n Absolute device path of the file.
+ * @param d Default returned on any failure.
+ * @return The value, or d when the file cannot be read, is not entirely a
+ *         decimal number, overflows or is negative.
  */
 static long read_long(const char *n, long d)
 {
@@ -175,9 +209,10 @@ static long read_long(const char *n, long d)
 #include "dynamic_layout.h"
 
 /**
- * @brief Handle exists.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether a path exists below the storage root.
+ *
+ * @param n Absolute device path.
+ * @return 1 when stat() succeeds, else 0.
  */
 static int exists(const char *n)
 {
@@ -188,9 +223,10 @@ static int exists(const char *n)
 }
 
 /**
- * @brief Handle directory.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether a path below the storage root is a directory.
+ *
+ * @param n Absolute device path.
+ * @return 1 for a directory (symlinks followed), else 0.
  */
 static int directory(const char *n)
 {
@@ -201,10 +237,11 @@ static int directory(const char *n)
 }
 
 /**
- * @brief Handle contains.
- * @param n Capacity or item count associated with the operation.
- * @param x Input text for x.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether a text file contains a substring.
+ *
+ * @param n Absolute device path of a file smaller than 8 KiB.
+ * @param x Substring to look for.
+ * @return 1 when the file was read and contains x, else 0.
  */
 static int contains(const char *n, const char *x)
 {
@@ -215,9 +252,12 @@ static int contains(const char *n, const char *x)
 static uint32_t le32(const unsigned char *p);
 
 /**
- * @brief Handle mem value.
- * @param name Name of the item to process.
- * @return Value produced by the operation.
+ * @brief Reads one field of /proc/meminfo.
+ *
+ * Matches the first occurrence of name anywhere in the file.
+ *
+ * @param name Field name such as "MemFree".
+ * @return The value in kB, or -1 when the file or field is missing.
  */
 static long mem_value(const char *name)
 {
@@ -232,8 +272,14 @@ static long mem_value(const char *name)
 }
 
 /**
- * @brief Handle resources.
- * @param i Object referenced by i.
+ * @brief Measures free memory and /tmp capacity.
+ *
+ * Available memory is MemFree + Buffers + Cached (+ SReclaimable when
+ * present). /tmp capacity comes from statvfs(), falling back to available
+ * memory when /tmp reports no blocks. Under a test root both values are
+ * read from test_* fixture files.
+ *
+ * @param i Inventory; memory_available_kb and tmp_available_bytes are set.
  */
 static void resources(info_t *i)
 {
@@ -262,9 +308,14 @@ static void resources(info_t *i)
 }
 
 /**
- * @brief Handle elf arm static.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks that a file is a statically linked 32-bit ARM ELF binary.
+ *
+ * Requires an ELFCLASS32 little-endian header with e_machine EM_ARM and no
+ * PT_INTERP or PT_DYNAMIC program header. Program headers are assumed to
+ * be 32 bytes (the ELF32 size).
+ *
+ * @param n Path of the file (used as given).
+ * @return 1 for a static ARM executable, 0 otherwise.
  */
 static int elf_arm_static(const char *n)
 {
@@ -296,8 +347,17 @@ static int elf_arm_static(const char *n)
 }
 
 /**
- * @brief Handle formatter.
- * @param i Object referenced by i.
+ * @brief Locates and qualifies the mkfs.ubifs formatter.
+ *
+ * Candidates are the persistent copy on /mnt/storage, /usr/sbin and the
+ * temporary /tmp copy, in that order; the first executable regular file is
+ * used. It must be a static ARM binary with the pinned MKFS_SHA256
+ * checksum. Under a test root the result is read from test_formatter_*
+ * fixture files.
+ *
+ * @param i Inventory; formatter_path, formatter_temporary, mkfs_tool,
+ *          formatter_checksum, formatter_version, formatter_reason ("ok" or
+ *          the first failure) and formatter_valid are set.
  */
 static void formatter(info_t *i)
 {
@@ -365,8 +425,10 @@ static void formatter(info_t *i)
 }
 
 /**
- * @brief Handle ubi count.
- * @return Value produced by the operation.
+ * @brief Counts UBI controller devices in sysfs.
+ *
+ * @return Number of /sys/class/ubi/ubi<N> directories (volumes such as
+ *         ubi0_1 are not counted); 0 when the class directory is missing.
  */
 static long ubi_count(void)
 {
@@ -394,8 +456,9 @@ static long ubi_count(void)
 }
 
 /**
- * @brief Handle flash size.
- * @return Value produced by the operation.
+ * @brief Reads the size of the UBI MTD partition (mtd1) from /proc/mtd.
+ *
+ * @return Size in bytes, or -1 when /proc/mtd or mtd1 is missing.
  */
 static long flash_size(void)
 {
@@ -416,8 +479,10 @@ static long flash_size(void)
 }
 
 /**
- * @brief Handle cpu.
- * @param i Object referenced by i.
+ * @brief Records the "Hardware" line of /proc/cpuinfo as the model.
+ *
+ * @param i Inventory; model is set when the line is found, otherwise left
+ *          unchanged.
  */
 static void cpu(info_t *i)
 {
@@ -433,10 +498,14 @@ static void cpu(info_t *i)
 }
 
 /**
- * @brief Handle expected id.
- * @param n Capacity or item count associated with the operation.
- * @param id Identifier of the requested item.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks that a stock volume name sits at an allowed volume ID.
+ *
+ * kernel/kernel_bak may be 0 or 3, cramfs/cramfs_bak 1 or 4 (A/B banks may
+ * be swapped), ubifs must be 2 and sbdata 5 or higher.
+ *
+ * @param n Volume name.
+ * @param id UBI volume ID.
+ * @return 1 when the name is known and the ID allowed, 0 otherwise.
  */
 static int expected_id(const char *n, int id)
 {
@@ -456,8 +525,12 @@ static int expected_id(const char *n, int id)
 }
 
 /**
- * @brief Handle mounts.
- * @param i Object referenced by i.
+ * @brief Inspects /proc/mounts for the storage, sbdata and applet mounts.
+ *
+ * @param i Inventory; sets mounted, mountpoint, fs_type and volume for a
+ *          UBIFS mount on /mnt/storage, sbdata_mounted for the sbdata
+ *          volume on /mnt/sbdata, and bind_mounted when the applet
+ *          directory is served from sbdata.
  */
 static void mounts(info_t *i)
 {
@@ -500,8 +573,16 @@ static void mounts(info_t *i)
 }
 
 /**
- * @brief Handle volumes.
- * @param i Object referenced by i.
+ * @brief Inventories the volumes of ubi0.
+ *
+ * Builds the comma-separated "id:name" list, flags volumes with unknown
+ * names or IDs, UBIFS-like names other than "ubifs", and corruption, and
+ * records type, size and corruption for the mounted production volume and
+ * for sbdata.
+ *
+ * @param i Inventory; volumes, forbidden, unexpected, bad_id, damaged,
+ *          ambiguous (production volume not matched exactly once),
+ *          volume_*, sbdata_* and sbdata_node are updated.
  */
 static void volumes(info_t *i)
 {
@@ -604,8 +685,13 @@ static void volumes(info_t *i)
 }
 
 /**
- * @brief Handle filesystems.
- * @param i Object referenced by i.
+ * @brief Measures total and free space of /mnt/storage and /mnt/sbdata.
+ *
+ * sbdata is measured only when it is mounted. Under a test root the values
+ * are read from test_* fixture files.
+ *
+ * @param i Inventory; fs_total, fs_free, sbdata_total and sbdata_free are
+ *          set.
  */
 static void filesystems(info_t *i)
 {
@@ -635,8 +721,14 @@ static void filesystems(info_t *i)
 }
 
 /**
- * @brief Handle collect.
- * @param i Object referenced by i.
+ * @brief Gathers the complete storage inventory.
+ *
+ * Numeric fields start at -1 (unknown) and flags at 0, then platform,
+ * firmware, mounts, UBI counters, volumes, filesystems, applet and boot
+ * integration files, tools, resources and the formatter are inspected.
+ * Read-only.
+ *
+ * @param i Inventory to fill; fully overwritten.
  */
 static void collect(info_t *i)
 {
@@ -660,7 +752,8 @@ static void collect(info_t *i)
 		snprintf(i->arch, sizeof i->arch, "%.63s", b);
 	if (!read_text("/proc/sys/kernel/osrelease", b, sizeof b))
 		snprintf(i->kernel, sizeof i->kernel, "%.127s", b);
-	read_first_line("/etc/squeezeos.version", i->firmware, sizeof i->firmware);
+	read_first_line(
+		"/etc/squeezeos.version", i->firmware, sizeof i->firmware);
 	if ((nl = strpbrk(i->firmware, "\r\n")))
 		*nl = 0;
 	mounts(i);
@@ -694,7 +787,16 @@ static void collect(info_t *i)
 	formatter(i);
 }
 
-/* Compare whole inventory tokens: "kernel" must not match "kernel_bak". */
+/**
+ * @brief Checks the inventory for an exact "id:name" volume entry.
+ *
+ * Whole tokens are compared, so "kernel" never matches "kernel_bak".
+ *
+ * @param i Inventory with a populated volumes list.
+ * @param id Volume ID.
+ * @param name Volume name.
+ * @return 1 when the entry is present, else 0.
+ */
 static int volume_named(const info_t *i, int id, const char *name)
 {
 	char token[96];
@@ -704,14 +806,29 @@ static int volume_named(const info_t *i, int id, const char *name)
 		size_t length = end ? (size_t)(end - p) : strlen(p);
 		if (length == strlen(token) && !memcmp(p, token, length))
 			return 1;
-		if (!end) break;
+		if (!end)
+			break;
 		p = end + 1;
 	}
 	return 0;
 }
 
-/* Read-only compatibility inspection; the shell initialization frontend
- * independently rechecks exact controller capacity and every write gate. */
+/**
+ * @brief Decides whether the device is supported for sbdata storage.
+ *
+ * Read-only compatibility inspection; the shell initialization frontend
+ * independently rechecks exact controller capacity and every write gate.
+ * Checks model, architecture, kernel, firmware, the stock volume layout for
+ * that firmware, the writable UBIFS mount, volume health, the full dynamic
+ * layout (layout_validate()) and, when sbdata does not exist yet, enough
+ * free PEBs for the 64 MiB target plus RESERVE_LEBS.
+ *
+ * @param i Inventory from collect().
+ * @param r Receives the reason: "supported_read_only" or the first failed
+ *          check.
+ * @param n Size of r in bytes.
+ * @return 1 when supported, 0 otherwise.
+ */
 static int compatible(const info_t *i, char *r, size_t n)
 {
 	long target =
@@ -771,7 +888,8 @@ static int compatible(const info_t *i, char *r, size_t n)
 	if (((!strcmp(i->firmware, "7.7.2 r9663") ||
 	      !strcmp(i->firmware, "7.7.3 r16676")) &&
 	     !layout77x && !primary773) ||
-	    (!strcmp(i->firmware, "9.0.1 r17084") && !layout901 && !layout77x)) {
+	    (!strcmp(i->firmware, "9.0.1 r17084") && !layout901 &&
+	     !layout77x)) {
 		snprintf(r, n, "missing_production_volume");
 		return 0;
 	}
@@ -793,12 +911,12 @@ static int compatible(const info_t *i, char *r, size_t n)
 		return 0;
 	}
 	{
-        layout_t layout;
-        if (!layout_validate(&layout)) {
-            snprintf(r, n, "%s", layout.reason);
-            return 0;
-        }
-    }
+		layout_t layout;
+		if (!layout_validate(&layout)) {
+			snprintf(r, n, "%s", layout.reason);
+			return 0;
+		}
+	}
 	if (target < 0 ||
 	    (!i->sbdata_present && i->avail_pebs < target + RESERVE_LEBS)) {
 		snprintf(r, n, "insufficient_capacity_with_reserve");
@@ -809,11 +927,18 @@ static int compatible(const info_t *i, char *r, size_t n)
 }
 
 /**
- * @brief Handle prepare ok.
- * @param i Object referenced by i.
- * @param r Mutable text buffer for r.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Evaluates the preconditions for preparing sbdata.
+ *
+ * After compatible() it checks geometry, UBIFS support, device nodes,
+ * tools, the formatter, RAM, /tmp space, applets, rcS.local and the sbdata
+ * type. Even when every check passes the reason becomes
+ * "migration_and_mount_safety_pending" and 0 is returned, because the
+ * legacy native preparation path is deliberately disabled.
+ *
+ * @param i Inventory from collect().
+ * @param r Receives the reason for the result.
+ * @param n Size of r in bytes.
+ * @return Always 0 in this release.
  */
 static int prepare_ok(const info_t *i, char *r, size_t n)
 {
@@ -880,9 +1005,12 @@ static int prepare_ok(const info_t *i, char *r, size_t n)
 }
 
 /**
- * @brief Handle state.
- * @param i Object referenced by i.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Classifies the Extended Storage installation state.
+ *
+ * @param i Inventory from collect().
+ * @return "complete" when sbdata, its mounts, boot integration and applets
+ *         are all present; "partial" when any sbdata or boot artefact
+ *         exists; otherwise "absent". Static strings.
  */
 static const char *state(const info_t *i)
 {
@@ -897,8 +1025,10 @@ static const char *state(const info_t *i)
 }
 
 /**
- * @brief Handle output.
- * @param i Object referenced by i.
+ * @brief Prints the schema=2 inventory and compatibility result for
+ *        "info" and "check".
+ *
+ * @param i Inventory from collect().
  */
 static void output(const info_t *i)
 {
@@ -943,8 +1073,9 @@ static void output(const info_t *i)
 }
 
 /**
- * @brief Handle status.
- * @param i Object referenced by i.
+ * @brief Prints the schema=3 storage status used by the storage manager.
+ *
+ * @param i Inventory from collect().
  */
 static void status(const info_t *i)
 {
@@ -997,9 +1128,11 @@ static void status(const info_t *i)
 }
 
 /**
- * @brief Handle prepare.
- * @param i Object referenced by i.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Implements "prepare": prints status plus the preparation verdict.
+ *
+ * @param i Inventory from collect().
+ * @return 0 when preparation is ready, 2 otherwise (always 2 while
+ *         prepare_ok() is disabled).
  */
 static int prepare(const info_t *i)
 {
@@ -1022,9 +1155,14 @@ static int prepare(const info_t *i)
 }
 
 /**
- * @brief Handle verify.
- * @param i Object referenced by i.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Implements "verify": checks a completed Extended Storage install.
+ *
+ * Prints the status followed by the verdict, its reason and recovery
+ * advice.
+ *
+ * @param i Inventory from collect().
+ * @return 0 when sbdata, its mounts, applets and boot integration are all
+ *         valid, 3 otherwise.
  */
 static int verify(const info_t *i)
 {
@@ -1064,9 +1202,10 @@ static int verify(const info_t *i)
 }
 
 /**
- * @brief Handle le32.
- * @param p Input text for p.
- * @return Value produced by the operation.
+ * @brief Loads a 32-bit little-endian value.
+ *
+ * @param p Source; 4 bytes are read.
+ * @return The decoded value.
  */
 static uint32_t le32(const unsigned char *p)
 {
@@ -1075,9 +1214,10 @@ static uint32_t le32(const unsigned char *p)
 }
 
 /**
- * @brief Handle le64.
- * @param p Input text for p.
- * @return Value produced by the operation.
+ * @brief Loads a 64-bit little-endian value.
+ *
+ * @param p Source; 8 bytes are read.
+ * @return The decoded value.
  */
 static uint64_t le64(const unsigned char *p)
 {
@@ -1085,9 +1225,14 @@ static uint64_t le64(const unsigned char *p)
 }
 
 /**
- * @brief Handle inspect.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Implements "inspect-superblock": decodes a UBIFS superblock node.
+ *
+ * Reads the first 128 bytes of the file or device and prints the
+ * superblock fields as key=value lines.
+ *
+ * @param n Path of the image or volume device (used as given).
+ * @return 0 for a valid superblock, 2 when the magic or node type is
+ *         wrong, 65 for a short read, 66 when the file cannot be opened.
  */
 static int inspect(const char *n)
 {
@@ -1135,9 +1280,13 @@ static int inspect(const char *n)
 }
 
 /**
- * @brief Verify module.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Implements "verify-module": checks the pinned UBIFS kernel module.
+ *
+ * Prints path, size, SHA-256 and verdict.
+ *
+ * @param n Path of the module file (used as given).
+ * @return 0 when it is a regular file of the expected size and SHA-256,
+ *         2 otherwise.
  */
 static int verify_module(const char *n)
 {
@@ -1164,9 +1313,13 @@ static int verify_module(const char *n)
 }
 
 /**
- * @brief Verify sbdata image.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Implements "verify-sbdata-image": checks the pinned sbdata image.
+ *
+ * Prints path, size, SHA-256 and verdict.
+ *
+ * @param n Path of the image file (used as given).
+ * @return 0 when it is a regular file of the expected size and SHA-256,
+ *         2 otherwise.
  */
 static int verify_sbdata_image(const char *n)
 {
@@ -1193,10 +1346,12 @@ static int verify_sbdata_image(const char *n)
 }
 
 /**
- * @brief Compare two regular files without depending on a firmware cmp tool.
- * @param first Original file pathname.
- * @param second Copied file pathname.
- * @return Zero for identical readable files, two for differences or errors.
+ * @brief Compares two files byte for byte without a firmware cmp tool.
+ *
+ * @param first Original file path.
+ * @param second Copied file path.
+ * @return 0 when both files are readable and identical, 2 when they differ
+ *         or either cannot be read.
  */
 static int verify_copy(const char *first, const char *second)
 {
@@ -1224,10 +1379,19 @@ done:
 }
 
 /**
- * @brief Run the program entry point.
- * @param argc Number of command-line arguments.
- * @param argv Command-line argument vector.
- * @return Process exit status.
+ * @brief Entry point of sb-storage-helper.
+ *
+ * Dispatches one command: archive-crashlogs, --version, validate-layout,
+ * validate-target, validate-controller-node, validate-target-node,
+ * verify-copy, inspect-superblock, verify-module, verify-sbdata-image,
+ * info, check, storage-status, prepare and verify. "install" and "expand"
+ * are permanently refused. Nothing here mutates storage.
+ *
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @return 0 on success; 2 for a failed validation or an incompatible
+ *         "check"; 3 for a failed "verify"; 64 for usage errors; 78 for
+ *         disabled commands; other codes as returned by the subcommand.
  */
 int main(int argc, char **argv)
 {
@@ -1259,7 +1423,9 @@ int main(int argc, char **argv)
 	if (argc != 2) {
 		fprintf(stderr,
 			"usage: sb-storage-helper "
-			"--version|validate-layout|validate-target|validate-controller-node|validate-target-node|info|check|storage-status|prepare|install|verify|"
+			"--version|validate-layout|validate-target|validate-"
+			"controller-node|validate-target-node|info|check|"
+			"storage-status|prepare|install|verify|"
 			"verify-module FILE|verify-sbdata-image "
 			"FILE|inspect-superblock FILE|expand\n");
 		return 64;

@@ -1,6 +1,17 @@
+/* Pure HTTP policy for music streaming: single byte-range selection and
+ * hex encoding of stream tokens. No sockets, files or allocation. */
 #include "music_http.h"
 #include <string.h>
 
+/**
+ * @brief Parses an unsigned decimal number and advances the input pointer.
+ *
+ * @param input Pointer to the parse position; advanced past the digits on
+ *              success, left unchanged on failure.
+ * @param out Receives the parsed value on success.
+ * @return 1 on success, 0 when no digit is present or the value would
+ *         overflow uint64_t.
+ */
 static int number(const char **input, uint64_t *out)
 {
 	const char *p = *input;
@@ -18,6 +29,22 @@ static int number(const char **input, uint64_t *out)
 	return 1;
 }
 
+/**
+ * @brief Selects the response status and byte span for a Range header.
+ *
+ * Accepts exactly one "bytes=first-last", "bytes=first-" or "bytes=-suffix"
+ * range. Parsing is bounded to 63 bytes even for a caller that bypassed the
+ * HTTP header bound; multipart ranges, whitespace and trailing garbage are
+ * rejected. A last offset beyond the end is clamped and a suffix longer than
+ * the resource selects the whole resource.
+ *
+ * @param size Total size of the resource in bytes.
+ * @param range Value of the Range header, or NULL when absent.
+ * @return {200, 0, size} without a range, {206, first, length} for a
+ *         satisfiable range, and status 416 with length 0 for a malformed
+ *         or unsatisfiable range (including any range on an empty
+ *         resource).
+ */
 sb_music_http_range sb_music_http_select(uint64_t size, const char *range)
 {
 	sb_music_http_range r = {200, 0, size};
@@ -56,6 +83,17 @@ sb_music_http_range sb_music_http_select(uint64_t size, const char *range)
 	return r;
 }
 
+/**
+ * @brief Decodes a 64-character lowercase hex stream token.
+ *
+ * token is written only when the whole input is valid.
+ *
+ * @param s Hex text; need not be NUL-terminated.
+ * @param n Length of s; must be exactly 64.
+ * @param token Receives the SB_MUSIC_TOKEN_BYTES decoded bytes.
+ * @return 1 on success, 0 for NULL arguments, a wrong length or any
+ *         character outside [0-9a-f].
+ */
 int sb_music_token_decode(const char *s,
 			  size_t n,
 			  unsigned char token[SB_MUSIC_TOKEN_BYTES])
@@ -81,6 +119,12 @@ int sb_music_token_decode(const char *s,
 	return 1;
 }
 
+/**
+ * @brief Encodes a stream token as 64 lowercase hex characters.
+ *
+ * @param token SB_MUSIC_TOKEN_BYTES bytes to encode.
+ * @param hex Receives the NUL-terminated hex text (65 bytes).
+ */
 void sb_music_token_encode(const unsigned char token[SB_MUSIC_TOKEN_BYTES],
 			   char hex[65])
 {

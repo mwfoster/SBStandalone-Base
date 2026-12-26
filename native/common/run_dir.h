@@ -8,6 +8,13 @@
 #define SB_RUN_DIR_H
 #include <stdlib.h>
 
+/**
+ * @brief Returns the shared runtime directory.
+ *
+ * @return $SB_RUN_DIR when set and non-empty, otherwise
+ *         "/tmp/standalonebase". The pointer refers to the environment or
+ *         a string literal and must not be freed.
+ */
 static inline const char *sb_run_dir(void)
 {
 	const char *run = getenv("SB_RUN_DIR");

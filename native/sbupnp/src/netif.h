@@ -1,7 +1,10 @@
+/* sbupnp network interface selection and presence-failure accounting. */
 #ifndef SBUPNP_NETIF_H
 #define SBUPNP_NETIF_H
 #include <stddef.h>
-int sbupnp_interface_allowed(const char *name, unsigned flags, const char *ipv4);
+int sbupnp_interface_allowed(const char *name,
+			     unsigned flags,
+			     const char *ipv4);
 int sbupnp_choose_interface(const char *requested, char *name, size_t capacity);
 #define SBUPNP_IFACE_MAX_FAILURES 12
 /* Consecutive-failure accounting for the 5s interface presence check.

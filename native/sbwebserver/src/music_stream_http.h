@@ -1,3 +1,6 @@
+/*
+ * HTTP front end for /music/stream/<token> (music_stream_http.c).
+ */
 #ifndef SB_MUSIC_STREAM_HTTP_H
 #define SB_MUSIC_STREAM_HTTP_H
 #include "mongoose.h"

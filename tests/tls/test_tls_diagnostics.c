@@ -11,7 +11,14 @@
 
 static char records[8192];
 
-/** Capture syslog records for assertions instead of writing to system logs. */
+/**
+ * @brief Appends a syslog record to records instead of the system log.
+ *
+ * Replaces syslog() for tls_diagnostics.h via a macro.
+ *
+ * @param priority Syslog priority; ignored.
+ * @param format printf-style format string followed by its arguments.
+ */
 static void capture(int priority, const char *format, ...)
 {
 	va_list args;
@@ -27,8 +34,16 @@ static void capture(int priority, const char *format, ...)
 #define syslog capture
 #include "../../native/sbproxy/tls_diagnostics.h"
 
-/** Exercise default-off and enabled diagnostics with adversarial synthetic
- * text. */
+/**
+ * @brief Verifies TLS diagnostics are opt-in, informative and redacted.
+ *
+ * Checks that nothing is logged without SBPROXY_TLS_DIAGNOSTICS, and that
+ * with it the host, curl code, attempted peer and TLS error detail are
+ * logged while URL credentials, query tokens, headers and body data are
+ * never logged.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	sb_http_trace trace = {"test-tls-1", 0};

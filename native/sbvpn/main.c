@@ -82,12 +82,28 @@ static void verify_invalidate(void);
 static void traffic_sample_now(void);
 static void verify_location_schedule(void);
 
+/**
+ * @brief Requests a clean shutdown of the manager loop from a signal handler.
+ *
+ * Installed for SIGTERM and SIGINT; only sets the async-signal-safe quitting
+ * flag, which main() checks once per poll iteration.
+ *
+ * @param sig Signal number; unused.
+ */
 static void signal_stop(int sig)
 {
 	(void)sig;
 	quitting = 1;
 }
 
+/**
+ * @brief Changes the manager state and appends a log entry when it differs.
+ *
+ * The log is a 16-entry ring buffer of "<unix time> <state>" lines served by
+ * GET /logs. Setting the current state again is a no-op.
+ *
+ * @param s New state name, e.g. "CONNECTED"; truncated to fit g.state.
+ */
 static void state(const char *s)
 {
 	if (strcmp(g.state, s)) {
@@ -100,6 +116,16 @@ static void state(const char *s)
 	}
 }
 
+/**
+ * @brief Records an error, logs its code and moves to the ERROR state.
+ *
+ * Stores code as the error category and message as the last error shown in
+ * /status, appends the code (at most 48 characters) to the log ring, and
+ * invalidates any public-IP and location verification.
+ *
+ * @param code    Machine-readable error category, e.g. "VPN_TLS_ERROR".
+ * @param message Human-readable description; truncated to fit g.error.
+ */
 static void error(const char *code, const char *message)
 {
 	snprintf(g.logs[g.log_count++ % 16],
@@ -113,12 +139,29 @@ static void error(const char *code, const char *message)
 	state("ERROR");
 }
 
+/**
+ * @brief Builds an RPC reply envelope of the form {"status":N,"data":...}.
+ *
+ * @param status HTTP-style status code to report.
+ * @param data   Raw JSON value to embed verbatim; NULL embeds "{}".
+ * @return Heap-allocated JSON string the caller must free, or NULL when
+ *         allocation fails.
+ */
 static char *response(int status, const char *data)
 {
 	return mg_mprintf(
 		"{\"status\":%d,\"data\":%s}", status, data ? data : "{}");
 }
 
+/**
+ * @brief Builds an RPC error reply carrying an error code and message.
+ *
+ * @param status  HTTP-style status code to report.
+ * @param code    Machine-readable error code; JSON-escaped.
+ * @param message Human-readable message; JSON-escaped.
+ * @return Heap-allocated reply the caller must free, or NULL when allocation
+ *         fails.
+ */
 static char *failure(int status, const char *code, const char *message)
 {
 	char *data = mg_mprintf(
@@ -128,6 +171,19 @@ static char *failure(int status, const char *code, const char *message)
 	return r;
 }
 
+/**
+ * @brief Copies a top-level JSON string member into a bounded buffer.
+ *
+ * The temporary decoded copy is wiped before it is freed when it fits, so
+ * this is also used for credentials.
+ *
+ * @param j    JSON object to read.
+ * @param name Top-level member name (looked up as "$.name").
+ * @param out  Receives the NUL-terminated string; untouched on failure.
+ * @param cap  Size of out in bytes, including the terminator.
+ * @return 0 on success, -1 if the member is missing, not a string or does not
+ *         fit in cap.
+ */
 static int get(struct mg_str j, const char *name, char *out, size_t cap)
 {
 	char path[80];
@@ -143,12 +199,29 @@ static int get(struct mg_str j, const char *name, char *out, size_t cap)
 	return 0;
 }
 
+/**
+ * @brief Tests whether an entry exists in the private configuration store.
+ *
+ * Symbolic links are not followed, so a dangling link also counts as present.
+ *
+ * @param name File name relative to the store directory (g.store).
+ * @return Nonzero if the entry exists, 0 otherwise.
+ */
 static int exists(const char *name)
 {
 	struct stat st;
 	return !fstatat(g.store, name, &st, AT_SYMLINK_NOFOLLOW);
 }
 
+/**
+ * @brief Reads and validates a stored profile document by identifier.
+ *
+ * @param id Profile identifier; must pass vpn_id() (32 hex characters).
+ * @return Heap-allocated profile JSON (schema 1) that the caller must wipe
+ *         and free because it may contain credentials, or NULL if the id is
+ *         invalid, the file is missing or unreadable, or the JSON or schema is
+ *         invalid.
+ */
 static char *load_profile(const char *id)
 {
 	char name[48];
@@ -164,6 +237,11 @@ static char *load_profile(const char *id)
 	return s;
 }
 
+/**
+ * @brief Atomically writes the current g.settings to settings.json.
+ *
+ * @return 0 on success, -1 on allocation or store write failure.
+ */
 static int save_settings(void)
 {
 	char *s = mg_mprintf(
@@ -182,6 +260,19 @@ static int save_settings(void)
 	return r;
 }
 
+/**
+ * @brief Loads settings.json into g.settings after strict type validation.
+ *
+ * Defaults reconnect and dns to enabled before reading. Every known boolean
+ * member must be a JSON boolean and every string member a JSON string when
+ * present; the whole file is rejected otherwise. A missing file is not an
+ * error.
+ *
+ * @return 0 on success or when the file does not exist, -1 if the file exists
+ *         but cannot be read, is invalid JSON, has the wrong schema or type,
+ *         or names an invalid selected profile. Values parsed before a late
+ *         failure may already be applied.
+ */
 static int load_settings(void)
 {
 	g.settings.reconnect = g.settings.dns = 1;
@@ -236,6 +327,15 @@ static int load_settings(void)
 	return (*g.settings.selected && !vpn_id(g.settings.selected)) ? -1 : 0;
 }
 
+/**
+ * @brief Persists the requested connection state to session.json.
+ *
+ * The runtime session journal lets a restarted manager restore whether the
+ * user wanted the VPN up, independently of the startup setting.
+ *
+ * @param enabled Nonzero if a connection is requested.
+ * @return 0 on success, -1 on allocation or store write failure.
+ */
 static int session(int enabled)
 {
 	char *s = mg_mprintf("{\"schema\":1,\"enabled\":%s}",
@@ -245,6 +345,17 @@ static int session(int enabled)
 	return r;
 }
 
+/**
+ * @brief Probes the device and system for everything the VPN requires.
+ *
+ * Reads the firmware version, checks that the board matches the build target,
+ * requires root with CAP_NET_ADMIN, an OpenVPN 2.5+ 2.x binary, a usable
+ * /dev/net/tun character device (10:200), ip6tables when IPv6 is present, an
+ * atomically writable resolver when VPN DNS is enabled, and disabled IP
+ * forwarding. Sets g.available and g.version; on the first failed check calls
+ * error() with VPN_NOT_AVAILABLE or a more specific code and returns.
+ * Runs openvpn --version synchronously with a 2 second timeout.
+ */
 static void detect(void)
 {
 	g.available = 0;
@@ -300,7 +411,8 @@ static void detect(void)
 		model[n] = 0;
 		fclose(mf);
 	}
-	const char *detected64 = strstr(model, "RG35XX") ? "rg35xxh" : "unknown";
+	const char *detected64 =
+		strstr(model, "RG35XX") ? "rg35xxh" : "unknown";
 	if (strcmp(detected64, g.device)) {
 		snprintf(g.device, sizeof g.device, "%s", detected64);
 		error("VPN_NOT_AVAILABLE",
@@ -390,6 +502,15 @@ static void detect(void)
 	state("DISCONNECTED");
 }
 
+/**
+ * @brief Builds the JSON capability report served by GET /capabilities.
+ *
+ * Reports device, firmware, OpenVPN path and version, the unavailability
+ * reason, kill-switch availability, IPv6 protection status and fixed limits.
+ *
+ * @return Heap-allocated JSON object the caller must free, or NULL when
+ *         allocation fails.
+ */
 static char *capabilities(void)
 {
 	char *s = mg_mprintf(
@@ -412,6 +533,12 @@ static char *capabilities(void)
 	return s;
 }
 
+/**
+ * @brief Serializes the current g.settings as a public JSON object.
+ *
+ * @return Heap-allocated JSON object the caller must free, or NULL when
+ *         allocation fails.
+ */
 static char *settings_json(void)
 {
 	return mg_mprintf("{\"startup\":%s,\"reconnect\":%s,\"kill\":%s,"
@@ -428,6 +555,16 @@ static char *settings_json(void)
 
 static char *verification_json(void);
 
+/**
+ * @brief Builds the full JSON status report served by GET /status.
+ *
+ * Loads the selected profile to report its name and configured country (the
+ * stored copy is wiped afterwards) and embeds the verification and traffic
+ * objects. The active profile id is only reported while CONNECTED.
+ *
+ * @return Heap-allocated JSON object the caller must free, or NULL when
+ *         allocation fails.
+ */
 static char *status_json(void)
 {
 	char profile_name[129] = "", country[80] = "";
@@ -466,7 +603,7 @@ static char *status_json(void)
 		(long)g.public_checked,
 		MG_ESC(g.verified_country),
 		MG_ESC(g.network.routes ? VPN_INTERFACE : ""),
-		MG_ESC(g.network.routes?g.network.tunnel_address:""),
+		MG_ESC(g.network.routes ? g.network.tunnel_address : ""),
 		MG_ESC(g.endpoint),
 		MG_ESC(g.network.protocol),
 		g.connected_at ? (long)(time(NULL) - g.connected_at) : 0L,
@@ -494,6 +631,16 @@ static char *status_json(void)
 	return out;
 }
 
+/**
+ * @brief Begins stopping the OpenVPN child and aborts endpoint resolution.
+ *
+ * Samples and pauses traffic accounting, sends SIGTERM to the child once and
+ * arms an 8 second deadline after which tick() sends SIGKILL, invalidates
+ * verification and clears the connection time. Any resolver child is killed
+ * with SIGKILL and reaped synchronously and its pipe closed. The OpenVPN
+ * child itself is reaped later by tick(). Only an unreaped direct child can
+ * be signalled, so PID reuse is impossible.
+ */
 static void stop_child(void)
 {
 	traffic_sample_now();
@@ -519,11 +666,34 @@ static void stop_child(void)
 	g.resolving = 0;
 }
 
+/**
+ * @brief Atomically writes a private file into the runtime directory.
+ *
+ * @param name File name relative to the runtime directory (g.run).
+ * @param text NUL-terminated contents to write.
+ * @return 0 on success, -1 on failure.
+ */
 static int private_runtime_file(const char *name, const char *text)
 {
 	return vpn_store_write(g.run, name, text);
 }
 
+/**
+ * @brief Stages the selected profile and starts OpenVPN as a managed child.
+ *
+ * Refuses to run if the reserved interface already exists. Writes the
+ * credentials file (when the profile needs it) and a sanitized client.ovpn
+ * that pins the resolved endpoint, forces the managed device, disables pushed
+ * routes, compression and interactive retries, installs this binary as the
+ * up/down hook and enables a management socket with hold. Forks OpenVPN with
+ * stdin on /dev/null, stdout and stderr on a diagnostics pipe (g.output),
+ * PR_SET_PDEATHSIG and nice 10, then records the process identity. All
+ * decoded secrets are wiped before return. On failure the staged files are
+ * removed unless a child was started.
+ *
+ * @return 0 when the child was started, -1 on failure; most failures call
+ *         error(), but fd-limit and pipe failures return without one.
+ */
 static int launch_profile(void)
 {
 	if (if_nametoindex(VPN_INTERFACE)) {
@@ -700,6 +870,13 @@ bad:
 	return -1;
 }
 
+/**
+ * @brief Updates the active profile's last_success timestamp after connecting.
+ *
+ * Rewrites the stored profile only if it already has a last_success member and
+ * the stored value is at least one hour old, to limit flash writes. The
+ * member is replaced in place as a JSON string of the current Unix time.
+ */
 static void stamp_success(void)
 {
 	char *stored = load_profile(g.active);
@@ -730,6 +907,12 @@ static void stamp_success(void)
 	free(stored);
 }
 
+/**
+ * @brief Resets the verified location and the location verification state.
+ *
+ * The state becomes "unverified" when country verification is enabled and
+ * "disabled" otherwise. Does not touch the location cache.
+ */
 static void location_clear(void)
 {
 	memset(&g.location, 0, sizeof g.location);
@@ -742,6 +925,13 @@ static void location_clear(void)
 	g.location_pending = 0;
 }
 
+/**
+ * @brief Cancels any verification request and forgets verified results.
+ *
+ * Marks an in-flight verification connection for closing; an unfinished
+ * location lookup resets its cache slot's attempt time so it can be retried.
+ * Clears the public IP, its timestamps and error, and the location state.
+ */
 static void verify_invalidate(void)
 {
 	if (g.verify) {
@@ -760,6 +950,16 @@ static void verify_invalidate(void)
 	location_clear();
 }
 
+/**
+ * @brief Records a failed public-IP or location verification.
+ *
+ * A location failure marks the location "unavailable" and stores the message
+ * in the current cache slot. A public-IP failure also clears the public IP and
+ * location and marks the public-IP state "unavailable".
+ *
+ * @param country Nonzero for a location lookup, 0 for a public-IP lookup.
+ * @param message Human-readable reason; truncated to fit.
+ */
 static void verify_failure(int country, const char *message)
 {
 	if (country) {
@@ -782,6 +982,12 @@ static void verify_failure(int country, const char *message)
 	}
 }
 
+/**
+ * @brief Publishes a cached location result as the current verified location.
+ *
+ * @param i Location cache slot index; must be below 8 and hold a valid
+ *          result.
+ */
 static void location_restore(unsigned i)
 {
 	g.location = g.location_cache[i].location;
@@ -795,6 +1001,17 @@ static void location_restore(unsigned i)
 
 static void verify_event(struct mg_connection *, int, void *);
 
+/**
+ * @brief Opens an HTTP connection to the local HTTPS proxy for verification.
+ *
+ * Sets the "checking" state and an 8 second deadline, then connects to
+ * 127.0.0.1:8765 with verify_event() as the handler. g.verify_starting lets
+ * the handler adopt the connection for events Mongoose emits before
+ * mg_http_connect() returns.
+ *
+ * @param country Nonzero to look up the location of g.country_ip, 0 to look
+ *                up the public IPv4 address.
+ */
 static void verify_start(int country)
 {
 	g.verify_country = country;
@@ -808,15 +1025,25 @@ static void verify_start(int country)
 		g.verify_error[0] = 0;
 	}
 	/* Mongoose can emit OPEN/RESOLVE/CONNECT before connect returns. */
- g.verify_starting=1;
+	g.verify_starting = 1;
 	g.verify = mg_http_connect(
 		&g.mgr, "http://127.0.0.1:8765", verify_event, NULL);
- g.verify_starting=0;
+	g.verify_starting = 0;
 	if (!g.verify)
 		verify_failure(country,
 			       "HTTPS proxy connection could not be started");
 }
 
+/**
+ * @brief Starts or schedules a location lookup for the verified public IP.
+ *
+ * Does nothing unless country verification is enabled, a public IP is known
+ * and the tunnel is CONNECTED. Defers while another request is in flight.
+ * Reuses a cached result (valid or failed) for the same IP for one hour and
+ * allows at most one new lookup per minute globally, marking the location
+ * "pending" otherwise. A new lookup claims the next of 8 round-robin cache
+ * slots.
+ */
 static void verify_location_schedule(void)
 {
 	if (!g.settings.country_verify || !*g.public_ip ||
@@ -862,9 +1089,25 @@ static void verify_location_schedule(void)
 	verify_start(1);
 }
 
+/**
+ * @brief Mongoose event handler for public-IP and location verification.
+ *
+ * Ignores and closes connections other than g.verify, and closes the request
+ * if the tunnel is no longer CONNECTED or its generation changed. On connect
+ * it sends a GET through the HTTPS proxy to api.ipify.org or ipwho.is. A 200
+ * response is parsed with vpn_verify_ip() or vpn_verify_location() and the
+ * result stored; errors, timeouts, incomplete responses and responses over
+ * 8 KiB are recorded via verify_failure(). On close a successful public-IP
+ * check triggers a pending location lookup.
+ *
+ * @param c     Connection the event belongs to.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data  Event data; a struct mg_http_message for MG_EV_HTTP_MSG.
+ */
 static void verify_event(struct mg_connection *c, int event, void *data)
 {
-	if(g.verify_starting&&!g.verify)g.verify=c;
+	if (g.verify_starting && !g.verify)
+		g.verify = c;
 	if (event == MG_EV_OPEN)
 		return;
 	if (g.verify != c) {
@@ -969,6 +1212,12 @@ static void verify_event(struct mg_connection *c, int event, void *data)
 	}
 }
 
+/**
+ * @brief Starts a public-IP verification if one is due.
+ *
+ * Runs only while CONNECTED with no request in flight, at most once per
+ * minute per connection generation; a new generation may verify at once.
+ */
 static void verify_public(void)
 {
 	uint64_t now = mg_millis();
@@ -981,6 +1230,15 @@ static void verify_public(void)
 	verify_start(0);
 }
 
+/**
+ * @brief Builds the JSON verification object embedded in the status report.
+ *
+ * Includes public-IP and location states, errors, last success times, result
+ * ages in seconds and the seconds until another public-IP check is allowed.
+ *
+ * @return Heap-allocated JSON object the caller must free, or NULL when
+ *         allocation fails.
+ */
 static char *verification_json(void)
 {
 	uint64_t now = mg_millis();
@@ -1016,6 +1274,13 @@ static char *verification_json(void)
 		(unsigned long long)location_age);
 }
 
+/**
+ * @brief Takes a traffic counter sample for the tunnel interface.
+ *
+ * Does nothing unless traffic accounting is running, tunnel routes are
+ * installed and accounting belongs to the active profile. Missing counters
+ * are recorded via vpn_traffic_missing().
+ */
 static void traffic_sample_now(void)
 {
 	if (!g.traffic.running || !g.network.routes ||
@@ -1029,6 +1294,17 @@ static void traffic_sample_now(void)
 			&g.traffic, &sample, mg_millis(), (int64_t)time(NULL));
 }
 
+/**
+ * @brief Classifies one line of OpenVPN management or log output.
+ *
+ * Cipher negotiation, authentication, TLS and interactive password prompts
+ * set an error, stop the child and (except TLS errors) suppress automatic
+ * retries via g.auth_failed. A CONNECTED,SUCCESS state marks management as
+ * ready; a RECONNECTING state sets RECONNECTING and stops the child so the
+ * manager restarts it under its own policy.
+ *
+ * @param line NUL-terminated text to inspect; not modified.
+ */
 static void management_line(char *line)
 {
 	if ((strstr(line, "AUTH_FAILED") &&
@@ -1067,6 +1343,14 @@ static void management_line(char *line)
 	}
 }
 
+/**
+ * @brief Drains the OpenVPN stdout/stderr pipe and reacts to fatal messages.
+ *
+ * Reads up to eight non-blocking chunks of at most 4 KiB per call. Each chunk
+ * is passed to management_line() and checked for option, TUN and key loading
+ * errors, which set an error, stop the child and suppress retries. Each
+ * buffer is wiped after use. Matching is per chunk, not per line.
+ */
 static void read_diagnostics(void)
 {
 	if (g.output < 0)
@@ -1105,6 +1389,16 @@ static void read_diagnostics(void)
 	}
 }
 
+/**
+ * @brief Connects to or reads from the OpenVPN management socket.
+ *
+ * While no connection exists, tries to connect and verifies with SO_PEERCRED
+ * that the peer is the owned child running as this user, then sends
+ * "state on", "log on" and "hold release". Otherwise performs one read,
+ * appends it to a bounded line buffer and passes every complete line to
+ * management_line(). Overflowing the 8 KiB buffer stops the child; EOF closes
+ * the socket.
+ */
 static void read_management(void)
 {
 	if (g.child <= 0)
@@ -1175,6 +1469,19 @@ static void read_management(void)
 	g.management_used = left;
 }
 
+/**
+ * @brief Validates the selected profile and starts resolving its endpoint.
+ *
+ * Parses the profile, rediscovers the physical network and checks routing
+ * policy, then picks the remote from g.retries and forks a resolver child
+ * that writes one IPv4 address (chosen round-robin among up to 8 results) to
+ * a non-blocking pipe read by tick(). With the kill switch the remote must be
+ * a literal IPv4 address. Sets an 8 second deadline and the CONNECTING or
+ * RECONNECTING state.
+ *
+ * @return 0 when the resolver was started, -1 on failure (most failures call
+ *         error(); a route conflict also blocks automatic retries).
+ */
 static int begin_resolve(void)
 {
 	g.restart_requested = 0;
@@ -1291,6 +1598,19 @@ static int begin_resolve(void)
 	return 0;
 }
 
+/**
+ * @brief Runs one iteration of the connection state machine.
+ *
+ * Collects a resolver result and launches OpenVPN behind the network guard,
+ * or fails on timeout or resolver exit. Reads child output, reaps an exited
+ * child and cleans up its network state, then schedules a retry with
+ * exponential backoff (1 s doubling to 64 s), a profile switch, or an error.
+ * Escalates to SIGKILL after the stop deadline, applies routes and DNS once
+ * both the management state and up hook are ready, and enforces the 60 second
+ * connection deadline. While CONNECTED, samples traffic every 2 seconds and
+ * every 3 seconds checks DNS ownership and that the physical network has not
+ * changed, reconnecting if it has.
+ */
 static void tick(void)
 {
 	uint64_t now = mg_millis();
@@ -1329,9 +1649,11 @@ static void tick(void)
 			int timed_out = now >= g.deadline;
 			stop_child();
 			error("VPN_SERVER_UNREACHABLE",
-			      timed_out ? "VPN endpoint DNS resolution timed out"
-					: "VPN endpoint DNS resolution failed");
-			g.retry_at = g.settings.reconnect ? now + 30000 : UINT64_MAX;
+			      timed_out
+				      ? "VPN endpoint DNS resolution timed out"
+				      : "VPN endpoint DNS resolution failed");
+			g.retry_at =
+				g.settings.reconnect ? now + 30000 : UINT64_MAX;
 			g.retries++;
 		}
 	}
@@ -1464,6 +1786,16 @@ static void tick(void)
 	}
 }
 
+/**
+ * @brief Builds a JSON array of public views of all stored profiles.
+ *
+ * Scans at most 128 store entries for "<32 hex>.json" files and skips any
+ * that fail to load or convert.
+ *
+ * @return Heap-allocated JSON array the caller must free, or NULL when
+ *         allocation fails, the store cannot be opened, the 64 KiB output
+ *         bound would be exceeded, or more than VPN_PROFILES profiles exist.
+ */
 static char *profile_list(void)
 {
 	char *out = calloc(1, 65536);
@@ -1514,6 +1846,23 @@ static char *profile_list(void)
 	return out;
 }
 
+/**
+ * @brief Reads a profile string field from a request, falling back to the
+ *        stored profile.
+ *
+ * The decoded value is zeroed before it is freed.
+ *
+ * @param body     Request body searched first.
+ * @param old      Stored profile JSON searched when body lacks the field.
+ * @param key      Top-level member name.
+ * @param out      Receives the value, or "" when absent from both; untouched
+ *                 when the value is invalid.
+ * @param cap      Size of out in bytes, including the terminator.
+ * @param required Nonzero if the field must be present and non-empty.
+ * @return 0 on success or when an optional field is absent, -1 if a required
+ *         field is missing or empty, or the value does not fit in cap or
+ *         contains control characters.
+ */
 static int metadata(struct mg_str body,
 		    struct mg_str old,
 		    const char *key,
@@ -1542,6 +1891,23 @@ static int metadata(struct mg_str body,
 	return invalid ? -1 : 0;
 }
 
+/**
+ * @brief Creates or updates a stored profile from an API request body.
+ *
+ * Fields missing from body are taken from the existing profile. Validates the
+ * metadata and two-letter country code, parses the OpenVPN configuration and
+ * applies password_operation ("keep", "replace" or "clear", default "keep").
+ * Creating generates a random 128-bit id and enforces the 16 profile limit.
+ * Updating an active or selected-and-requested profile is refused. The
+ * password, configuration and serialized document are wiped after use.
+ *
+ * @param id     Existing profile id when updating; ignored (may be NULL) when
+ *               creating.
+ * @param body   JSON request body.
+ * @param create Nonzero to create a new profile, 0 to update id.
+ * @return Heap-allocated reply envelope the caller must free: 201 or 200 with
+ *         the public profile, or an error reply (400, 404, 409, 507).
+ */
 static char *profile_save(const char *id, struct mg_str body, int create)
 {
 	char *previous = create ? NULL : load_profile(id);
@@ -1732,6 +2098,17 @@ invalid:
 		       "Invalid credentials; line breaks are forbidden");
 }
 
+/**
+ * @brief Checks that a request body only contains allowed, well-typed fields.
+ *
+ * @param body     Request body; must be a JSON object.
+ * @param allowed  Allowed member names, each written as "|name|".
+ * @param booleans Members (same format) that must be JSON booleans; all other
+ *                 members must be strings. May be NULL.
+ * @return 1 if every member is allowed and correctly typed, 0 otherwise
+ *         (including a body that is not an object or has a key over 79
+ *         characters).
+ */
 static int fields(struct mg_str body, const char *allowed, const char *booleans)
 {
 	if (body.len < 2 || body.buf[0] != '{')
@@ -1759,6 +2136,24 @@ static int fields(struct mg_str body, const char *allowed, const char *booleans)
 	return 1;
 }
 
+/**
+ * @brief Executes one control-socket request and returns its reply.
+ *
+ * The request is a JSON object with "method", "path" and optional "body".
+ * POST /event accepts up/down hook notifications only from a direct child of
+ * the OpenVPN process. Other mutating requests are first checked with
+ * fields(). Supported routes are GET /capabilities, /status, /settings,
+ * /profiles, /profiles/{id} and /logs; POST /profiles,
+ * /profiles/{id}/validate, /connect, /reconnect, /disconnect,
+ * /capabilities/refresh and /test; PUT /profiles/{id} and /settings; and
+ * DELETE /profiles/{id}. May change manager state, persist settings and the
+ * session journal, and stop or restart the OpenVPN child.
+ *
+ * @param request Validated JSON request.
+ * @param peer    PID of the connected client from SO_PEERCRED.
+ * @return Heap-allocated reply envelope the caller must free; NULL only when
+ *         allocation fails.
+ */
 static char *dispatch(struct mg_str request, pid_t peer)
 {
 	char method[12], path[160];
@@ -2216,6 +2611,18 @@ static char *dispatch(struct mg_str request, pid_t peer)
 	return failure(405, "VPN_REQUEST_INVALID", "Unsupported VPN operation");
 }
 
+/**
+ * @brief Implements the OpenVPN up/down script mode (sbvpn --hook SOCKET).
+ *
+ * Reads the OpenVPN script environment, accepts only the managed interface,
+ * collects up to three unique IPv4 "dhcp-option DNS" values from
+ * foreign_option_1..64 and posts them with the tunnel address, gateway,
+ * netmask, peer and MTU to the manager's /event endpoint.
+ *
+ * @param socket Path of the manager control socket.
+ * @return 0 if the manager answered with status 200, 1 otherwise (OpenVPN
+ *         treats a nonzero exit as hook failure).
+ */
 static int hook(const char *socket)
 {
 	char *type = getenv("script_type"), *address = getenv("ifconfig_local"),
@@ -2268,6 +2675,27 @@ static int hook(const char *socket)
 	return ok ? 0 : 1;
 }
 
+/**
+ * @brief Entry point for the sbvpn manager and its helper modes.
+ *
+ * Modes: --hook SOCKET (OpenVPN script), --version, --ctl status|disconnect
+ * (control-socket client), --capabilities (one-shot probe), --recover
+ * (disconnect through a running manager, or recover the network journal
+ * offline and disable startup) and the default daemon mode. The daemon takes
+ * an exclusive lock, terminates any recorded orphan child, restores network
+ * state and the session journal, then serves up to 8 concurrent clients on a
+ * SOCK_SEQPACKET control socket restricted to the same UID while running
+ * tick(). On SIGTERM or SIGINT it stops the child (SIGKILL after about 8
+ * seconds) and removes owned network state, keeping the firewall guard if the
+ * kill switch was active.
+ *
+ * @param argc Argument count.
+ * @param argv Argument vector; --config DIR and --runtime DIR override the
+ *             storage and runtime directories (no spaces; runtime under 80
+ *             characters).
+ * @return 0 on success, 1 on runtime failure or failed request, 2 on invalid
+ *         arguments.
+ */
 int main(int argc, char **argv)
 {
 	if (argc >= 3 && !strcmp(argv[1], "--hook"))

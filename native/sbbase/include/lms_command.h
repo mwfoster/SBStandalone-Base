@@ -1,3 +1,5 @@
+/* LMS/Comet command limits, parse results and the strict JSON validator and
+ * command parser implemented in lms_command.c. */
 #ifndef SB_LMS_COMMAND_H
 #define SB_LMS_COMMAND_H
 #include <stddef.h>
@@ -13,13 +15,21 @@
  * while per-request work stays bounded. Oversized replies remain
  * contained by SB_BROWSE_JSON_MAX via music_overflow. */
 #define SB_LMS_BATCH_MAX 256u
-typedef enum { SB_COMMAND_OK, SB_COMMAND_UNKNOWN, SB_COMMAND_UNSUPPORTED,
-	SB_COMMAND_MALFORMED, SB_COMMAND_TOO_LARGE } sb_command_result;
+
+typedef enum {
+	SB_COMMAND_OK,
+	SB_COMMAND_UNKNOWN,
+	SB_COMMAND_UNSUPPORTED,
+	SB_COMMAND_MALFORMED,
+	SB_COMMAND_TOO_LARGE
+} sb_command_result;
+
 typedef struct {
 	char player[64];
 	char arguments[SB_LMS_ARGUMENTS_MAX][SB_LMS_ARGUMENT_BYTES];
 	unsigned count;
 } sb_lms_command;
+
 /* Strict JSON validation precedes the existing bounded JSON string decoder.
  * No allocations; one complete Comet message object (not its batch). */
 int sb_lms_json_valid_catalog(const char *json, size_t length);

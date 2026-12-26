@@ -20,6 +20,13 @@ static struct {
 	char *request;
 } jobs[4];
 
+/**
+ * @brief Checks whether a URI equals a path or lies below it.
+ *
+ * @param uri Request URI.
+ * @param s Path prefix such as "/api/vpn".
+ * @return 1 when @p uri equals @p s or continues with '/', 0 otherwise.
+ */
 static int prefix(struct mg_str uri, const char *s)
 {
 	size_t n = strlen(s);
@@ -27,11 +34,25 @@ static int prefix(struct mg_str uri, const char *s)
 	       (uri.len == n || uri.buf[n] == '/');
 }
 
+/**
+ * @brief Reports whether a URI belongs to the VPN API.
+ *
+ * @param uri Request URI.
+ * @return 1 for /api/vpn and /api/internal/vpn and paths below them,
+ *         0 otherwise.
+ */
 int vpn_http_is_api(struct mg_str uri)
 {
 	return prefix(uri, "/api/vpn") || prefix(uri, "/api/internal/vpn");
 }
 
+/**
+ * @brief Sends a JSON error reply {"error":"message"} with escaping.
+ *
+ * @param c Connection to reply on.
+ * @param code HTTP status code.
+ * @param message Error text; JSON-escaped before sending.
+ */
 static void reply(struct mg_connection *c, int code, const char *message)
 {
 	mg_http_reply(
@@ -42,14 +63,32 @@ static void reply(struct mg_connection *c, int code, const char *message)
 		MG_ESC(message));
 }
 
-
+/**
+ * @brief Validates a VPN API request and queues it for the sbvpn manager.
+ *
+ * /api/vpn needs a paired browser session (and same origin for writes);
+ * /api/internal/vpn needs the trusted applet capability and may not write
+ * profiles. Profile writes other than POST .../validate also require TLS or
+ * loopback (426 otherwise). On success the request is wrapped as
+ * {"method","path","body"} and stored in a free job slot with a nonblocking
+ * SOCK_SEQPACKET connection to the manager; vpn_http_tick() sends it and
+ * relays the answer later. Every rejection is answered immediately. At most
+ * four requests are pending, one per connection.
+ *
+ * @param c Connection the request arrived on; the reply is sent later.
+ * @param m Parsed HTTP request.
+ * @param internal Nonzero when the caller passed the trusted applet check.
+ * @param readonly Nonzero when web management is read-only; non-GET
+ *                 requests are then rejected with 403.
+ */
 void vpn_http_handle(struct mg_connection *c,
 		     struct mg_http_message *m,
 		     int internal,
 		     int readonly)
 {
 	int native = prefix(m->uri, "/api/internal/vpn");
-	if ((native && !internal) || (!native && !auth_session_ok(c, m, NULL))) {
+	if ((native && !internal) ||
+	    (!native && !auth_session_ok(c, m, NULL))) {
 		reply(c,
 		      401,
 		      "Browser pairing or trusted applet capability required");
@@ -90,7 +129,7 @@ void vpn_http_handle(struct mg_connection *c,
 	    (!strcmp(path, "/profiles") || !strncmp(path, "/profiles/", 10)) &&
 	    !(strlen(path) == 51 && !strcmp(path + 42, "/validate") &&
 	      !strcmp(method, "POST")) &&
-	    !auth_sensitive_transport(c,m)) {
+	    !auth_sensitive_transport(c, m)) {
 		reply(c,
 		      426,
 		      "Profile and credential provisioning requires a paired "
@@ -122,7 +161,10 @@ void vpn_http_handle(struct mg_connection *c,
 		return;
 	}
 	char run_socket[256];
-	snprintf(run_socket, sizeof run_socket, "%s/vpn/control.sock", sb_run_dir());
+	snprintf(run_socket,
+		 sizeof run_socket,
+		 "%s/vpn/control.sock",
+		 sb_run_dir());
 	const char *socket_path = run_socket;
 #ifdef SB_VPN_TESTING
 	if (getenv("SB_VPN_TEST_SOCKET"))
@@ -171,6 +213,17 @@ void vpn_http_handle(struct mg_connection *c,
 	jobs[slot].sent = 0;
 }
 
+/**
+ * @brief Advances pending VPN manager requests; call from the poll loop.
+ *
+ * For each job: drops it when its client connection is gone, checks that
+ * the manager socket's peer runs as the same user, sends the request once,
+ * then relays the manager's {"status","data"} answer to the client. Replies
+ * 504 after 10 seconds and 502/503 on protocol or socket errors. Finished
+ * jobs close their socket and have their request buffer wiped and freed.
+ *
+ * @param mgr Mongoose manager whose connections are searched for clients.
+ */
 void vpn_http_tick(struct mg_mgr *mgr)
 {
 	for (int i = 0; i < 4; i++)
@@ -309,6 +362,19 @@ void vpn_http_tick(struct mg_mgr *mgr)
 		}
 }
 
+/**
+ * @brief Enforces VPN request size limits before the body is buffered.
+ *
+ * On MG_EV_HTTP_HDRS for a VPN URI, rejects a malformed or too large
+ * Content-Length with 413 and any Transfer-Encoding with 411. On MG_EV_READ,
+ * rejects a VPN request whose buffered data exceeds VPN_LIMIT + 8 KiB.
+ * Rejected connections are marked draining.
+ *
+ * @param c Connection that received the event.
+ * @param event Mongoose event number.
+ * @param data Event data; a struct mg_http_message for MG_EV_HTTP_HDRS.
+ * @return 1 when a reply was sent and the event is consumed, 0 otherwise.
+ */
 int vpn_http_headers(struct mg_connection *c, int event, void *data)
 {
 	if (event == MG_EV_HTTP_HDRS) {

@@ -10,10 +10,20 @@
 #include <string.h>
 #include <strings.h>
 
-/** Resolve a URI and reject credentials, fragments and non-HTTP schemes.
- * @param base Absolute base URL, or NULL for initial validation.
+/**
+ * @brief Resolves a URI reference and validates it as a public HTTP(S) URL.
+ *
+ * Uses libcurl's URL parser for RFC reference resolution. Rejects empty or
+ * oversized references, whitespace, backslashes, fragments, non-HTTP(S)
+ * schemes, empty or IPv6 hosts, embedded user credentials and ports other
+ * than 80 and 443 (the port check is skipped in SB_PROXY_TESTING builds so
+ * that test fixtures can use their own ports). DNS and socket restrictions
+ * are enforced separately by sbproxy.
+ *
+ * @param base Absolute base URL, or NULL to validate an absolute reference.
  * @param reference URI reference to resolve.
- * @param out Fixed-capacity validated URL result; returns 0 or -1.
+ * @param out Receives the normalized absolute URL; written only on success.
+ * @return 0 on success, -1 for an unsafe, unsupported or oversized URL.
  */
 int hls_url(const char *base, const char *reference, char out[HLS_URL])
 {
@@ -58,9 +68,18 @@ done:
 	return result;
 }
 
-/** Read one bounded, quoted/unquoted HLS attribute.
- * @param text Attribute list; key exact name; out result; cap output capacity.
- * @return 1 found, 0 missing, -1 malformed/oversized/duplicate attribute.
+/**
+ * @brief Extracts one attribute value from an HLS attribute list.
+ *
+ * Accepts quoted and unquoted values; quotes are removed. Key matching is
+ * exact and case-sensitive.
+ *
+ * @param text Attribute list (the text after the tag's colon).
+ * @param key Attribute name to look up.
+ * @param out Receives the NUL-terminated value when found.
+ * @param cap Capacity of out in bytes, including the terminator.
+ * @return 1 when found, 0 when absent, -1 when the list is malformed, the
+ *         key appears twice or the value does not fit in out.
  */
 static int attribute(const char *text, const char *key, char *out, size_t cap)
 {
@@ -102,8 +121,13 @@ static int attribute(const char *text, const char *key, char *out, size_t cap)
 	return found;
 }
 
-/** Parse an unsigned decimal with no trailing characters or overflow.
- * @param text Decimal input; value output. Returns zero or -1.
+/**
+ * @brief Parses an unsigned decimal integer with no surrounding text.
+ *
+ * @param text NUL-terminated input; must start with a digit.
+ * @param value Receives the parsed value; written only on success.
+ * @return 0 on success, -1 on a non-digit start, trailing characters or
+ *         overflow.
  */
 static int number(const char *text, uint64_t *value)
 {
@@ -118,9 +142,17 @@ static int number(const char *text, uint64_t *value)
 	return 0;
 }
 
-/** Check advertised codecs and whether a variant is audio-only.
- * @param attributes STREAM-INF list; returns -1 incompatible, 0 AAC/unknown,
- * 1 MP3, or the corresponding rank plus 2 when video requires audio rendition.
+/**
+ * @brief Classifies an EXT-X-STREAM-INF variant by its advertised codecs.
+ *
+ * AAC (mp4a.40.2/5/29) ranks before MP3. Any non-audio codec in CODECS, or
+ * a RESOLUTION/VIDEO attribute when CODECS is absent, marks the variant as
+ * containing video, which is only usable through a separate audio rendition.
+ *
+ * @param attributes Attribute list of the variant.
+ * @return -1 when CODECS is malformed or lists no supported audio codec;
+ *         0 for AAC or unknown (no CODECS), 1 for MP3; 2 or 3 for the same
+ *         audio ranks when the variant also carries video.
  */
 static int codec_rank(const char *attributes)
 {
@@ -159,11 +191,19 @@ static int codec_rank(const char *attributes)
 	return audio < 0 ? -1 : other ? audio + 2 : audio;
 }
 
-/** Log bounded selection diagnostics only when explicitly enabled.
- * @param attributes Variant attributes (never its URI); index variant number.
- * @param rank Codec classification; bandwidth_result attribute parse result.
- * @param rate Parsed bandwidth, zero when invalid; reason fixed decision text.
- * No source URLs, group names or arbitrary upstream attribute text are logged.
+/**
+ * @brief Logs one variant-selection decision to stderr when enabled.
+ *
+ * Only active when the environment variable SB_HLS_DIAGNOSTICS is exactly
+ * "1". Only fixed classification text and numbers are printed; no URIs,
+ * group names or arbitrary upstream attribute text.
+ *
+ * @param attributes Variant attribute list (used only to classify CODECS).
+ * @param index Zero-based variant number in the manifest.
+ * @param rank Result of codec_rank() for the variant.
+ * @param bandwidth_result Result of attribute() for BANDWIDTH.
+ * @param rate Parsed bandwidth in bits per second, or 0 when invalid.
+ * @param reason Fixed decision text, e.g. "reject-codecs".
  */
 static void selection_diagnostic(const char *attributes,
 				 unsigned index,
@@ -194,9 +234,24 @@ static void selection_diagnostic(const char *attributes,
 		reason);
 }
 
-/** Parse one bounded HLS manifest in place.
- * @param text Mutable manifest; out borrowed URI view; error fixed reason.
- * @return Zero on success, -1 on malformed or unsupported content.
+/**
+ * @brief Parses a bounded HLS master or media playlist in place.
+ *
+ * The text is tokenized with strtok_r, so segment URIs and out->selected
+ * come from it unresolved; segment URI pointers borrow text, which must
+ * outlive out. A media playlist needs a target duration, at least one
+ * segment and no segment longer than the target. Encryption, fMP4,
+ * byte ranges, gaps, I-frame playlists and discontinuities are rejected.
+ * For a master playlist, out->selected receives the URI of the best
+ * compatible audio choice: the lowest codec rank, then the lowest bandwidth,
+ * preferring a DEFAULT=YES audio rendition of the variant's AUDIO group. A
+ * master with only EXT-X-MEDIA entries selects an audio rendition directly.
+ *
+ * @param text Mutable NUL-terminated manifest of at most HLS_MANIFEST bytes;
+ *             modified by tokenization.
+ * @param out Receives the parsed playlist; zeroed first.
+ * @param error Receives a fixed, non-sensitive reason string; always set.
+ * @return 0 on success, -1 on malformed or unsupported content.
  */
 int hls_parse(char *text, hls_playlist *out, const char **error)
 {

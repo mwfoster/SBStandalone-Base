@@ -1,3 +1,5 @@
+/* Core sbbase configuration, protocol size limits and the LMS discovery /
+ * SlimProto framing helpers implemented in protocol.c. */
 #ifndef SBBASE_H
 #define SBBASE_H
 #include <stddef.h>

@@ -1,3 +1,6 @@
+/* Native music library browser: SlimBrowser browselibrary/info calls served
+ * through the shared async library dispatcher, plus My Music menu nodes. */
+
 #ifndef SB_MUSIC_BROWSE_H
 #define SB_MUSIC_BROWSE_H
 #include "lms_command.h"
@@ -14,7 +17,7 @@ int sb_browse_fd(const sb_browse *);
 void sb_browse_player(sb_browse *, const char *);
 int sb_browse_media(sb_browse *, const sb_music_media *, int scan_active);
 void sb_browse_tick(sb_browse *, uint64_t now);
-void sb_browse_snapshot_refresh(sb_browse *,int enabled);
+void sb_browse_snapshot_refresh(sb_browse *, int enabled);
 void sb_browse_inhibit(sb_browse *);
 uint64_t sb_browse_version(const sb_browse *);
 uint64_t sb_browse_media_version(const sb_browse *);

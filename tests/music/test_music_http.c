@@ -1,8 +1,18 @@
+/* Host tests for music HTTP Range selection and stream token encoding. */
 #include "music_http.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Asserts that a Range header gives the expected status and window.
+ *
+ * @param size Resource size in bytes.
+ * @param s Range header value; NULL means no header.
+ * @param status Expected HTTP status (200, 206 or 416).
+ * @param first Expected first byte; ignored for 416.
+ * @param length Expected byte count; ignored for 416.
+ */
 static void
 check(uint64_t size, const char *s, int status, uint64_t first, uint64_t length)
 {
@@ -12,6 +22,16 @@ check(uint64_t size, const char *s, int status, uint64_t first, uint64_t length)
 		assert(r.first == first && r.length == length);
 }
 
+/**
+ * @brief Verifies single-range selection bounds and token hex grammar.
+ *
+ * Checks open, suffix and clamped ranges, rejection of empty resources,
+ * inverted, multi-part, header-injected and overflowing ranges, full 64-bit
+ * sizes, and that token encode/decode round-trips while a bad character or
+ * wrong length is rejected without touching the output.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	check(0, NULL, 200, 0, 0);

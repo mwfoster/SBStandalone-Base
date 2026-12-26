@@ -1,3 +1,4 @@
+/* HTTP bridge from the management API to the sbvpn manager socket. */
 #ifndef SB_VPN_HTTP_H
 #define SB_VPN_HTTP_H
 #include "mongoose.h"

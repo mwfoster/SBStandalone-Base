@@ -1,3 +1,5 @@
+/* Parsers for public-IP and geolocation responses used to verify that VPN
+ * traffic leaves through the expected public address and country. */
 #ifndef SB_VPN_VERIFICATION_H
 #define SB_VPN_VERIFICATION_H
 #include <stddef.h>

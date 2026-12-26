@@ -1,3 +1,8 @@
+/* Native library browser: answers SlimBrowser "browselibrary items" and
+ * "info total" queries from the music library through the async dispatcher,
+ * builds the paginated JSON replies and the My Music menu nodes, and tracks
+ * media availability and library summary counts. */
+
 #define _POSIX_C_SOURCE 200809L
 #include "music_browse.h"
 #include "nowplaying.h"
@@ -21,8 +26,8 @@ struct sb_browse {
 	unsigned playback_codecs;
 	int single_track;
 	uint64_t control_context;
- int refresh_enabled;
- uint64_t refresh_job,next_refresh;
+	int refresh_enabled;
+	uint64_t refresh_job, next_refresh;
 };
 
 struct sb_browse_call {
@@ -38,6 +43,16 @@ struct sb_browse_call {
 	char json[SB_BROWSE_JSON_MAX];
 };
 
+/**
+ * @brief Appends printf-formatted text to a bounded buffer.
+ *
+ * @param out Buffer being built; stays NUL-terminated.
+ * @param cap Size of out in bytes.
+ * @param used Bytes already used; advanced only on success.
+ * @param fmt printf format, followed by its arguments.
+ * @return 1 when the text fitted completely, 0 when it would not fit or
+ *         formatting failed (used is unchanged).
+ */
 static int emit(char *out, size_t cap, size_t *used, const char *fmt, ...)
 {
 	if (*used >= cap)
@@ -52,6 +67,14 @@ static int emit(char *out, size_t cap, size_t *used, const char *fmt, ...)
 	return 1;
 }
 
+/**
+ * @brief Completes a call unsuccessfully with an empty JSON page and an error.
+ *
+ * Discards any partially built reply.
+ *
+ * @param c Call to complete.
+ * @param error Short error code placed verbatim (unescaped) in the JSON.
+ */
 static void fail(sb_browse_call *c, const char *error)
 {
 	c->done = 1;
@@ -65,6 +88,15 @@ static void fail(sb_browse_call *c, const char *error)
 	     error);
 }
 
+/**
+ * @brief Cancels an async job, remembering it when it cannot be retired yet.
+ *
+ * A job whose cancellation reports SB_ML_BUSY is recorded in b->retired and
+ * retried by sb_browse_tick(). If every slot is taken the ID is dropped.
+ *
+ * @param b Browser.
+ * @param id Job identifier; 0 is ignored.
+ */
 static void retire(sb_browse *b, uint64_t id)
 {
 	if (!id)
@@ -81,6 +113,14 @@ static void retire(sb_browse *b, uint64_t id)
 		}
 }
 
+/**
+ * @brief Parses a canonical unsigned decimal string with an upper bound.
+ *
+ * @param s Digit string without sign or leading zeros; may be NULL.
+ * @param max Largest accepted value.
+ * @param n Receives the value on success; untouched on failure.
+ * @return 1 on success, 0 when s is NULL, empty, non-canonical or above max.
+ */
 static int integer(const char *s, uint64_t max, uint64_t *n)
 {
 	if (!s || !*s || (s[0] == '0' && s[1]))
@@ -98,6 +138,12 @@ static int integer(const char *s, uint64_t max, uint64_t *n)
 	return 1;
 }
 
+/**
+ * @brief Reports whether a command is handled by the native browser.
+ *
+ * @param c Parsed LMS command, or NULL.
+ * @return Nonzero for "browselibrary" and "info" commands, 0 otherwise.
+ */
 int sb_browse_native(const sb_lms_command *c)
 {
 	return c && c->count &&
@@ -105,6 +151,16 @@ int sb_browse_native(const sb_lms_command *c)
 		!strcmp(c->arguments[0], "info"));
 }
 
+/**
+ * @brief Creates the browser and its async library dispatcher.
+ *
+ * @param library Open music library; not owned.
+ * @param media Current media; must have a nonzero generation; copied.
+ * @param enabled Zero creates nothing.
+ * @param supported Zero (unsupported storage) creates nothing.
+ * @return New browser, or NULL when disabled, unsupported, on bad arguments
+ *         or when the dispatcher or allocation fails.
+ */
 sb_browse *sb_browse_start(sb_music_library *library,
 			   const sb_music_media *media,
 			   int enabled,
@@ -128,17 +184,44 @@ sb_browse *sb_browse_start(sb_music_library *library,
 	return b;
 }
 
+/**
+ * @brief Returns the dispatcher's completion descriptor for polling.
+ *
+ * @param b Browser, or NULL.
+ * @return Readable-on-completion descriptor, or -1 when b is NULL.
+ */
 int sb_browse_fd(const sb_browse *b)
 {
 	return b ? sb_music_async_fd(b->async) : -1;
 }
 
+/**
+ * @brief Sets the player ID that browse commands must address.
+ *
+ * Commands naming another player are rejected by parse().
+ *
+ * @param b Browser; NULL is ignored.
+ * @param p Player ID (MAC string); ignored when NULL or too long.
+ */
 void sb_browse_player(sb_browse *b, const char *p)
 {
 	if (b && p && strlen(p) < sizeof b->player)
 		strcpy(b->player, p);
 }
 
+/**
+ * @brief Updates the current media and scan state.
+ *
+ * A change of source, generation or online state retires the source and
+ * summary jobs, marks the browser not ready, bumps both versions and schedules
+ * a source check. Older generations, and coming back online within the same
+ * generation, are refused. The end of a scan schedules an immediate summary.
+ *
+ * @param b Browser.
+ * @param media New media description; copied.
+ * @param active Nonzero while a library scan is running.
+ * @return 1 when accepted, 0 when rejected.
+ */
 int sb_browse_media(sb_browse *b, const sb_music_media *media, int active)
 {
 	if (!b || !media || !media->generation ||
@@ -168,29 +251,61 @@ int sb_browse_media(sb_browse *b, const sb_music_media *media, int active)
 	return 1;
 }
 
+/**
+ * @brief Drives background library jobs.
+ *
+ * When snapshot refresh is enabled, polls and resubmits SB_ML_REFRESH (every
+ * second) and adopts a changed media snapshot. Retries retired cancellations,
+ * submits the source check (at most three attempts per change) and, while the
+ * media is ready and no scan runs, refreshes the summary counts every second.
+ * Readiness or revision changes bump the browse version.
+ *
+ * @param b Browser; ignored when NULL or stopped.
+ * @param now Current monotonic time in milliseconds.
+ */
 void sb_browse_tick(sb_browse *b, uint64_t now)
 {
 	if (!b || b->stopped)
 		return;
 	sb_ml_result result;
- if(b->refresh_enabled) {
-  if(b->refresh_job&&sb_music_async_poll(b->async,b->refresh_job,&result)==SB_ML_OK) {
-   b->refresh_job=0;
-   if(result.status==SB_ML_OK) {
-    if(result.record_id||!b->ready||result.data.media.generation!=b->media.generation){
-     retire(b,b->summary_job);b->summary_job=0;
-     b->media=result.data.media;b->ready=b->media.online;
-     b->revision=result.revision;b->version++;b->media_version++;b->next_summary=0;
-    }
-   } else if(result.status!=SB_ML_BUSY&&result.status!=SB_ML_CANCELLED&&result.status!=SB_ML_LIMIT) {
-    if(b->ready){b->ready=0;b->media.online=0;b->version++;b->media_version++;}
-   }
-  }
-  if(!b->refresh_job&&now>=b->next_refresh) {
-   sb_ml_request refresh={.operation=SB_ML_REFRESH};
-   if(sb_music_async_submit(b->async,&refresh,now+5000,&b->refresh_job)==SB_ML_OK)b->next_refresh=now+1000;
-  }
- }
+	if (b->refresh_enabled) {
+		if (b->refresh_job &&
+		    sb_music_async_poll(b->async, b->refresh_job, &result) ==
+			    SB_ML_OK) {
+			b->refresh_job = 0;
+			if (result.status == SB_ML_OK) {
+				if (result.record_id || !b->ready ||
+				    result.data.media.generation !=
+					    b->media.generation) {
+					retire(b, b->summary_job);
+					b->summary_job = 0;
+					b->media = result.data.media;
+					b->ready = b->media.online;
+					b->revision = result.revision;
+					b->version++;
+					b->media_version++;
+					b->next_summary = 0;
+				}
+			} else if (result.status != SB_ML_BUSY &&
+				   result.status != SB_ML_CANCELLED &&
+				   result.status != SB_ML_LIMIT) {
+				if (b->ready) {
+					b->ready = 0;
+					b->media.online = 0;
+					b->version++;
+					b->media_version++;
+				}
+			}
+		}
+		if (!b->refresh_job && now >= b->next_refresh) {
+			sb_ml_request refresh = {.operation = SB_ML_REFRESH};
+			if (sb_music_async_submit(b->async,
+						  &refresh,
+						  now + 5000,
+						  &b->refresh_job) == SB_ML_OK)
+				b->next_refresh = now + 1000;
+		}
+	}
 	for (unsigned i = 0; i < SB_ASYNC_SLOTS; i++)
 		if (b->retired[i] &&
 		    sb_music_async_cancel(b->async, b->retired[i]) !=
@@ -242,29 +357,79 @@ void sb_browse_tick(sb_browse *b, uint64_t now)
 	}
 }
 
-void sb_browse_snapshot_refresh(sb_browse *b,int enabled)
-{if(b)b->refresh_enabled=!!enabled;}
-
-void sb_browse_inhibit(sb_browse *b)
+/**
+ * @brief Enables or disables periodic library snapshot refresh.
+ *
+ * @param b Browser; NULL is ignored.
+ * @param enabled Nonzero to poll SB_ML_REFRESH from sb_browse_tick().
+ */
+void sb_browse_snapshot_refresh(sb_browse *b, int enabled)
 {
- if(!b)return;
- b->refresh_enabled=0;
- retire(b,b->refresh_job);retire(b,b->source_job);retire(b,b->summary_job);
- b->refresh_job=b->source_job=b->summary_job=0;
- b->ready=0;b->media.online=0;b->source_dirty=1;b->source_attempts=0;
- b->version++;b->media_version++;
+	if (b)
+		b->refresh_enabled = !!enabled;
 }
 
+/**
+ * @brief Takes the library offline for browsing until media is re-announced.
+ *
+ * Disables snapshot refresh, retires the refresh, source and summary jobs,
+ * marks the media offline and bumps both versions.
+ *
+ * @param b Browser; NULL is ignored.
+ */
+void sb_browse_inhibit(sb_browse *b)
+{
+	if (!b)
+		return;
+	b->refresh_enabled = 0;
+	retire(b, b->refresh_job);
+	retire(b, b->source_job);
+	retire(b, b->summary_job);
+	b->refresh_job = b->source_job = b->summary_job = 0;
+	b->ready = 0;
+	b->media.online = 0;
+	b->source_dirty = 1;
+	b->source_attempts = 0;
+	b->version++;
+	b->media_version++;
+}
+
+/**
+ * @brief Returns the counter that changes whenever browse menus must refresh.
+ *
+ * @param b Browser, or NULL.
+ * @return Current version, or 0 when b is NULL.
+ */
 uint64_t sb_browse_version(const sb_browse *b)
 {
 	return b ? b->version : 0;
 }
 
+/**
+ * @brief Reports whether browsing can be served now.
+ *
+ * @param b Browser, or NULL.
+ * @return Nonzero when the browser is running, supported, its source check
+ *         passed and the media is online; 0 otherwise.
+ */
 int sb_browse_available(const sb_browse *b)
 {
 	return b && !b->stopped && b->supported && b->ready && b->media.online;
 }
 
+/**
+ * @brief Validates a browse command and fills the call's query.
+ *
+ * Accepts "info total songs|albums|artists [?]" and "browselibrary items
+ * <offset> <count> mode:<artists|albums|tracks|genres|bmf>" with optional
+ * menu:1, useContextMenu, subscribe and numeric artist_id, album_id, genre_id,
+ * folder_id and library_revision tags. Any other tag or value is rejected.
+ *
+ * @param b Browser (provides the expected player ID).
+ * @param c Call whose query, wanted count, mode and info kind are set.
+ * @param cmd Parsed LMS command.
+ * @return 1 when the command is valid, 0 otherwise.
+ */
 static int parse(sb_browse *b, sb_browse_call *c, const sb_lms_command *cmd)
 {
 	if (cmd->player[0] && strcmp(cmd->player, b->player))
@@ -317,7 +482,8 @@ static int parse(sb_browse *b, sb_browse_call *c, const sb_lms_command *cmd)
 			continue;
 		}
 		/* Stock SlimBrowser appends this display preference to every
-		 * parameterized browse action. It grants no playback actions. */
+		 * parameterized browse action. It grants no playback actions.
+		 */
 		if (!strncmp(tag, "useContextMenu:", 15)) {
 			if (strcmp(v, "0") && strcmp(v, "1"))
 				return 0;
@@ -350,6 +516,20 @@ static int parse(sb_browse *b, sb_browse_call *c, const sb_lms_command *cmd)
 	return 1;
 }
 
+/**
+ * @brief Starts a browse call for a native command.
+ *
+ * At most eight calls may be live. Invalid commands and an unavailable library
+ * produce a call that is already completed with an error, so the caller always
+ * has a JSON reply.
+ *
+ * @param b Browser.
+ * @param cmd Native browse command.
+ * @param deadline Absolute monotonic deadline in milliseconds.
+ * @return New call that the caller must release with sb_browse_cancel(), or
+ *         NULL when b is stopped, the command is not native, the live-call
+ *         limit is reached or allocation fails.
+ */
 sb_browse_call *
 sb_browse_begin(sb_browse *b, const sb_lms_command *cmd, uint64_t deadline)
 {
@@ -374,6 +554,19 @@ sb_browse_begin(sb_browse *b, const sb_lms_command *cmd, uint64_t deadline)
 	return c;
 }
 
+/**
+ * @brief Appends go/play/add/insert playlistcontrol actions for a row.
+ *
+ * Only track and album rows whose codecs are all negotiated for playback get
+ * actions; albums are omitted in single-track mode and only go/play are
+ * offered there. Actions carry the queue control context.
+ *
+ * @param c Call whose JSON is extended.
+ * @param r Library row.
+ * @param info Extra row information (codec mask).
+ * @return 1 on success or when no actions apply, 0 when the JSON buffer is
+ *         full.
+ */
 static int playback_actions(sb_browse_call *c,
 			    const sb_music_row *r,
 			    const sb_ml_browse_info *info)
@@ -387,7 +580,9 @@ static int playback_actions(sb_browse_call *c,
 		return 0;
 	static const char *names[] = {"go", "play", "add", "insert"};
 	static const char *commands[] = {"load", "load", "add", "insert"};
-	for (unsigned n = r->kind == SB_QUERY_TRACKS ? 0 : 1; n < (c->single_track ? 2u : 4u); n++) {
+	for (unsigned n = r->kind == SB_QUERY_TRACKS ? 0 : 1;
+	     n < (c->single_track ? 2u : 4u);
+	     n++) {
 		if (!emit(c->json,
 			  sizeof c->json,
 			  &c->used,
@@ -407,6 +602,18 @@ static int playback_actions(sb_browse_call *c,
 	return emit(c->json, sizeof c->json, &c->used, "}");
 }
 
+/**
+ * @brief Appends one item_loop entry for a library row.
+ *
+ * Tracks include metadata and, when playable, playback actions (otherwise an
+ * itemNoAction style); folders get a bmf navigation action; other kinds get
+ * commonParams for the base go action plus any playback actions.
+ *
+ * @param c Call whose JSON is extended.
+ * @param r Library row.
+ * @param info Extra row information.
+ * @return 1 on success, 0 when the JSON buffer is full.
+ */
 static int
 row(sb_browse_call *c, const sb_music_row *r, const sb_ml_browse_info *info)
 {
@@ -474,6 +681,16 @@ row(sb_browse_call *c, const sb_music_row *r, const sb_ml_browse_info *info)
 		    r->id);
 }
 
+/**
+ * @brief Opens the reply JSON with counts, window title and base actions.
+ *
+ * Artist, album and genre listings get a base go action that drills into the
+ * next level, carrying the current genre and artist filters.
+ *
+ * @param c Call whose JSON is started.
+ * @param revision Library revision reported as timestamp and revision.
+ * @return 1 on success, 0 when the JSON buffer is full.
+ */
 static int header(sb_browse_call *c, uint64_t revision)
 {
 	const char *target = c->query.kind == SB_QUERY_ARTISTS	? "albums"
@@ -527,6 +744,16 @@ static int header(sb_browse_call *c, uint64_t revision)
 	return emit(c->json, sizeof c->json, &c->used, "}},\"item_loop\":[");
 }
 
+/**
+ * @brief Submits the next library request for a call.
+ *
+ * Requests at most 50 rows per page, continuing after the rows received.
+ *
+ * @param b Browser owning the dispatcher.
+ * @param c Call to advance.
+ * @return 1 when the call was completed with an error (deadline or submit
+ *         failure), 0 when submitted or the dispatcher is busy.
+ */
 static int submit_page(sb_browse *b, sb_browse_call *c)
 {
 	if (np_monotonic_ms() >= c->deadline) {
@@ -553,6 +780,18 @@ static int submit_page(sb_browse *b, sb_browse_call *c)
 	return 0;
 }
 
+/**
+ * @brief Advances a browse call by consuming at most one library result.
+ *
+ * Fails the call when the media changed, the library went offline, the
+ * deadline passed, the library reported an error, the revision changed
+ * between pages or the reply outgrew SB_BROWSE_JSON_MAX.
+ *
+ * @param b Browser.
+ * @param c Call to advance; its data remains owned by the call.
+ * @return 1 when the call is complete (successfully or not) or an argument is
+ *         NULL, 0 while still pending.
+ */
 int sb_browse_poll(sb_browse *b, sb_browse_call *c)
 {
 	if (!b || !c)
@@ -642,21 +881,48 @@ int sb_browse_poll(sb_browse *b, sb_browse_call *c)
 	return submit_page(b, c);
 }
 
+/**
+ * @brief Returns the call's JSON reply.
+ *
+ * @param c Call, or NULL.
+ * @return Pointer into the call, valid until sb_browse_cancel(), or a static
+ *         browse_busy error object when c is NULL.
+ */
 const char *sb_browse_json(const sb_browse_call *c)
 {
 	return c ? c->json : "{\"error\":\"browse_busy\"}";
 }
 
+/**
+ * @brief Reports whether the call's command passed validation.
+ *
+ * @param c Call, or NULL.
+ * @return Nonzero when the command was valid, 0 otherwise.
+ */
 int sb_browse_valid(const sb_browse_call *c)
 {
 	return c && c->valid;
 }
 
+/**
+ * @brief Reports whether the call completed successfully.
+ *
+ * @param c Call, or NULL.
+ * @return Nonzero on success, 0 when pending, failed or c is NULL.
+ */
 int sb_browse_success(const sb_browse_call *c)
 {
 	return c && c->success;
 }
 
+/**
+ * @brief Releases a call, retiring its outstanding job.
+ *
+ * Used both to cancel and to free completed calls.
+ *
+ * @param b Browser that created the call, or NULL.
+ * @param c Call to free; NULL is ignored.
+ */
 void sb_browse_cancel(sb_browse *b, sb_browse_call *c)
 {
 	if (c) {
@@ -669,16 +935,31 @@ void sb_browse_cancel(sb_browse *b, sb_browse_call *c)
 	}
 }
 
+/**
+ * @brief Builds the My Music menu nodes or their removal entries.
+ *
+ * Without remove, nothing is emitted while browsing is unavailable.
+ *
+ * @param b Browser, or NULL.
+ * @param remove Nonzero to emit only node IDs for removal.
+ * @param out Buffer for comma-separated JSON objects without enclosing menu.
+ * @param capacity Size of out in bytes; must be at least 1.
+ * @param count Receives the number of nodes written.
+ * @return 1 on success (including when nothing was emitted), 0 when out is
+ *         too small.
+ */
 int sb_browse_nodes(
 	sb_browse *b, int remove, char *out, size_t capacity, unsigned *count)
 {
 	static const char *ids[] = {"myMusicArtists",
 				    "myMusicAlbums",
 				    "myMusicGenres",
-				    "myMusicMusicFolder", "myMusicTracks"};
+				    "myMusicMusicFolder",
+				    "myMusicTracks"};
 	static const char *labels[] = {
 		"Artists", "Albums", "Genres", "Music Folder", "Tracks"};
-	static const char *modes[] = {"artists", "albums", "genres", "bmf", "tracks"};
+	static const char *modes[] = {
+		"artists", "albums", "genres", "bmf", "tracks"};
 	static const unsigned weights[] = {10, 20, 30, 70, 40};
 	size_t used = 0;
 	*count = 0;
@@ -712,6 +993,12 @@ int sb_browse_nodes(
 	return 1;
 }
 
+/**
+ * @brief Stops the browser and asks its dispatcher to stop.
+ *
+ * @param b Browser.
+ * @return Result of sb_music_async_stop(), or SB_ML_INVALID when b is NULL.
+ */
 sb_ml_status sb_browse_stop(sb_browse *b)
 {
 	if (!b)
@@ -720,6 +1007,13 @@ sb_ml_status sb_browse_stop(sb_browse *b)
 	return sb_music_async_stop(b->async);
 }
 
+/**
+ * @brief Destroys the dispatcher and frees the browser.
+ *
+ * @param b Stopped browser with no live calls.
+ * @return SB_ML_OK when freed, SB_ML_BUSY when b is NULL or calls remain
+ *         live, otherwise the dispatcher's status (browser not freed).
+ */
 sb_ml_status sb_browse_destroy(sb_browse *b)
 {
 	if (!b || b->live_calls)
@@ -730,21 +1024,52 @@ sb_ml_status sb_browse_destroy(sb_browse *b)
 	return s;
 }
 
+/**
+ * @brief Returns the counter that changes whenever the media changes.
+ *
+ * @param b Browser, or NULL.
+ * @return Current media version, or 0 when b is NULL.
+ */
 uint64_t sb_browse_media_version(const sb_browse *b)
 {
 	return b ? b->media_version : 0;
 }
 
+/**
+ * @brief Returns the dispatcher's peak number of pending jobs.
+ *
+ * @param b Browser, or NULL.
+ * @return Peak pending count, or 0 when b is NULL.
+ */
 unsigned sb_browse_pending_peak(sb_browse *b)
 {
 	return b ? sb_music_async_peak(b->async) : 0;
 }
 
+/**
+ * @brief Returns the shared library dispatcher.
+ *
+ * Trusted native consumers share this dispatcher and never attach a second
+ * one.
+ *
+ * @param b Browser, or NULL.
+ * @return Dispatcher owned by the browser, or NULL when b is NULL.
+ */
 sb_music_async *sb_browse_dispatcher(sb_browse *b)
 {
 	return b ? b->async : NULL;
 }
 
+/**
+ * @brief Sets which codecs may be offered playback actions.
+ *
+ * Nonzero only when trusted playback integration exists. Bits match the
+ * negotiated MP3=1 and FLAC=2, never scanner recognition of Vorbis. A change
+ * bumps the browse version.
+ *
+ * @param b Browser; NULL is ignored.
+ * @param codecs Negotiated codec bits; other bits are ignored.
+ */
 void sb_browse_playback(sb_browse *b, unsigned codecs)
 {
 	if (b && b->playback_codecs != (codecs & 3u)) {
@@ -753,6 +1078,14 @@ void sb_browse_playback(sb_browse *b, unsigned codecs)
 	}
 }
 
+/**
+ * @brief Restricts playback actions to single tracks (go/play only).
+ *
+ * A change bumps the browse version.
+ *
+ * @param b Browser; NULL is ignored.
+ * @param enabled Nonzero to enable single-track mode.
+ */
 void sb_browse_single_track(sb_browse *b, int enabled)
 {
 	if (b && b->single_track != !!enabled) {
@@ -761,6 +1094,14 @@ void sb_browse_single_track(sb_browse *b, int enabled)
 	}
 }
 
+/**
+ * @brief Sets the queue control context embedded in playback actions.
+ *
+ * A change bumps the browse version.
+ *
+ * @param b Browser; NULL is ignored.
+ * @param context Queue context value.
+ */
 void sb_browse_control_context(sb_browse *b, uint64_t context)
 {
 	if (b && b->control_context != context) {

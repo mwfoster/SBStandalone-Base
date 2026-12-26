@@ -1,8 +1,22 @@
+/* Host driver for the sbvpn profile parser and JSON validator; reads stdin. */
 #include "vpn.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @brief Runs the VPN JSON validator or the profile parser on stdin.
+ *
+ * With argument "json", reads up to VPN_LIMIT + 1 bytes and reports whether
+ * vpn_json_valid() accepts them. Otherwise reads an OpenVPN profile, rejects
+ * oversized input or embedded NUL bytes, and prints either the parse error or
+ * the parsed remote count, auth flag, first remote, TLS minimum and the
+ * rewritten config.
+ *
+ * @param argc Argument count.
+ * @param argv argv[1] may be "json" to select JSON validation mode.
+ * @return 0 when the input is accepted; 1 when it is rejected.
+ */
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "json")) {

@@ -1,3 +1,4 @@
+/* Procfs performance snapshot endpoint (/api/monitor/snapshot). */
 #ifndef SBWEBSERVER_MONITOR_H
 #define SBWEBSERVER_MONITOR_H
 

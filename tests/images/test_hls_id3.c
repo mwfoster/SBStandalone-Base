@@ -8,6 +8,12 @@
 static hls_metadata result;
 static unsigned events;
 
+/**
+ * @brief Records the latest metadata event and counts events.
+ *
+ * @param unused Callback context; unused.
+ * @param event Parsed metadata, copied into the static result.
+ */
 static void emit(void *unused, const hls_metadata *event)
 {
 	(void)unused;
@@ -15,6 +21,13 @@ static void emit(void *unused, const hls_metadata *event)
 	events++;
 }
 
+/**
+ * @brief Writes a 4-byte big-endian ID3 size, optionally syncsafe.
+ *
+ * @param p Destination for 4 bytes.
+ * @param n Size to encode; high bits beyond 28 (syncsafe) or 32 are lost.
+ * @param sync Nonzero for 7-bit syncsafe bytes (ID3v2.4 and tag headers).
+ */
 static void number(unsigned char *p, size_t n, int sync)
 {
 	for (int i = 3; i >= 0; i--) {
@@ -23,6 +36,18 @@ static void number(unsigned char *p, size_t n, int sync)
 	}
 }
 
+/**
+ * @brief Writes one ID3v2 frame (10-byte header plus payload) into out.
+ *
+ * Frame flags are zero; the size is syncsafe for version 4 only.
+ *
+ * @param out Destination; must have room for n + 10 bytes.
+ * @param id Four-character frame ID.
+ * @param data Frame payload.
+ * @param n Payload length in bytes.
+ * @param version ID3v2 minor version (3 or 4).
+ * @return Number of bytes written (n + 10).
+ */
 static size_t frame(unsigned char *out,
 		    const char *id,
 		    const void *data,
@@ -36,6 +61,17 @@ static size_t frame(unsigned char *out,
 	return n + 10;
 }
 
+/**
+ * @brief Feeds a tag header and body to a fresh parser one byte at a time.
+ *
+ * Byte-wise feeding exercises every chunk boundary. Events land in the
+ * static result and events counters.
+ *
+ * @param body Tag body (frames, padding, extended header).
+ * @param n Body length in bytes.
+ * @param version ID3v2 minor version written to the tag header.
+ * @param flags Tag header flags (0x80 unsync, 0x40 extended header).
+ */
 static void run(unsigned char *body, size_t n, int version, unsigned flags)
 {
 	unsigned char header[10] = {'I', 'D', '3', 0, 0, 0, 0, 0, 0, 0};
@@ -52,6 +88,18 @@ static void run(unsigned char *body, size_t n, int version, unsigned flags)
 	free(s);
 }
 
+/**
+ * @brief Verifies the HLS ID3 parser across versions, encodings and limits.
+ *
+ * For v2.3 and v2.4 checks Latin-1/UTF-8/UTF-16 text with padding, the
+ * transport-stream timestamp PRIV frame, that TXXX/WXXX yield nothing, that
+ * a bad frame length is contained, and extended-header size rules. Then
+ * checks tag and frame unsynchronisation, UTF-16BE and invalid UTF-8
+ * conversion, malformed and valid JPEG APIC, linked APIC URLs, skipping of
+ * oversized artwork while later text survives, and a random-input sweep.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	unsigned char body[4096];
@@ -115,11 +163,14 @@ int main(void)
 	run(body, n, 4, 0);
 	assert(events == 1 && !strcmp(result.title, "x\xc3\xbf\xc3\xa1"));
 	/* v2.3 frame size excludes the tag-level inserted unsync byte. */
-	const unsigned char plain[]={0,'x',255,0xe1};
-	n=frame(body,"TIT2",plain,sizeof plain,3);
-	memmove(body+14,body+13,n-13);body[13]=0;n++;
-	events=0;run(body,n,3,128);
-	assert(events==1&&!strcmp(result.title,"x\xc3\xbf\xc3\xa1"));
+	const unsigned char plain[] = {0, 'x', 255, 0xe1};
+	n = frame(body, "TIT2", plain, sizeof plain, 3);
+	memmove(body + 14, body + 13, n - 13);
+	body[13] = 0;
+	n++;
+	events = 0;
+	run(body, n, 3, 128);
+	assert(events == 1 && !strcmp(result.title, "x\xc3\xbf\xc3\xa1"));
 	/* UTF-16BE and invalid UTF-8 are converted, never emitted raw. */
 	unsigned char be[] = {2, 0, 'X', 0, 'Y'};
 	n = frame(body, "TIT2", be, sizeof be, 4);

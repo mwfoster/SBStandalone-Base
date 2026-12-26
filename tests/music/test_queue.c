@@ -1,8 +1,18 @@
+/* Host tests for the sbmusic play queue: atomic edits, identity and epochs. */
 #include "music_queue.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Builds an available local queue item for the given track ID.
+ *
+ * Odd IDs get codec 'm', even IDs 'f'; source byte 1 and media generation 3
+ * are fixed, and the title is "Track <id>".
+ *
+ * @param id Track ID to assign.
+ * @return The filled item.
+ */
 static sb_queue_item item(unsigned id)
 {
 	sb_queue_item i = {0};
@@ -15,6 +25,17 @@ static sb_queue_item item(unsigned id)
 	return i;
 }
 
+/**
+ * @brief Performs a complete queue edit of n generated items, asserting OK.
+ *
+ * Begins the edit at the current revision and context, stages items 1..n
+ * one at a time and commits.
+ *
+ * @param q Queue to edit.
+ * @param kind Edit kind (load, insert or add).
+ * @param op Operation ID for the begin/stage/commit sequence.
+ * @param n Number of items to stage.
+ */
 static void edit(sb_music_queue *q, sb_queue_edit kind, uint64_t op, unsigned n)
 {
 	sb_queue_status s = sb_queue_snapshot(q);
@@ -26,6 +47,20 @@ static void edit(sb_music_queue *q, sb_queue_edit kind, uint64_t op, unsigned n)
 	assert(sb_queue_commit(q, op) == SB_Q_OK);
 }
 
+/**
+ * @brief Verifies queue atomicity, identity, epochs, bounds and revocation.
+ *
+ * Checks that a failed staged load leaves the queue unchanged, that the
+ * audible entry follows STM confirmation rather than selection, that
+ * terminal events advance the intended entry once, that stale contexts and
+ * revisions are rejected, that insert/add/remove/step work, that source
+ * revocation cancels pending additions and marks entries unavailable, that
+ * the size limit is enforced, and that moving the audible entry changes its
+ * index but not its identity or elapsed time, with local and network items
+ * mixed.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	assert(!sb_queue_create(0));
@@ -100,19 +135,33 @@ int main(void)
 	assert(sb_queue_commit(q, 8) == SB_Q_STALE);
 	/* Local IDs and opaque remote objects coexist; moving the audible entry
 	 * changes only its presentation index, never its stream identity. */
-	sb_queue_item mixed[2]={item(46),item(81)};
-	mixed[1].identity.track.kind=SB_TRACK_NETWORK;mixed[1].identity.track.track_id=0;mixed[1].identity.track.network_id=1;
-	mixed[1].identity.track.source.bytes[0]=2;mixed[1].identity.media_generation=1;
-	strcpy(mixed[1].network.server,"uuid:queue-fixture");strcpy(mixed[1].network.object,"opaque:&81");strcpy(mixed[1].network.uri,"http://192.168.1.2:8080/music.mp3");mixed[1].network.generation=1;
-	s=sb_queue_snapshot(q);assert(sb_queue_begin(q,SB_Q_LOAD,9,s.revision,3)==SB_Q_OK);
-	assert(sb_queue_stage(q,9,mixed,2)==SB_Q_OK&&sb_queue_commit(q,9)==SB_Q_OK);
-	assert(sb_queue_prepared(q,3,10,3)==SB_Q_OK&&sb_queue_confirm(q,3,10,3,SB_Q_PLAYING,123)==SB_Q_OK);
-	s=sb_queue_snapshot(q);uint64_t audible=sb_queue_at(q,0)->identity.entry_id;
-	assert(sb_queue_move(q,0,1,s.revision,3)==SB_Q_OK);
-	assert(sb_queue_snapshot(q).audible==1&&sb_queue_snapshot(q).intended==1&&sb_queue_snapshot(q).elapsed_ms==123);
-	assert(sb_queue_at(q,1)->identity.entry_id==audible&&sb_queue_at(q,0)->identity.track.kind==SB_TRACK_NETWORK);
-	assert(sb_queue_move(q,1,0,s.revision,3)==SB_Q_STALE);
-	assert(sb_queue_confirm(q,3,10,3,SB_Q_PLAYING,456)==SB_Q_OK&&sb_queue_snapshot(q).audible==1);
+	sb_queue_item mixed[2] = {item(46), item(81)};
+	mixed[1].identity.track.kind = SB_TRACK_NETWORK;
+	mixed[1].identity.track.track_id = 0;
+	mixed[1].identity.track.network_id = 1;
+	mixed[1].identity.track.source.bytes[0] = 2;
+	mixed[1].identity.media_generation = 1;
+	strcpy(mixed[1].network.server, "uuid:queue-fixture");
+	strcpy(mixed[1].network.object, "opaque:&81");
+	strcpy(mixed[1].network.uri, "http://192.168.1.2:8080/music.mp3");
+	mixed[1].network.generation = 1;
+	s = sb_queue_snapshot(q);
+	assert(sb_queue_begin(q, SB_Q_LOAD, 9, s.revision, 3) == SB_Q_OK);
+	assert(sb_queue_stage(q, 9, mixed, 2) == SB_Q_OK &&
+	       sb_queue_commit(q, 9) == SB_Q_OK);
+	assert(sb_queue_prepared(q, 3, 10, 3) == SB_Q_OK &&
+	       sb_queue_confirm(q, 3, 10, 3, SB_Q_PLAYING, 123) == SB_Q_OK);
+	s = sb_queue_snapshot(q);
+	uint64_t audible = sb_queue_at(q, 0)->identity.entry_id;
+	assert(sb_queue_move(q, 0, 1, s.revision, 3) == SB_Q_OK);
+	assert(sb_queue_snapshot(q).audible == 1 &&
+	       sb_queue_snapshot(q).intended == 1 &&
+	       sb_queue_snapshot(q).elapsed_ms == 123);
+	assert(sb_queue_at(q, 1)->identity.entry_id == audible &&
+	       sb_queue_at(q, 0)->identity.track.kind == SB_TRACK_NETWORK);
+	assert(sb_queue_move(q, 1, 0, s.revision, 3) == SB_Q_STALE);
+	assert(sb_queue_confirm(q, 3, 10, 3, SB_Q_PLAYING, 456) == SB_Q_OK &&
+	       sb_queue_snapshot(q).audible == 1);
 	printf("Queue atomicity, identities, intent/audible, epochs, bounds "
 	       "and revocation passed; bytes=%zu\n",
 	       sb_queue_allocation_bytes());

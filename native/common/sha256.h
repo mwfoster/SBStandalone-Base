@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+
 /* Existing storage-helper SHA-256, shared without algorithm changes. */
 typedef struct {
 	uint32_t h[8];
@@ -13,10 +14,12 @@ typedef struct {
 } sha256_t;
 
 /**
- * @brief Handle rr.
- * @param x Input value for x.
- * @param n Capacity or item count associated with the operation.
- * @return Value produced by the operation.
+ * @brief Rotates a 32-bit word right.
+ *
+ * @param x Word to rotate.
+ * @param n Rotation count, 1 to 31 (0 would shift by 32, which is
+ *          undefined).
+ * @return x rotated right by n bits.
  */
 static inline uint32_t rr(uint32_t x, unsigned n)
 {
@@ -24,9 +27,10 @@ static inline uint32_t rr(uint32_t x, unsigned n)
 }
 
 /**
- * @brief Handle sha block.
- * @param c Object referenced by c.
- * @param b Input text for b.
+ * @brief Applies the SHA-256 compression function to one 64-byte block.
+ *
+ * @param c Hash state; its h[] words are updated.
+ * @param b 64 bytes of message data.
  */
 static inline void sha_block(sha256_t *c, const unsigned char *b)
 {
@@ -89,8 +93,9 @@ static inline void sha_block(sha256_t *c, const unsigned char *b)
 }
 
 /**
- * @brief Initialize sha.
- * @param c Object referenced by c.
+ * @brief Resets a SHA-256 context to the standard initial hash values.
+ *
+ * @param c Context to initialise; fully overwritten.
  */
 static inline void sha_init(sha256_t *c)
 {
@@ -107,10 +112,14 @@ static inline void sha_init(sha256_t *c)
 }
 
 /**
- * @brief Handle sha add.
- * @param c Object referenced by c.
- * @param p Input text for p.
- * @param n Capacity or item count associated with the operation.
+ * @brief Feeds data into a SHA-256 context.
+ *
+ * Full 64-byte blocks are compressed as they fill; a partial block is kept
+ * in c->block until more data arrives or sha_done() is called.
+ *
+ * @param c Context initialised by sha_init().
+ * @param p Data to hash.
+ * @param n Number of bytes at p.
  */
 static inline void sha_add(sha256_t *c, const unsigned char *p, size_t n)
 {
@@ -131,9 +140,13 @@ static inline void sha_add(sha256_t *c, const unsigned char *p, size_t n)
 }
 
 /**
- * @brief Handle sha done.
- * @param c Object referenced by c.
- * @param out Destination buffer for the result.
+ * @brief Finishes a SHA-256 hash and formats it as lowercase hex.
+ *
+ * Appends the padding and bit length. The context is consumed; call
+ * sha_init() before reusing it.
+ *
+ * @param c Context holding all data added so far.
+ * @param out Receives the 64 hex digits and a terminating NUL.
  */
 static inline void sha_done(sha256_t *c, char out[65])
 {

@@ -1,3 +1,7 @@
+/*
+ * Opt-in GitHub release catalog refresh through the local HTTPS proxy
+ * (catalog_sync.c), driven from the webserver event loop.
+ */
 #ifndef SB_CATALOG_SYNC_H
 #define SB_CATALOG_SYNC_H
 #include "mongoose.h"

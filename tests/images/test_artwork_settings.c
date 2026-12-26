@@ -7,7 +7,16 @@
 #include <string.h>
 #include <unistd.h>
 
-/** Verify default loading, legacy settings and persisted user choices. */
+/**
+ * @brief Verifies artwork fallback defaults, persistence and clamping.
+ *
+ * Uses a temporary SBWEBSERVER_CONFIG_DIR. Checks the defaults with no
+ * file and with a legacy file lacking the keys, that disabling and custom
+ * timeout/size values survive save and reload, and that out-of-range values
+ * fall back to the defaults.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	char directory[] = "/tmp/sb-artwork-settings.XXXXXX", path[256];
@@ -26,7 +35,8 @@ int main(void)
 	fputs("port=8080\n", file);
 	assert(fclose(file) == 0);
 	settings_load(&settings);
-	assert(settings.port == 8080 && settings.artwork_external_fallback_enabled == 1);
+	assert(settings.port == 8080 &&
+	       settings.artwork_external_fallback_enabled == 1);
 	settings.artwork_external_fallback_enabled = 0;
 	assert(settings_save(&settings) == 0);
 	settings_load(&settings);
@@ -43,7 +53,9 @@ int main(void)
 		       "https://api.lms-community.org/img/compatible/"));
 	file = fopen(path, "w");
 	assert(file);
-	fputs("artwork_external_fallback_timeout=999\nartwork_external_fallback_max_bytes=999999999\n", file);
+	fputs("artwork_external_fallback_timeout=999\nartwork_external_"
+	      "fallback_max_bytes=999999999\n",
+	      file);
 	assert(fclose(file) == 0);
 	settings_load(&settings);
 	assert(settings.artwork_external_fallback_enabled == 1);

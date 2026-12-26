@@ -1,3 +1,6 @@
+/* Authenticated SBOWN1 ownership bridge between external playback adapters
+ * and the physical audio owner. */
+
 #ifndef SB_OWNERSHIP_BRIDGE_H
 #define SB_OWNERSHIP_BRIDGE_H
 #include "slim_controller.h"
@@ -28,7 +31,8 @@ typedef struct {
 	int reconnect_pending;
 	unsigned unavailable_mask, startup_native_absent_mask;
 	unsigned idle_mask, admission_holds;
-	int idle_only, idle_admitted; /* explicit initial-idle qualification policy */
+	int idle_only,
+		idle_admitted; /* explicit initial-idle qualification policy */
 	int alarm_hold;
 	int enabled, token_dir, lock_fd;
 	char token[65], token_name[128];

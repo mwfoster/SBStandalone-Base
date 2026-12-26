@@ -1,3 +1,5 @@
+/* Strict, allocation-free JSON validator used to screen untrusted input
+ * (requests, journals, stored files) before Mongoose parses it. */
 #include "vpn.h"
 #include <ctype.h>
 #include <string.h>
@@ -7,12 +9,25 @@ typedef struct {
 	unsigned tokens;
 } cursor;
 
+/**
+ * @brief Advances the cursor past JSON whitespace (space, tab, CR, LF).
+ *
+ * Stops at the end of the input or at a NUL byte.
+ *
+ * @param c Parser cursor; c->p is moved forward in place.
+ */
 static void space(cursor *c)
 {
 	while (c->p < c->end && *c->p && strchr(" \t\r\n", *c->p))
 		c->p++;
 }
 
+/**
+ * @brief Converts one hexadecimal digit to its numeric value.
+ *
+ * @param c Character to convert; upper- and lower-case digits are accepted.
+ * @return Value 0-15, or -1 when c is not a hexadecimal digit.
+ */
 static int hex(unsigned char c)
 {
 	return c >= '0' && c <= '9'   ? c - '0'
@@ -21,6 +36,14 @@ static int hex(unsigned char c)
 				      : -1;
 }
 
+/**
+ * @brief Reads the four hexadecimal digits that follow a \u escape.
+ *
+ * @param c Parser cursor positioned just after "\u"; advanced past the
+ *          digits that were consumed.
+ * @return Code unit 0x0000-0xffff, or -1 when the input ends or a
+ *         non-hexadecimal character is found.
+ */
 static int unicode(cursor *c)
 {
 	int n = 0;
@@ -32,6 +55,19 @@ static int unicode(cursor *c)
 	return n;
 }
 
+/**
+ * @brief Validates one JSON string literal, including the quotes.
+ *
+ * Rejects control characters, unknown escapes, \u0000, unpaired UTF-16
+ * surrogates and malformed or overlong UTF-8 sequences. Object keys are
+ * restricted further: they must be plain ASCII without any escapes, since
+ * protocol keys are literal.
+ *
+ * @param c   Parser cursor positioned on the opening quote; advanced past
+ *            the closing quote on success.
+ * @param key Non-zero when the string is an object key.
+ * @return 1 when a valid string was consumed, 0 on any syntax error.
+ */
 static int string(cursor *c, int key)
 {
 	if (c->p == c->end || *c->p++ != '"')
@@ -83,6 +119,19 @@ static int string(cursor *c, int key)
 	return 0;
 }
 
+/**
+ * @brief Recursively validates one JSON value of any type.
+ *
+ * Accepts strings, objects, arrays, true/false/null and numbers in strict
+ * RFC 8259 syntax. Objects may hold at most 32 keys and duplicate keys are
+ * rejected. Leading whitespace is skipped; trailing whitespace is not.
+ *
+ * @param c      Parser cursor; advanced past the value on success.
+ * @param depth  Current nesting depth; values nested deeper than 16 fail.
+ * @param budget Maximum total number of values (c->tokens) allowed in the
+ *               whole document, bounding the work done on hostile input.
+ * @return 1 when a valid value was consumed, 0 on any error.
+ */
 static int value(cursor *c, unsigned depth, unsigned budget)
 {
 	space(c);
@@ -168,6 +217,19 @@ static int value(cursor *c, unsigned depth, unsigned budget)
 	return 1;
 }
 
+/**
+ * @brief Checks that a buffer holds exactly one well-formed JSON value.
+ *
+ * Uses a strict validator (depth 16, 32768 values, 32 unique keys per
+ * object, ASCII-only keys) so that untrusted JSON is screened before it is
+ * handed to the Mongoose JSON getters.
+ *
+ * @param json   Text to validate; NULL is rejected. Need not be
+ *               NUL-terminated.
+ * @param length Number of bytes in json; 0 or more than VPN_LIMIT fails.
+ * @return 1 when the whole buffer is one valid JSON value optionally
+ *         surrounded by whitespace, otherwise 0.
+ */
 int vpn_json_valid(const char *json, size_t length)
 {
 	if (!json || !length || length > VPN_LIMIT)

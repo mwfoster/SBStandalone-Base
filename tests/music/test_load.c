@@ -1,3 +1,4 @@
+/* Host tests for asynchronous paginated queue loads from the music library. */
 #define _POSIX_C_SOURCE 200809L
 #include "music_load.h"
 #include "nowplaying.h"
@@ -8,12 +9,22 @@
 #include <time.h>
 #include <unistd.h>
 
+/**
+ * @brief Sleeps for one millisecond between polling attempts.
+ */
 static void rest(void)
 {
 	struct timespec t = {0, 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Sends one library request synchronously and asserts it succeeded.
+ *
+ * @param db Library worker handle.
+ * @param q Request to send.
+ * @return The worker result.
+ */
 static sb_ml_result exchange(sb_music_library *db, sb_ml_request *q)
 {
 	sb_ml_result r;
@@ -21,6 +32,13 @@ static sb_ml_result exchange(sb_music_library *db, sb_ml_request *q)
 	return r;
 }
 
+/**
+ * @brief Ticks a load until it leaves the pending state.
+ *
+ * Asserts if the load is still pending after six seconds.
+ *
+ * @param l Load to drive.
+ */
 static void finish(sb_music_load *l)
 {
 	uint64_t until = np_monotonic_ms() + 6000;
@@ -31,6 +49,18 @@ static void finish(sb_music_load *l)
 	}
 }
 
+/**
+ * @brief Verifies async loads stage atomically, respect limits and context.
+ *
+ * Builds a 400-track library with a 140-track three-disc album and a
+ * 260-track album. Checks that a single-track load stages without
+ * publishing until committed, that the oversized album fails with
+ * SB_ML_LIMIT and leaves the queue unchanged, that the 140-track album loads
+ * in disc/track order across pages, and that a queue context change during
+ * a load makes it fail without touching the queue.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	char path[] = "/tmp/sb-music-load-XXXXXX";

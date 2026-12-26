@@ -72,14 +72,34 @@ static struct {
 
 static void upload_finish(int successful);
 
-/** Compare an HTTP string without requiring a NUL terminator. */
+/**
+ * @brief Compares a Mongoose string with a C string for exact, case-sensitive
+ * equality.
+ *
+ * The Mongoose string does not need a NUL terminator.
+ *
+ * @param text Length-delimited string to test.
+ * @param literal NUL-terminated string to compare against.
+ * @return 1 when both have the same length and bytes, otherwise 0.
+ */
 static int equals(struct mg_str text, const char *literal)
 {
 	return text.len == strlen(literal) &&
 	       !memcmp(text.buf, literal, text.len);
 }
 
-/** Get a bounded text file, rejecting partial/oversized reads. */
+/**
+ * @brief Reads a whole small text file into a NUL-terminated buffer.
+ *
+ * Reads at most capacity - 1 bytes and always terminates the buffer, even on
+ * failure, so out may hold a truncated prefix when 0 is returned.
+ *
+ * @param path File to read.
+ * @param out Buffer that receives the file contents.
+ * @param capacity Size of out in bytes; must be at least 1.
+ * @return 1 when the entire file fitted and was read without error; 0 when the
+ *         file cannot be opened, a read error occurs or the file is too large.
+ */
 static int read_text(const char *path, char *out, size_t capacity)
 {
 	FILE *file = fopen(path, "r");
@@ -92,7 +112,19 @@ static int read_text(const char *path, char *out, size_t capacity)
 	return ok;
 }
 
-/** Atomically persist private text; never mark previous validation trusted. */
+/**
+ * @brief Atomically replaces a file with the given text, using private
+ * permissions.
+ *
+ * Writes path.new with mode 0600 and O_NOFOLLOW, retries on EINTR, fsyncs and
+ * renames it over path. The temporary file is removed on any failure, so the
+ * previous contents stay intact.
+ *
+ * @param path Destination file.
+ * @param text NUL-terminated contents to write.
+ * @return 1 on success, 0 when any open, write, fsync, close or rename step
+ *         fails.
+ */
 static int atomic_text(const char *path, const char *text)
 {
 	char temporary[540];
@@ -120,7 +152,19 @@ static int atomic_text(const char *path, const char *text)
 	return ok;
 }
 
-/** Copy a JSON string only when its entire value fits; free parser allocation.
+/**
+ * @brief Copies a JSON string member into a buffer only when it fits
+ * completely.
+ *
+ * Frees the string allocated by mg_json_get_str() on every path. out is left
+ * unchanged when 0 is returned.
+ *
+ * @param json JSON document to search.
+ * @param key JSON path of the member, such as "$.url".
+ * @param out Buffer that receives the decoded string.
+ * @param size Size of out in bytes.
+ * @return 1 when the member exists, is a string and fits including its NUL;
+ *         otherwise 0.
  */
 static int
 json_text(struct mg_str json, const char *key, char *out, size_t size)
@@ -133,7 +177,12 @@ json_text(struct mg_str json, const char *key, char *out, size_t size)
 	return ok;
 }
 
-/** Require a trusted lowercase SHA-256 rather than an optional checksum. */
+/**
+ * @brief Checks that a string is a lowercase hexadecimal SHA-256 digest.
+ *
+ * @param digest NUL-terminated candidate digest.
+ * @return 1 when it is exactly 64 characters of 0-9 or a-f, otherwise 0.
+ */
 static int digest_valid(const char *digest)
 {
 	if (strlen(digest) != 64)
@@ -145,7 +194,16 @@ static int digest_valid(const char *digest)
 	return 1;
 }
 
-/** Native eligibility always requires a fresh authenticated device lease. */
+/**
+ * @brief Reports whether the validated candidate may currently be offered to
+ * sbbase.
+ *
+ * Requires a valid candidate, no active upload, an enabled and physically
+ * supported device holding a fresh (unexpired) permission lease, and a
+ * candidate version strictly newer than the installed firmware.
+ *
+ * @return 1 when the candidate is eligible, otherwise 0.
+ */
 static int permitted(void)
 {
 	int compared;
@@ -156,7 +214,14 @@ static int permitted(void)
 	       compared > 0;
 }
 
-/** Publish a small private descriptor for sbbase; no caller controls its URL.
+/**
+ * @brief Writes the firmware state file that sbbase's Comet subscription reads.
+ *
+ * When permitted() holds, the file contains the lease expiry (mg_millis()
+ * time), the fixed loopback download URL for the candidate's SHA-256, the
+ * installed version and the candidate version on separate lines; otherwise it
+ * contains "0" and an empty line. No caller-controlled URL is ever written.
+ * Write failures are ignored.
  */
 static void publish_state(void)
 {
@@ -176,7 +241,14 @@ static void publish_state(void)
 	atomic_text(F.state_file, text);
 }
 
-/** Save only descriptive metadata/configuration, never persistent permission.
+/**
+ * @brief Persists the descriptive firmware configuration to firmware.json.
+ *
+ * Stores the URL, digests, source, timestamps, last candidate version and
+ * status. Never stores permission or validity, so trust is not carried across
+ * restarts.
+ *
+ * @return 1 when the file was written atomically, 0 on failure.
  */
 static int save_config(void)
 {
@@ -199,7 +271,19 @@ static int save_config(void)
 	return atomic_text(F.config, text);
 }
 
-/** Select only the already active writable Extended Storage mount. */
+/**
+ * @brief Resolves and creates the private firmware staging directory.
+ *
+ * Uses /mnt/sbdata only when /proc/mounts shows it as the active UBIFS Extended
+ * Storage volume (ubi0:sbdata or /dev/ubi0_5); test builds may override the
+ * root with SB_FIRMWARE_TEST_STAGE. Creates <root>/firmware with mode 0700 when
+ * missing and rejects it when it is not a real directory or is group- or
+ * world-writable.
+ *
+ * @param out Buffer that receives the staging directory path.
+ * @param capacity Size of out in bytes.
+ * @return 1 when the directory is usable, otherwise 0.
+ */
 static int stage_directory(char *out, size_t capacity)
 {
 	const char *root = "/mnt/sbdata";
@@ -239,7 +323,18 @@ static int stage_directory(char *out, size_t capacity)
 	return !lstat(out, &st) && S_ISDIR(st.st_mode) && !(st.st_mode & 0022);
 }
 
-/** Read installed OS/CPU identity and reject incomplete or backup-boot layouts.
+/**
+ * @brief Verifies that the running system matches the identity reported by
+ * sbbase.
+ *
+ * Checks that /etc/squeezeos.version equals version, that the kernel booted
+ * from the primary cramfs (not cramfs_bak), that /proc/cpuinfo reports "baby"
+ * hardware, and that its Revision equals board. Test builds with
+ * SB_FIRMWARE_TEST_STAGE only require a nonzero board.
+ *
+ * @param version Installed firmware version reported by the device.
+ * @param board Board revision reported by the device.
+ * @return 1 when every check passes, otherwise 0.
  */
 static int identity_ok(const char *version, unsigned board)
 {
@@ -267,7 +362,18 @@ static int identity_ok(const char *version, unsigned board)
 	return revision && strtoul(revision + 1, NULL, 10) == board;
 }
 
-/** Inspect UBI free/reclaimable native backup blocks without changing volumes.
+/**
+ * @brief Checks that UBI has room for the native updater to write the
+ * candidate.
+ *
+ * Counts free erase blocks plus blocks reserved by the kernel_bak and
+ * cramfs_bak volumes (which the updater reuses) and compares them with the
+ * blocks needed for F.image's kernel and root sizes plus eight spare blocks.
+ * Only reads sysfs; never changes volumes. Test builds with
+ * SB_FIRMWARE_TEST_STAGE always succeed.
+ *
+ * @return 1 when enough blocks are available, 0 when not or when sysfs cannot
+ *         be read.
  */
 static int ubi_headroom(void)
 {
@@ -307,7 +413,13 @@ static int ubi_headroom(void)
 	return available >= needed;
 }
 
-/** Revoke an advertisement on any error, without touching a live file reader.
+/**
+ * @brief Marks the candidate invalid and revokes any advertisement.
+ *
+ * Sets the status to "blocked", records the error message and republishes the
+ * state file. An open download of the candidate by sbbase is not interrupted.
+ *
+ * @param message Error text shown to the browser; copied and truncated.
  */
 static void fail(const char *message)
 {
@@ -317,7 +429,18 @@ static void fail(const char *message)
 	publish_state();
 }
 
-/** Initialize configuration and explicitly forget trusted/runtime state. */
+/**
+ * @brief Initializes the firmware module and loads its saved configuration.
+ *
+ * Clears all runtime and trust state, derives the firmware.json path (under
+ * SBWEBSERVER_CONFIG_DIR or /mnt/storage/sbwebserver) and the firmware.state
+ * path (under the run directory, created if needed), and reloads the URL,
+ * digests, source and timestamps. Old configurations that stored only a SHA-256
+ * are normalized without a migration write. Removes an abandoned upload.tmp
+ * from the staging directory and publishes an initial "not permitted" state.
+ *
+ * @param port HTTP port of this server, used in the loopback download URL.
+ */
 void firmware_init(int port)
 {
 	memset(&F, 0, sizeof F);
@@ -372,7 +495,24 @@ void firmware_init(int port)
 	publish_state();
 }
 
-/** Start/revalidate one bounded worker; caller has already passed write auth.
+/**
+ * @brief Starts a forked worker that downloads or revalidates the firmware
+ * candidate.
+ *
+ * The caller must already have passed write authorization. Requires a known
+ * device identity, a valid public URL (unless the source is an upload), a valid
+ * expected checksum and the staging directory. Removes other digest-named
+ * candidates (never following links) and checks free space: a 4 MiB reserve for
+ * a cached candidate, plus the full 24 MiB limit for a new download. The child
+ * closes inherited descriptors, downloads to download.tmp, verifies the
+ * streamed digest, validates the image with firmware_image_validate(), renames
+ * it to <sha256>.bin and writes a FirmwareResult to a pipe that firmware_tick()
+ * reads. The job has a six minute deadline.
+ *
+ * @return 202 when the worker started; 409 when a job or handoff is active, the
+ *         identity is unknown or an uploaded candidate is missing; 400 for
+ *         invalid configuration; 507 for staging or space problems; 503 when
+ *         the pipe or fork fails. Every failure also calls fail().
  */
 static int prepare(void)
 {
@@ -563,7 +703,18 @@ static int prepare(void)
 	return 202;
 }
 
-/** Poll worker results and permission expiry without blocking Mongoose. */
+/**
+ * @brief Polls the firmware worker and refreshes the state file; called each
+ * loop.
+ *
+ * Reads worker results without blocking, kills the worker after its deadline
+ * and reaps it with WNOHANG. A finished upload job is handed to
+ * upload_finish(). A finished preparation job becomes the ready candidate only
+ * when the result is complete, the device identity did not change meanwhile,
+ * the version is newer than installed and UBI has headroom; otherwise fail()
+ * records why. The state file is republished at least once per second so lease
+ * expiry takes effect.
+ */
 void firmware_tick(void)
 {
 	uint64_t now = mg_millis();
@@ -648,18 +799,39 @@ void firmware_tick(void)
 	}
 }
 
-/** Keep Virtual Radio injection disabled until the device explicitly unlocks.
+/**
+ * @brief Reports whether Virtual Radio injection must stay disabled.
+ *
+ * Set while the device has firmware updates enabled or a handoff is in
+ * progress; it is updated by device permission requests.
+ *
+ * @return Nonzero when remote injection is locked, otherwise 0.
  */
 int firmware_remote_locked(void)
 {
 	return F.remote_lock;
 }
+
+/**
+ * @brief Reports whether the web terminal must stay locked for firmware work.
+ *
+ * @return Nonzero while a worker or upload is active, a handoff window is open,
+ *         or an enabled device permission lease has not expired; otherwise 0.
+ */
 int firmware_terminal_locked(void)
 {
-    return F.worker||U.active||F.handoff>mg_millis()||(F.enabled&&mg_millis()<F.lease);
+	return F.worker || U.active || F.handoff > mg_millis() ||
+	       (F.enabled && mg_millis() < F.lease);
 }
 
-/** Serialize safe browser/device status; never include internal capabilities.
+/**
+ * @brief Sends the firmware status JSON object to a browser or device.
+ *
+ * Includes configuration, device identity, candidate state, progress (upload or
+ * download bytes so far), checksums and whether the storage boot hook is
+ * retained. Never includes internal capabilities.
+ *
+ * @param c Connection that receives a 200 reply.
  */
 static void status_reply(struct mg_connection *c)
 {
@@ -714,64 +886,165 @@ static void status_reply(struct mg_connection *c)
 		retained ? "true" : "false");
 }
 
-/** Only digest-named regular staged images are exposed or removable. */
+/**
+ * @brief Checks that a file name has the form <sha256>.bin for a staged image.
+ *
+ * @param name File name without directory.
+ * @return 1 when name is 64 lowercase hex digits followed by ".bin", otherwise
+ *         0.
+ */
 static int staged_name(const char *name)
 {
-    char digest[65];
-    if (strlen(name)!=68 || strcmp(name+64,".bin")) return 0;
-    memcpy(digest,name,64);digest[64]=0;
-    return digest_valid(digest);
-}
-static void staged_files(struct mg_connection *c)
-{
-    char directory[400], json[32768];
-    size_t used=0;unsigned count=0;int truncated=0;
-    int busy=F.worker || U.active || F.handoff>mg_millis();
-    used=(size_t)snprintf(json,sizeof json,"{\"busy\":%s,\"files\":[",busy?"true":"false");
-    DIR *dir=stage_directory(directory,sizeof directory)?opendir(directory):NULL;
-    struct dirent *entry;
-    if(dir){while((entry=readdir(dir))){
-        struct stat st;
-        if(!staged_name(entry->d_name) || fstatat(dirfd(dir),entry->d_name,&st,AT_SYMLINK_NOFOLLOW) ||
-           !S_ISREG(st.st_mode) || st.st_uid!=geteuid() || st.st_nlink!=1)continue;
-        if(count==128){truncated=1;break;}
-        used+=(size_t)snprintf(json+used,sizeof json-used,
-            "%s{\"name\":\"%s\",\"size\":%lld,\"modified\":%lld}",count?",":"",entry->d_name,
-            (long long)st.st_size,(long long)st.st_mtime);count++;
-    }closedir(dir);}
-    snprintf(json+used,sizeof json-used,"],\"truncated\":%s}",truncated?"true":"false");
-    mg_http_reply(c,200,FW_HEADERS,"%s",json);
-}
-static void delete_staged(struct mg_connection *c,struct mg_http_message *m)
-{
-    char name[80],directory[400];
-    if(F.worker || U.active || F.handoff>mg_millis()){
-        mg_http_reply(c,409,FW_HEADERS,"{\"error\":\"Firmware preparation/handoff is active\"}");return;
-    }
-    int n=mg_http_get_var(&m->query,"file",name,sizeof name);
-    if(n<=0 || (size_t)n!=strlen(name) || !staged_name(name)){
-        mg_http_reply(c,400,FW_HEADERS,"{\"error\":\"Invalid firmware filename\"}");return;
-    }
-    int fd=stage_directory(directory,sizeof directory)?open(directory,O_RDONLY|O_DIRECTORY|O_NOFOLLOW):-1;
-    struct stat st;
-    if(fd<0 || fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
-       st.st_uid!=geteuid() || st.st_nlink!=1){
-        if(fd>=0)close(fd);
-        mg_http_reply(c,404,FW_HEADERS,"{\"error\":\"Staged firmware not found\"}");return;
-    }
-    if(unlinkat(fd,name,0)){
-        close(fd);mg_http_reply(c,500,FW_HEADERS,"{\"error\":\"Cannot delete staged firmware\"}");return;
-    }
-    fsync(fd);close(fd);
-    if(!strncmp(name,F.sha,64) || (F.candidate[0] && !strcmp(strrchr(F.candidate,'/')+1,name))){
-        F.valid=0;F.candidate[0]=0;F.bytes=0;memset(&F.image,0,sizeof F.image);
-        F.error[0]=0;snprintf(F.status,sizeof F.status,"unchecked");publish_state();
-    }
-    staged_files(c);
+	char digest[65];
+	if (strlen(name) != 68 || strcmp(name + 64, ".bin"))
+		return 0;
+	memcpy(digest, name, 64);
+	digest[64] = 0;
+	return digest_valid(digest);
 }
 
-/** End one upload, preserving the old candidate unless a new one passes all
- * gates. */
+/**
+ * @brief Sends a JSON list of the staged firmware images.
+ *
+ * Lists at most 128 digest-named regular files owned by this user with a single
+ * link, with size and modification time, plus a busy flag (worker, upload or
+ * handoff active) and a truncated flag. An unavailable staging directory yields
+ * an empty list.
+ *
+ * @param c Connection that receives a 200 reply.
+ */
+static void staged_files(struct mg_connection *c)
+{
+	char directory[400], json[32768];
+	size_t used = 0;
+	unsigned count = 0;
+	int truncated = 0;
+	int busy = F.worker || U.active || F.handoff > mg_millis();
+	used = (size_t)snprintf(json,
+				sizeof json,
+				"{\"busy\":%s,\"files\":[",
+				busy ? "true" : "false");
+	DIR *dir = stage_directory(directory, sizeof directory)
+			   ? opendir(directory)
+			   : NULL;
+	struct dirent *entry;
+	if (dir) {
+		while ((entry = readdir(dir))) {
+			struct stat st;
+			if (!staged_name(entry->d_name) ||
+			    fstatat(dirfd(dir),
+				    entry->d_name,
+				    &st,
+				    AT_SYMLINK_NOFOLLOW) ||
+			    !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+			    st.st_nlink != 1)
+				continue;
+			if (count == 128) {
+				truncated = 1;
+				break;
+			}
+			used += (size_t)snprintf(json + used,
+						 sizeof json - used,
+						 "%s{\"name\":\"%s\",\"size\":%"
+						 "lld,\"modified\":%lld}",
+						 count ? "," : "",
+						 entry->d_name,
+						 (long long)st.st_size,
+						 (long long)st.st_mtime);
+			count++;
+		}
+		closedir(dir);
+	}
+	snprintf(json + used,
+		 sizeof json - used,
+		 "],\"truncated\":%s}",
+		 truncated ? "true" : "false");
+	mg_http_reply(c, 200, FW_HEADERS, "%s", json);
+}
+
+/**
+ * @brief Deletes one staged firmware image named by the "file" query parameter.
+ *
+ * Refuses while a worker, upload or handoff is active (409) and accepts only a
+ * digest-named regular file owned by this user with one link (400 or 404
+ * otherwise). Uses unlinkat() relative to the opened directory to avoid
+ * following links. Deleting the current candidate resets the candidate state to
+ * "unchecked". Replies with the updated file list on success.
+ *
+ * @param c Connection that receives the reply.
+ * @param m Request carrying the file query parameter.
+ */
+static void delete_staged(struct mg_connection *c, struct mg_http_message *m)
+{
+	char name[80], directory[400];
+	if (F.worker || U.active || F.handoff > mg_millis()) {
+		mg_http_reply(c,
+			      409,
+			      FW_HEADERS,
+			      "{\"error\":\"Firmware preparation/handoff is "
+			      "active\"}");
+		return;
+	}
+	int n = mg_http_get_var(&m->query, "file", name, sizeof name);
+	if (n <= 0 || (size_t)n != strlen(name) || !staged_name(name)) {
+		mg_http_reply(c,
+			      400,
+			      FW_HEADERS,
+			      "{\"error\":\"Invalid firmware filename\"}");
+		return;
+	}
+	int fd = stage_directory(directory, sizeof directory)
+			 ? open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+			 : -1;
+	struct stat st;
+	if (fd < 0 || fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) ||
+	    !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    st.st_nlink != 1) {
+		if (fd >= 0)
+			close(fd);
+		mg_http_reply(c,
+			      404,
+			      FW_HEADERS,
+			      "{\"error\":\"Staged firmware not found\"}");
+		return;
+	}
+	if (unlinkat(fd, name, 0)) {
+		close(fd);
+		mg_http_reply(c,
+			      500,
+			      FW_HEADERS,
+			      "{\"error\":\"Cannot delete staged firmware\"}");
+		return;
+	}
+	fsync(fd);
+	close(fd);
+	if (!strncmp(name, F.sha, 64) ||
+	    (F.candidate[0] && !strcmp(strrchr(F.candidate, '/') + 1, name))) {
+		F.valid = 0;
+		F.candidate[0] = 0;
+		F.bytes = 0;
+		memset(&F.image, 0, sizeof F.image);
+		F.error[0] = 0;
+		snprintf(F.status, sizeof F.status, "unchecked");
+		publish_state();
+	}
+	staged_files(c);
+}
+
+/**
+ * @brief Completes an upload job and adopts or rejects the uploaded image.
+ *
+ * Accepts the image only when the worker succeeded, the upload was not
+ * cancelled, the device identity is unchanged, the version is newer than
+ * installed, UBI has headroom and the file can be renamed to <sha256>.bin. On
+ * success it replaces the previous candidate (deleting its file) and marks the
+ * new one ready. On failure the previous candidate and status are restored when
+ * they are still valid for the same device. Removes upload.tmp, saves the
+ * configuration, republishes the state and, if the client is still connected,
+ * replies with the status or a 400 error and drains the connection.
+ *
+ * @param successful Nonzero when the worker reported a complete, valid image.
+ */
 static void upload_finish(int successful)
 {
 	int compared;
@@ -870,7 +1143,17 @@ static void upload_finish(int successful)
 	}
 }
 
-/** Cancel the sole upload without blocking or altering a previous candidate. */
+/**
+ * @brief Cancels the active upload without touching the previous candidate.
+ *
+ * Records the failure, closes the worker input, kills the worker (which
+ * firmware_tick() later reaps and passes to upload_finish()) and replies to the
+ * client when it is still connected. Does nothing when no upload is active or
+ * it is already cancelled.
+ *
+ * @param message Error text for the client and status.
+ * @param code HTTP status code for the error reply.
+ */
 static void upload_abort(const char *message, int code)
 {
 	if (!U.active || U.cancelled)
@@ -893,7 +1176,23 @@ static void upload_abort(const char *message, int code)
 	}
 }
 
-/** Child-only bounded write, incremental SHA and shared image inspector. */
+/**
+ * @brief Runs in the forked child to store, hash and validate an uploaded
+ * image.
+ *
+ * Dies with the parent (PR_SET_PDEATHSIG on Linux), closes every other
+ * descriptor, and reads exactly U.expected bytes from input into a new
+ * upload.tmp (O_EXCL), checking before each block of up to 32 KiB that 4 MiB of
+ * staging space remains. Computes SHA-1 and SHA-256 incrementally, compares the
+ * one matching the supplied checksum length, then validates the image. Deletes
+ * the file unless it is valid, writes a FirmwareResult to result_fd and exits;
+ * never returns.
+ *
+ * @param input Read end of the socket pair carrying the request body.
+ * @param result_fd Write end of the result pipe.
+ * @param parent PID of the webserver; the child exits at once if it has already
+ *               been reparented.
+ */
 static void upload_worker(int input, int result_fd, pid_t parent)
 {
 #ifdef __linux__
@@ -1007,7 +1306,18 @@ static void upload_worker(int input, int result_fd, pid_t parent)
 	_exit(0);
 }
 
-/** Move at most one bounded batch into the worker, propagating backpressure. */
+/**
+ * @brief Forwards buffered upload data from the connection to the worker.
+ *
+ * Aborts on the 10 minute total limit, the idle limit (30 s, overridable in
+ * test builds) or a body longer than declared. Sends at most 32 KiB per call
+ * without blocking, optionally throttled by the SB_FIRMWARE_UPLOAD_RATE_KIB
+ * token bucket, and sets is_full to apply backpressure to Mongoose. When all
+ * bytes have been forwarded it closes the worker input and sets the status to
+ * "validating".
+ *
+ * @param c Upload connection whose receive buffer is consumed.
+ */
 static void upload_pump(struct mg_connection *c)
 {
 	uint64_t now = mg_millis();
@@ -1063,7 +1373,24 @@ static void upload_pump(struct mg_connection *c)
 	}
 }
 
-/** Own raw upload framing before Mongoose buffers the body; no filename paths.
+/**
+ * @brief Intercepts the raw firmware upload request before Mongoose buffers it.
+ *
+ * Handles POST /api/firmware/upload at MG_EV_HTTP_HDRS: requires a paired
+ * session, write authorization, no active job, a known device identity, a
+ * single Content-Length of 1 byte to 24 MiB, application/octet-stream without
+ * Transfer-Encoding, exactly one X-Firmware-Checksum (SHA-1 or SHA-256) or
+ * legacy X-Firmware-SHA256 header, and space for the body plus a 4 MiB reserve.
+ * It then forks upload_worker(), takes over the connection (pfn is cleared) and
+ * pumps body data on later READ and POLL events. Rejected requests get a JSON
+ * error and the connection is drained.
+ *
+ * @param c Connection that raised the event.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data Event payload; a struct mg_http_message for MG_EV_HTTP_HDRS.
+ * @param readonly Nonzero when the server runs in read-only mode.
+ * @return 1 when the event belongs to the firmware upload (including
+ *         rejections), 0 when the caller should process it normally.
  */
 int firmware_upload_event(struct mg_connection *c,
 			  int event,
@@ -1255,9 +1582,27 @@ reject:
 	return 1;
 }
 
-/** Handle internal permission, browser configuration, and the exact local
- * image. internal is supplied by the existing capability+loopback
- * authenticator; browser calls reach here only after shared session validation.
+/**
+ * @brief Dispatches firmware API requests and the local image download.
+ *
+ * Internal routes (/api/internal/firmware/...) require internal and no Origin
+ * header: "permission" records the device identity, enable flags and a 45 s
+ * lease, rejecting stale sequence numbers; "review" opens a 10 minute handoff
+ * and returns the loopback firmware URL. /firmware/<sha>/... serves the
+ * candidate only to a loopback GET with the expected Host while the candidate
+ * is permitted, and rejects browser fetch metadata and Range. Browser routes
+ * (/api/firmware/...) were already session-checked by the caller; GET serves
+ * the status or the staged file list, and writes require write authorization
+ * and support deleting staged files, configuring the URL and checksum, and
+ * starting a check via prepare(). Bodies over 4 KiB are rejected with 413.
+ *
+ * @param c Connection that receives the reply.
+ * @param m Parsed HTTP request.
+ * @param internal Nonzero when the request passed the capability and loopback
+ *                 authenticator.
+ * @param readonly Nonzero when the server runs in read-only mode.
+ * @return 1 when the request was a firmware route and a reply was sent, 0 when
+ *         the URI is not handled here.
  */
 int firmware_handle(struct mg_connection *c,
 		    struct mg_http_message *m,
@@ -1412,7 +1757,10 @@ int firmware_handle(struct mg_connection *c,
 		return 1;
 	}
 	if (equals(m->method, "GET")) {
-        if(equals(m->uri,"/api/firmware/files")){staged_files(c);return 1;}
+		if (equals(m->uri, "/api/firmware/files")) {
+			staged_files(c);
+			return 1;
+		}
 		status_reply(c);
 		return 1;
 	}
@@ -1423,7 +1771,11 @@ int firmware_handle(struct mg_connection *c,
 			      "{\"error\":\"Write authorization denied\"}");
 		return 1;
 	}
-    if(equals(m->uri,"/api/firmware/files") && equals(m->method,"DELETE")){delete_staged(c,m);return 1;}
+	if (equals(m->uri, "/api/firmware/files") &&
+	    equals(m->method, "DELETE")) {
+		delete_staged(c, m);
+		return 1;
+	}
 	if (equals(m->uri, "/api/firmware/config") &&
 	    equals(m->method, "PUT")) {
 		char url[2048], sha[65];

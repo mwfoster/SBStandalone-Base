@@ -1,4 +1,6 @@
-/* Shared asynchronous integration in the existing Base loop. No listener.
+/* Comet/HTTP glue for native music browsing, included into main.c: batch
+ * routing, menu and browse subscriptions, and streamed replies. Shared
+ * asynchronous integration in the existing Base loop. No listener.
  * Included after legacy request_responses so mixed batches execute once. */
 struct music_http {
 	const char *body;
@@ -16,6 +18,15 @@ struct music_http {
 
 static unsigned music_pending, music_pending_peak;
 
+/**
+ * @brief Releases all native music state attached to a client.
+ *
+ * Cancels any pending playback operation and browse call, frees the in-flight
+ * request and the stored browse subscription, and clears the subscription
+ * paths and versions.
+ *
+ * @param c Client being closed or reset.
+ */
 static void music_dispose(client *c)
 {
 	if (c->music_http) {
@@ -39,6 +50,19 @@ static void music_dispose(client *c)
 		0;
 }
 
+/**
+ * @brief Defers bytes that other code sends while a music reply is streaming.
+ *
+ * Called from send_data() so later writes are queued behind the music reply
+ * instead of interleaving with it.
+ *
+ * @param c Client.
+ * @param p Bytes to defer.
+ * @param n Number of bytes.
+ * @return 1 when buffered, 0 when the tail buffer is full (caller closes the
+ *         client), -1 when no music reply is being sent and the caller should
+ *         send normally.
+ */
 static int music_tail(client *c, const char *p, size_t n)
 {
 	struct music_http *h = c->music_http;
@@ -51,6 +75,17 @@ static int music_tail(client *c, const char *p, size_t n)
 	return 1;
 }
 
+/**
+ * @brief Allocates the per-client music request state.
+ *
+ * At most four requests may be pending across all clients. The state records
+ * the current media version, a 15 second deadline and, with playback
+ * integration, the queue context.
+ *
+ * @param c Client to attach the state to (c->music_http).
+ * @return New state, or NULL when four requests are pending or allocation
+ *         fails.
+ */
 static struct music_http *music_allocate(client *c)
 {
 	if (music_pending == 4)
@@ -72,6 +107,16 @@ static struct music_http *music_allocate(client *c)
 	return c->music_http;
 }
 
+/**
+ * @brief Appends printf-formatted text to the reply buffer.
+ *
+ * Keeps 128 bytes in reserve for closing brackets and chunk framing.
+ *
+ * @param h Request state.
+ * @param fmt printf format, followed by its arguments.
+ * @return 1 when appended completely, 0 when it does not fit (h->used is
+ *         unchanged).
+ */
 static int music_append(struct music_http *h, const char *fmt, ...)
 {
 	if (h->used >= sizeof h->output - 128)
@@ -89,6 +134,17 @@ static int music_append(struct music_http *h, const char *fmt, ...)
 	return 1;
 }
 
+/**
+ * @brief Ends batch processing after an error, keeping replies built so far.
+ *
+ * Never wipes replies already assembled: Jive replays an entirely unanswered
+ * batch forever through its CometD sink, so a wipe turns one oversized batch
+ * into a permanent reconnect storm. Prior replies are kept, a
+ * response_too_large error is appended if it fits, and the remaining messages
+ * are skipped so the sink drains progressively.
+ *
+ * @param h Request state.
+ */
 static void music_overflow(struct music_http *h)
 {
 	/* Never wipe replies already assembled: Jive replays an entirely
@@ -96,12 +152,26 @@ static void music_overflow(struct music_http *h)
 	 * one oversized batch into a permanent reconnect storm. Keep prior
 	 * replies, note the error if it fits, and stop the batch: the sink
 	 * drains progressively instead. */
-	music_append(h,
-		     "%s{\"successful\":false,\"error\":\"response_too_large\"}",
-		     h->used > 1 ? "," : "");
+	music_append(
+		h,
+		"%s{\"successful\":false,\"error\":\"response_too_large\"}",
+		h->used > 1 ? "," : "");
 	h->offset = h->length;
 }
 
+/**
+ * @brief Streams an assembled music reply into the client's output queue.
+ *
+ * Sends the reply and then any deferred tail in SB_OUTPUT_BUDGET slices
+ * without overfilling the output queue. Closes the client when the media
+ * changed or the deadline passed. On completion it frees the state and
+ * preserves pipelined bytes: the request body points into c->buf, so anything
+ * after it is shifted down and http_resume asks the main loop to re-enter the
+ * parser (otherwise the tail would be lost on the next recv). Stream events
+ * carry no request body.
+ *
+ * @param c Client whose reply is being sent.
+ */
 static void music_send_pump(client *c)
 {
 	struct music_http *h = c->music_http;
@@ -160,8 +230,7 @@ static void music_send_pump(client *c)
 		music_pending--;
 	if (tbody && tbody >= (const char *)c->buf &&
 	    (size_t)(tbody - (const char *)c->buf) + tlen < c->used) {
-		size_t consumed =
-			(size_t)(tbody - (const char *)c->buf) + tlen;
+		size_t consumed = (size_t)(tbody - (const char *)c->buf) + tlen;
 		memmove(c->buf, c->buf + consumed, c->used - consumed);
 		c->used -= consumed;
 		c->buf[c->used] = 0;
@@ -172,6 +241,14 @@ static void music_send_pump(client *c)
 	c->keepalive = time(NULL);
 }
 
+/**
+ * @brief Sends a chunked-encoding event on a streaming connection.
+ *
+ * @param c Streaming client without an active music request.
+ * @param data NUL-terminated JSON event payload.
+ * @return 1 when the event was queued for sending, 0 when the client is busy,
+ *         the payload is too large or no request slot is free.
+ */
 static int music_event(client *c, const char *data)
 {
 	if (c->music_http)
@@ -193,6 +270,15 @@ static int music_event(client *c, const char *data)
 	return 1;
 }
 
+/**
+ * @brief Builds the home menu: legacy alarm items plus My Music nodes.
+ *
+ * @param notification Nonzero for a menustatus "add" notification array, 0 for
+ *                     a menu reply object with count and item_loop.
+ * @param out Buffer for the JSON.
+ * @param cap Size of out in bytes.
+ * @return 1 on success, 0 when the menu could not be built or did not fit.
+ */
 static int music_menu_data(int notification, char *out, size_t cap)
 {
 	char legacy[4096], nodes[4096];
@@ -229,6 +315,18 @@ static int music_menu_data(int notification, char *out, size_t cap)
 	return n >= 0 && (size_t)n < cap;
 }
 
+/**
+ * @brief Records a /slim/subscribe for menustatus or browselibrary.
+ *
+ * The subscription is attached to the streaming client named in the envelope.
+ * A menustatus subscription stores its response channel and the menu version;
+ * a browselibrary subscription stores a copy of the command, replacing any
+ * previous one, so the view is re-sent when the browse version changes.
+ *
+ * @param request Requesting client; unused.
+ * @param e Parsed envelope (channel, client ID, response channel).
+ * @param cmd Parsed command.
+ */
 static void music_register(client *request,
 			   const np_lms_envelope *e,
 			   const sb_lms_command *cmd)
@@ -267,6 +365,14 @@ static void music_register(client *request,
 	stream->music_view_version = sb_browse_version(music_browse);
 }
 
+/**
+ * @brief Appends the Bayeux acknowledgement and data messages for a command.
+ *
+ * @param h Request state holding the current envelope.
+ * @param success Nonzero to report successful:true.
+ * @param data JSON value for the data field; inserted verbatim.
+ * @return 1 when appended, 0 when the reply buffer is full.
+ */
 static int music_reply(struct music_http *h, int success, const char *data)
 {
 	char channel[640];
@@ -288,6 +394,20 @@ static int music_reply(struct music_http *h, int success, const char *data)
 			    data);
 }
 
+/**
+ * @brief Processes a Comet batch until it blocks or the reply is complete.
+ *
+ * Finishes the pending browse call or playback operation, then walks the
+ * remaining messages (at most 32): maintains playerstatus subscriptions,
+ * handles unsubscribes, routes playback commands, native browse commands and
+ * menu or menustatus to the native handlers, and passes every other command to
+ * the legacy request_responses(). A media change aborts the batch with
+ * media_changed. When all messages are answered the HTTP header is sent and
+ * streaming starts; a short 250 ms grace replaces an expired deadline so the
+ * error reply is not truncated (it never permits more database work).
+ *
+ * @param c Client with an active music request.
+ */
 static void music_http_pump(client *c)
 {
 	struct music_http *h = c->music_http;
@@ -396,10 +516,15 @@ static void music_http_pump(client *c)
 		sb_command_result parsed =
 			sb_lms_command_parse(p, (size_t)(end - p), &h->command);
 #ifdef SB_MUSIC_RUNTIME
-  if(music_browse_only && !strcmp(h->command.arguments[0],"playlistcontrol")){
-   if(!music_reply(h,0,"{\"error\":\"music_playback_disabled\"}"))music_overflow(h);
-   continue;
-  }
+		if (music_browse_only &&
+		    !strcmp(h->command.arguments[0], "playlistcontrol")) {
+			if (!music_reply(
+				    h,
+				    0,
+				    "{\"error\":\"music_playback_disabled\"}"))
+				music_overflow(h);
+			continue;
+		}
 #endif
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
 		if (local_music && (parsed == SB_COMMAND_OK ||
@@ -415,8 +540,14 @@ static void music_http_pump(client *c)
 		     parsed == SB_COMMAND_UNSUPPORTED) &&
 		    sb_browse_native(&h->command)) {
 #ifdef SB_MUSIC_RUNTIME
-   if(music_browse_only)fprintf(stderr,"MUSIC_BROWSE %.64s %.64s %.32s %.32s\n",
-    h->command.arguments[0],h->command.arguments[1],h->command.arguments[2],h->command.arguments[3]);
+			if (music_browse_only)
+				fprintf(stderr,
+					"MUSIC_BROWSE %.64s %.64s %.32s "
+					"%.32s\n",
+					h->command.arguments[0],
+					h->command.arguments[1],
+					h->command.arguments[2],
+					h->command.arguments[3]);
 #endif
 			h->call = sb_browse_begin(
 				music_browse, &h->command, h->deadline);
@@ -493,23 +624,31 @@ static void music_http_pump(client *c)
 	music_send_pump(c);
 }
 
-/* Whole-body validation failed. Two drainable shapes exist. A valid
- * but over-budget batch (big_valid: a replayed Jive backlog past the
- * 4096-token guard) opens with a valid /slim envelope: answer its head
- * through the normal pump instead of 400-looping. An invalid batch
- * whose head is truncated mid-message (Jive's pump emitting a suffix
- * under backpressure: body starts mid-message, ends with `}]`) can
- * resync at the first valid /slim envelope past the break, provided
- * at least 8 bytes are skipped: aligned-but-corrupt bodies (a stray
- * byte before `[`, bad UTF-8) keep the strict 400, while a genuinely
- * truncated head always skips the broken first message (dozens of
- * bytes). Either way the pump caps at 32 commands with keep-partial
- * overflow, so the sink drains progressively. Returns 0 when the body
- * is not a drainable music batch (caller keeps the strict 400). */
-static int music_prefix_drain(client *c,
-			      const char *body,
-			      size_t length,
-			      int big_valid)
+/**
+ * @brief Tries to answer a Comet batch that failed whole-body validation.
+ *
+ * Two drainable shapes exist. A valid but over-budget batch (big_valid: a
+ * replayed Jive backlog past the 4096-token guard) opens with a valid /slim
+ * envelope: its head is answered through the normal pump instead of
+ * 400-looping. An invalid batch whose head is truncated mid-message (Jive's
+ * pump emitting a suffix under backpressure: the body starts mid-message and
+ * ends with "}]") can resync at the first valid /slim envelope past the break,
+ * provided at least 8 bytes are skipped: aligned-but-corrupt bodies (a stray
+ * byte before "[", bad UTF-8) keep the strict 400, while a genuinely truncated
+ * head always skips the broken first message. The search gives up after 64
+ * candidates or 8 KiB. Either way the pump caps at 32 commands with
+ * keep-partial overflow, so the sink drains progressively.
+ *
+ * @param c Client that sent the batch.
+ * @param body Request body.
+ * @param length Length of body.
+ * @param big_valid Nonzero when the body is valid but exceeded the token
+ *                  budget; then the first message must be a /slim envelope.
+ * @return 1 when the batch is being handled (or a 503 busy reply was sent),
+ *         0 when it is not drainable and the caller keeps the strict 400.
+ */
+static int
+music_prefix_drain(client *c, const char *body, size_t length, int big_valid)
 {
 	const char *p, *end, *start = NULL;
 	np_lms_envelope e;
@@ -574,13 +713,29 @@ static int music_prefix_drain(client *c,
 	return 1;
 }
 
+/**
+ * @brief Takes over a validated Comet batch when native music is active.
+ *
+ * Every message must be a /slim/request, /slim/subscribe or /slim/unsubscribe
+ * envelope; non-unsubscribe messages need an absolute response channel (else
+ * 400). Batches above SB_LMS_BATCH_MAX are truncated, never rejected: Jive
+ * replays its whole backlog after any error, so a 413 would wedge CometD in a
+ * permanent resend loop.
+ *
+ * @param c Client that sent the batch.
+ * @param body Request body; must stay valid in c->buf while processing.
+ * @param length Length of body.
+ * @return 1 when handled (processing started, or a 400 or 503 reply was
+ *         sent), 0 when native music is inactive or the body is not a pure
+ *         /slim batch and the legacy path should answer it.
+ */
 static int music_http_begin(client *c, const char *body, size_t length)
 {
 	if (!music_browse
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
-        && !local_music
+	    && !local_music
 #endif
-       )
+	)
 		return 0;
 	const char *p = body, *end;
 	unsigned messages = 0;
@@ -635,6 +790,15 @@ static int music_http_begin(client *c, const char *body, size_t length)
 	return 1;
 }
 
+/**
+ * @brief Moves music subscriptions from a replaced stream to its successor.
+ *
+ * Ownership of the stored browse subscription passes to c. Versions are reset
+ * so both the menu and the view are re-sent on the new connection.
+ *
+ * @param c New streaming client for the same Comet client ID.
+ * @param old Previous client about to be closed.
+ */
 static void music_inherit(client *c, client *old)
 {
 	memcpy(c->music_menu_path,
@@ -648,13 +812,22 @@ static void music_inherit(client *c, client *old)
 	c->music_menu_visible = old->music_menu_visible;
 }
 
+/**
+ * @brief Services native music browsing for all clients from the main loop.
+ *
+ * Ticks the browser, closes clients whose queued output belongs to an older
+ * media version, pumps in-flight requests, and for streaming clients pushes
+ * menustatus add/remove events when availability changes and re-runs stored
+ * browselibrary subscriptions when the browse version changes, sending the
+ * result as a chunked event.
+ */
 static void music_events(void)
 {
 	if (!music_browse
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
-        && !local_music
+	    && !local_music
 #endif
-       )
+	)
 		return;
 	sb_browse_tick(music_browse, np_monotonic_ms());
 	uint64_t version = sb_browse_version(music_browse);

@@ -1,3 +1,4 @@
+/* Virtual Radio API: browser remote control and LCD capture sessions. */
 #ifndef SB_REMOTE_H
 #define SB_REMOTE_H
 #include "mongoose.h"

@@ -38,7 +38,17 @@
 #include <signal.h>
 
 static volatile sig_atomic_t shutdown_requested;
-void http_server_request_stop(void){shutdown_requested=1;}
+
+/**
+ * @brief Asks the server loop in http_server_run() to stop.
+ *
+ * Only sets a sig_atomic_t flag, so it is safe to call from a signal
+ * handler. The loop keeps running until any terminal session has closed.
+ */
+void http_server_request_stop(void)
+{
+	shutdown_requested = 1;
+}
 
 #define UPLOAD_SLOTS 4
 #define PREAMBLE_LIMIT 4096
@@ -59,10 +69,11 @@ typedef struct {
 } Server;
 
 /**
- * @brief Handle is.
- * @param a Input value for a.
- * @param b Input text for b.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Compares a Mongoose string with a C string for exact equality.
+ *
+ * @param a Length-delimited string to test.
+ * @param b NUL-terminated string to compare against.
+ * @return 1 if both have the same length and bytes (case-sensitive), else 0.
  */
 static int is(struct mg_str a, const char *b)
 {
@@ -70,10 +81,13 @@ static int is(struct mg_str a, const char *b)
 }
 
 /**
- * @brief Send an HTTP response with the supplied body.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param b Input text for b.
+ * @brief Sends a JSON reply with no-store, nosniff and no-referrer headers.
+ *
+ * The reply also carries "Connection: close".
+ *
+ * @param c    Mongoose connection handling the request.
+ * @param code HTTP status code.
+ * @param b    Complete JSON body, sent verbatim.
  */
 static void reply(struct mg_connection *c, int code, const char *b)
 {
@@ -88,10 +102,14 @@ static void reply(struct mg_connection *c, int code, const char *b)
 }
 
 /**
- * @brief Handle error.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param m Input text for m.
+ * @brief Sends a JSON error reply of the form {"error":"message"}.
+ *
+ * Quotes and backslashes are escaped and control characters are dropped.
+ * The message is truncated to fit a 700-byte body.
+ *
+ * @param c    Mongoose connection handling the request.
+ * @param code HTTP status code.
+ * @param m    Human-readable error message; must not be NULL.
  */
 static void error(struct mg_connection *c, int code, const char *m)
 {
@@ -108,10 +126,11 @@ static void error(struct mg_connection *c, int code, const char *m)
 }
 
 /**
- * @brief Handle copystr.
- * @param s Input value for s.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Copies a Mongoose string into a NUL-terminated buffer, truncating.
+ *
+ * @param s   Source string.
+ * @param out Output buffer; always NUL-terminated.
+ * @param n   Size of out in bytes; must be at least 1.
  */
 static void copystr(struct mg_str s, char *out, size_t n)
 {
@@ -121,11 +140,13 @@ static void copystr(struct mg_str s, char *out, size_t n)
 }
 
 /**
- * @brief Handle jf.
- * @param b Input value for b.
- * @param k Input text for k.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Reads a top-level JSON string field into a fixed buffer.
+ *
+ * @param b   JSON document.
+ * @param k   Field name, looked up as "$.<k>".
+ * @param out Output buffer; set to the (truncated) value, or to "" if the
+ *            field is missing or not a string.
+ * @param n   Size of out in bytes.
  */
 static void jf(struct mg_str b, const char *k, char *out, size_t n)
 {
@@ -140,9 +161,13 @@ static void jf(struct mg_str b, const char *k, char *out, size_t n)
 }
 
 /**
- * @brief Handle item json.
- * @param b Input value for b.
- * @param i Object referenced by i.
+ * @brief Fills applet catalog metadata from a JSON request body.
+ *
+ * Clears i first; missing fields are left empty.
+ *
+ * @param b JSON body with name, title, version, target, min_target_version,
+ *          url, sha, desc, changes, creator and email fields.
+ * @param i Applet record to overwrite.
  */
 static void item_json(struct mg_str b, RepoApplet *i)
 {
@@ -164,12 +189,13 @@ static void item_json(struct mg_str b, RepoApplet *i)
 }
 
 /**
- * @brief Handle q.
- * @param m HTTP request message.
- * @param k Input text for k.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads a URL-decoded query-string variable.
+ *
+ * @param m   HTTP request message.
+ * @param k   Variable name.
+ * @param out Output buffer for the decoded value.
+ * @param n   Size of out in bytes.
+ * @return 1 if the variable is present and non-empty, else 0.
  */
 static int q(struct mg_http_message *m, const char *k, char *out, size_t n)
 {
@@ -177,9 +203,13 @@ static int q(struct mg_http_message *m, const char *k, char *out, size_t n)
 }
 
 /**
- * @brief Handle item query.
+ * @brief Fills applet catalog metadata from the request query string.
+ *
+ * Used for package uploads, whose body is the multipart file. Clears i
+ * first; url and sha are not taken from the query.
+ *
  * @param m HTTP request message.
- * @param i Object referenced by i.
+ * @param i Applet record to overwrite.
  */
 static void item_query(struct mg_http_message *m, RepoApplet *i)
 {
@@ -199,11 +229,16 @@ static void item_query(struct mg_http_message *m, RepoApplet *i)
 }
 
 /**
- * @brief Handle writable.
- * @param s Object referenced by s.
+ * @brief Checks that a state-changing request is allowed.
+ *
+ * Rejects with 403 when management is read-only or the origin check fails,
+ * and with 401 without a valid browser session. The error reply is sent
+ * here.
+ *
+ * @param s Server context (unused).
  * @param c Mongoose connection handling the request.
  * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @return 1 if the write may proceed, 0 if an error reply was sent.
  */
 static int
 writable(Server *s, struct mg_connection *c, struct mg_http_message *m)
@@ -227,11 +262,15 @@ writable(Server *s, struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle radio auth.
- * @param s Object referenced by s.
+ * @brief Authorizes a radio station API request.
+ *
+ * Requires a browser session for every method; non-GET methods must also
+ * pass writable(). The error reply is sent here.
+ *
+ * @param s Server context passed on to writable().
  * @param c Mongoose connection handling the request.
  * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @return 1 if the request may proceed, 0 if an error reply was sent.
  */
 static int
 radio_auth(Server *s, struct mg_connection *c, struct mg_http_message *m)
@@ -246,11 +285,13 @@ radio_auth(Server *s, struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle up.
- * @param s Object referenced by s.
- * @param id Identifier of the requested item.
- * @param create Numeric value for create.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds, or optionally allocates, the upload slot for a connection.
+ *
+ * @param s      Server context holding UPLOAD_SLOTS upload slots.
+ * @param id     Mongoose connection ID that owns the upload.
+ * @param create Non-zero to claim and zero a free slot if none matches.
+ * @return The active slot for id; else, when create is set, a freshly
+ *         claimed slot or NULL if all slots are busy; else NULL.
  */
 static Upload *up(Server *s, unsigned long id, int create)
 {
@@ -270,8 +311,11 @@ static Upload *up(Server *s, unsigned long id, int create)
 }
 
 /**
- * @brief Handle upclear.
- * @param u Object referenced by u.
+ * @brief Aborts an upload and releases its slot.
+ *
+ * Closes the temporary file, deletes it if still named, and zeroes the slot.
+ *
+ * @param u Upload slot to clear; NULL is ignored.
  */
 static void upclear(Upload *u)
 {
@@ -285,12 +329,13 @@ static void upclear(Upload *u)
 }
 
 /**
- * @brief Handle findb.
- * @param b Input text for b.
- * @param n Capacity or item count associated with the operation.
- * @param p Input text for p.
- * @param z Size or count for z.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds the first occurrence of a byte pattern in a buffer.
+ *
+ * @param b Buffer to search.
+ * @param n Length of b in bytes.
+ * @param p Pattern to find (need not be NUL-terminated).
+ * @param z Length of p in bytes.
+ * @return Pointer to the first match inside b, or NULL if not found.
  */
 static const unsigned char *
 findb(const unsigned char *b, size_t n, const char *p, size_t z)
@@ -304,11 +349,13 @@ findb(const unsigned char *b, size_t n, const char *p, size_t z)
 }
 
 /**
- * @brief Handle filewrite.
- * @param u Object referenced by u.
- * @param b Object referenced by b.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Appends package bytes to an upload's temporary file.
+ *
+ * @param u Upload slot with an open file; received is advanced on success.
+ * @param b Bytes to write.
+ * @param n Number of bytes to write.
+ * @return 0 on success, -2 if the total would exceed REPO_MAX_UPLOAD, or
+ *         -1 on a short write.
  */
 static int filewrite(Upload *u, const void *b, size_t n)
 {
@@ -321,10 +368,16 @@ static int filewrite(Upload *u, const void *b, size_t n)
 }
 
 /**
- * @brief Handle finish.
- * @param s Object referenced by s.
+ * @brief Completes an applet package upload and replies to the client.
+ *
+ * Flushes, fsyncs and closes the temporary file, rejects empty uploads, and
+ * hands the file to repo_commit_upload(). Replies 201 on success, 409 if
+ * the package already exists, 400/500 otherwise. The slot is released on
+ * every path.
+ *
+ * @param s Server context (unused).
  * @param c Mongoose connection handling the request.
- * @param u Object referenced by u.
+ * @param u Upload slot whose file is complete.
  */
 static void finish(Server *s, struct mg_connection *c, Upload *u)
 {
@@ -360,10 +413,17 @@ static void finish(Server *s, struct mg_connection *c, Upload *u)
 }
 
 /**
- * @brief Handle consume.
- * @param s Object referenced by s.
- * @param c Mongoose connection handling the request.
- * @param u Object referenced by u.
+ * @brief Streams received multipart upload data into the package file.
+ *
+ * On the first call it waits for the part headers (up to PREAMBLE_LIMIT),
+ * checks the boundary and that the part is the "package" file, and drops
+ * them. It then writes body bytes to disk, holding back enough bytes to
+ * detect the closing boundary, and calls finish() once it is seen. Errors
+ * send a reply, release the slot and usually drain the connection.
+ *
+ * @param s Server context passed to finish().
+ * @param c Connection whose receive buffer is consumed.
+ * @param u Upload slot for this connection.
  */
 static void consume(Server *s, struct mg_connection *c, Upload *u)
 {
@@ -435,11 +495,19 @@ static void consume(Server *s, struct mg_connection *c, Upload *u)
 }
 
 /**
- * @brief Handle start.
- * @param s Object referenced by s.
+ * @brief Begins a streamed applet package upload from the request headers.
+ *
+ * Checks write permission, repository storage, Content-Length against the
+ * available space and the multipart boundary, claims an upload slot, reads
+ * metadata from the query string (defaults: target "baby", minimum version
+ * "7.7") and creates a mode-0600 temporary file under the repository tmp
+ * directory. It then removes the headers from the receive buffer and clears
+ * c->pfn so Mongoose stops parsing HTTP and consume() gets the raw body.
+ *
+ * @param s Server context owning the upload slots.
  * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @param m Parsed request headers.
+ * @return 0 if the upload was started, -1 if an error reply was sent.
  */
 static int start(Server *s, struct mg_connection *c, struct mg_http_message *m)
 {
@@ -517,12 +585,14 @@ static int start(Server *s, struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle tail.
- * @param uri Input value for uri.
- * @param prefix Input text for prefix.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Extracts the part of a URI that follows a fixed prefix.
+ *
+ * @param uri    Request URI.
+ * @param prefix Required leading text.
+ * @param out    Output buffer for the remainder, NUL-terminated.
+ * @param n      Size of out in bytes.
+ * @return 1 if uri starts with prefix, has a non-empty remainder and it
+ *         fits in out; 0 otherwise (out is then unchanged).
  */
 static int tail(struct mg_str uri, const char *prefix, char *out, size_t n)
 {
@@ -538,10 +608,21 @@ static int tail(struct mg_str uri, const char *prefix, char *out, size_t n)
 }
 
 /**
- * @brief Handle normal.
- * @param s Object referenced by s.
+ * @brief Routes a complete HTTP request to the matching handler.
+ *
+ * Tries, in order: the HTTPS portal, firmware internal routes, VPN API,
+ * pairing/auth endpoints, image rendering and remote actions; then enforces
+ * a browser session on protected routes (all /api/, the JSON info pages
+ * and non-loopback package downloads) before backup, firmware, remote,
+ * logs, monitor, radio, catalog, repository source, applet metadata,
+ * package download, system/applet info and webserver settings handlers.
+ * Non-GET requests are refused with 423 while a restore is running.
+ * Anything unmatched is served from the static web root, with /remote
+ * mapped to index.html.
+ *
+ * @param s Server context holding the web root.
  * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
+ * @param m Complete HTTP request message.
  */
 static void
 normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
@@ -550,7 +631,8 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 	Settings x;
 	int protected_route;
 	settings_load(&x);
- if(portal_handle(c,m,remote_internal_authorized(c,m)))return;
+	if (portal_handle(c, m, remote_internal_authorized(c, m)))
+		return;
 	if ((m->uri.len >= 23 &&
 	     !memcmp(m->uri.buf, "/api/internal/firmware/", 23)) ||
 	    (m->uri.len >= 10 && !memcmp(m->uri.buf, "/firmware/", 10))) {
@@ -558,7 +640,11 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 			c, m, remote_internal_authorized(c, m), x.readonly);
 		return;
 	}
-	if (vpn_http_is_api(m->uri)) {vpn_http_handle(c,m,remote_internal_authorized(c,m),x.readonly);return;}
+	if (vpn_http_is_api(m->uri)) {
+		vpn_http_handle(
+			c, m, remote_internal_authorized(c, m), x.readonly);
+		return;
+	}
 	if (auth_is_endpoint(m->uri)) {
 		auth_handle(c, m, remote_internal_authorized(c, m));
 		return;
@@ -584,15 +670,18 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		error(c, 401, "Browser pairing required");
 		return;
 	}
-	if (backup_handle(c, m, x.readonly)) return;
-	if (backup_busy() && !is(m->method,"GET") && !is(m->method,"HEAD")) {
-		error(c,423,"Configuration restore is in progress");return;
+	if (backup_handle(c, m, x.readonly))
+		return;
+	if (backup_busy() && !is(m->method, "GET") && !is(m->method, "HEAD")) {
+		error(c, 423, "Configuration restore is in progress");
+		return;
 	}
 	if (firmware_handle(c, m, 0, x.readonly))
 		return;
 	if (remote_handle(c, m, x.readonly))
 		return;
-	if (repo_sources_download(c, m)) return;
+	if (repo_sources_download(c, m))
+		return;
 	if (logs_handle(c, m))
 		return;
 	if (monitor_handle(c, m))
@@ -611,7 +700,10 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		if (!writable(s, c, m))
 			return;
 		if (!x.catalog_sync_enabled)
-			error(c, 409, "Catalog refresh is disabled (enable it in Settings)");
+			error(c,
+			      409,
+			      "Catalog refresh is disabled (enable it in "
+			      "Settings)");
 		else if (!catalog_sync_request())
 			error(c, 409, "Catalog refresh is already running");
 		else
@@ -619,10 +711,13 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 		return;
 	}
 	if (repo_sources_is_api(m->uri)) {
-        if (!is(m->method, "GET") && !is(m->method, "HEAD") && !writable(s,c,m)) return;
-        repo_sources_handle(c,m); return;
-    }
-    if (is(m->uri, "/api/applets") && is(m->method, "GET")) {
+		if (!is(m->method, "GET") && !is(m->method, "HEAD") &&
+		    !writable(s, c, m))
+			return;
+		repo_sources_handle(c, m);
+		return;
+	}
+	if (is(m->uri, "/api/applets") && is(m->method, "GET")) {
 		if (repo_sources_list(b, sizeof b))
 			error(c, 500, "Cannot load catalog");
 		else
@@ -692,16 +787,18 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 	}
 	if (is(m->uri, "/webserver-settings")) {
 		if (is(m->method, "GET")) {
-			mg_snprintf(b,
-				 sizeof b,
-				 "{\"port\":%d,\"enabled\":%s,\"autostart\":%s,"
-				 "\"readonly\":%s,\"catalogSync\":%s,\"name\":%m}",
-				 x.port,
-				 x.enabled ? "true" : "false",
-				 x.autostart ? "true" : "false",
-				 x.readonly ? "true" : "false",
-				 x.catalog_sync_enabled ? "true" : "false",
-				 MG_ESC(x.name));
+			mg_snprintf(
+				b,
+				sizeof b,
+				"{\"port\":%d,\"enabled\":%s,\"autostart\":%s,"
+				"\"readonly\":%s,\"catalogSync\":%s,\"name\":%"
+				"m}",
+				x.port,
+				x.enabled ? "true" : "false",
+				x.autostart ? "true" : "false",
+				x.readonly ? "true" : "false",
+				x.catalog_sync_enabled ? "true" : "false",
+				MG_ESC(x.name));
 			reply(c, 200, b);
 			return;
 		}
@@ -720,13 +817,20 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 			n = mg_json_get_str(m->body, "$.name");
 			if (n) {
 				int bad = !*n || strlen(n) >= sizeof x.name;
-				for (const unsigned char *p = (const unsigned char *)n; *p && !bad; p++)
+				for (const unsigned char *p =
+					     (const unsigned char *)n;
+				     *p && !bad;
+				     p++)
 					bad = *p < 0x20 || *p == 0x7f;
 				if (!bad)
-					snprintf(x.name, sizeof x.name, "%s", n);
+					snprintf(
+						x.name, sizeof x.name, "%s", n);
 				free(n);
 				if (bad) {
-					error(c, 400, "Display name must be 1-63 printable characters");
+					error(c,
+					      400,
+					      "Display name must be 1-63 "
+					      "printable characters");
 					return;
 				}
 			}
@@ -750,10 +854,17 @@ normal(Server *s, struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle fn.
- * @param c Mongoose connection handling the request.
- * @param ev Numeric value for ev.
- * @param data Data supplied to the operation.
+ * @brief Mongoose event handler for the HTTP and HTTPS listeners.
+ *
+ * Gives music streaming, the portal, Host validation, the terminal, VPN,
+ * repository source and firmware upload modules first refusal. On headers
+ * it lets backup and image uploads claim the request, starts applet package
+ * uploads, and enforces the 1 MiB radio logo limit. Complete messages go to
+ * normal(); raw reads feed an active package upload, and close releases it.
+ *
+ * @param c    Connection the event belongs to; fn_data is the Server.
+ * @param ev   Mongoose event code.
+ * @param data Event data; an mg_http_message for HTTP events.
  */
 static void fn(struct mg_connection *c, int ev, void *data)
 {
@@ -762,11 +873,19 @@ static void fn(struct mg_connection *c, int ev, void *data)
 		return;
 #endif
 	Server *s = c->fn_data;
- if(portal_event(c,ev,data))return;
- if(ev==MG_EV_HTTP_HDRS&&!portal_host_ok(c,data)){error(c,400,"Invalid portal Host");c->is_draining=1;return;}
- if(terminal_event(c,ev,data))return;
-    if(vpn_http_headers(c,ev,data))return;
-    if (repo_sources_headers(c,ev,data)) return;
+	if (portal_event(c, ev, data))
+		return;
+	if (ev == MG_EV_HTTP_HDRS && !portal_host_ok(c, data)) {
+		error(c, 400, "Invalid portal Host");
+		c->is_draining = 1;
+		return;
+	}
+	if (terminal_event(c, ev, data))
+		return;
+	if (vpn_http_headers(c, ev, data))
+		return;
+	if (repo_sources_headers(c, ev, data))
+		return;
 	int firmware_readonly = 0;
 	if (ev == MG_EV_HTTP_HDRS &&
 	    is(((struct mg_http_message *)data)->uri, "/api/firmware/upload")) {
@@ -779,7 +898,8 @@ static void fn(struct mg_connection *c, int ev, void *data)
 	Upload *u = up(s, c->id, 0);
 	if (ev == MG_EV_HTTP_HDRS) {
 		struct mg_http_message *m = data;
-		if (backup_headers(c, m)) return;
+		if (backup_headers(c, m))
+			return;
 		if (image_render_headers(c, m))
 			return;
 		if (is(m->uri, "/api/applets/upload") && is(m->method, "POST"))
@@ -817,10 +937,18 @@ static void fn(struct mg_connection *c, int ev, void *data)
 }
 
 /**
- * @brief Handle http server run.
- * @param port Network port number.
- * @param root Root directory used by the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Runs the management web server until a stop is requested.
+ *
+ * Initializes the terminal, auth and firmware modules, listens on
+ * 0.0.0.0:port (127.0.0.1 in terminal test mode), starts the HTTPS portal
+ * and remote module, and polls Mongoose while ticking the background
+ * modules. After http_server_request_stop() it keeps looping until the
+ * terminal session has closed, then frees all resources.
+ *
+ * @param port TCP port for the plain HTTP listener.
+ * @param root Directory with the static web UI; NULL means "web".
+ * @return 0 on clean shutdown, 1 if the listener could not be created, or
+ *         2 if music playback shutdown failed (music builds only).
  */
 int http_server_run(int port, const char *root)
 {
@@ -829,12 +957,16 @@ int http_server_run(int port, const char *root)
 	Server s;
 	memset(&s, 0, sizeof s);
 	s.root = root;
-    terminal_init(root);
+	terminal_init(root);
 	auth_init();
 
 	firmware_init(port);
 #ifdef SB_TERMINAL_TESTING
-    snprintf(url,sizeof url,"http://%s:%d",getenv("SB_TERMINAL_TEST_ROOT")?"127.0.0.1":"0.0.0.0",port);
+	snprintf(url,
+		 sizeof url,
+		 "http://%s:%d",
+		 getenv("SB_TERMINAL_TEST_ROOT") ? "127.0.0.1" : "0.0.0.0",
+		 port);
 #else
 	snprintf(url, sizeof url, "http://0.0.0.0:%d", port);
 #endif
@@ -842,7 +974,10 @@ int http_server_run(int port, const char *root)
 	struct mg_mgr mgr;
 	mg_mgr_init(&mgr);
 	if (!mg_http_listen(&mgr, url, fn, &s)) {
-		fprintf(stderr, "Cannot listen on %s: %s\n", url, strerror(errno));
+		fprintf(stderr,
+			"Cannot listen on %s: %s\n",
+			url,
+			strerror(errno));
 		remote_free();
 		auth_free();
 #if defined(SB_MUSIC_PLAYBACK_TESTING) || defined(SB_MUSIC_RUNTIME)
@@ -851,28 +986,34 @@ int http_server_run(int port, const char *root)
 		return 1;
 	}
 	fprintf(stderr, "SBWebserver: bound %s\n", url);
- portal_init(&mgr,port,fn,&s);
- remote_init(d);
+	portal_init(&mgr, port, fn, &s);
+	remote_init(d);
 	while (!shutdown_requested || terminal_active()) {
-        if(shutdown_requested)terminal_shutdown();
-        terminal_tick();
+		if (shutdown_requested)
+			terminal_shutdown();
+		terminal_tick();
 #if defined(SB_MUSIC_PLAYBACK_TESTING) || defined(SB_MUSIC_RUNTIME)
 		sb_web_music_tick();
-		mg_mgr_poll(&mgr, (sb_web_music_enabled() || terminal_active()) ? 10 : 100);
+		mg_mgr_poll(&mgr,
+			    (sb_web_music_enabled() || terminal_active())
+				    ? 10
+				    : 100);
 #else
-		mg_mgr_poll(&mgr, terminal_active()?10:100);
+		mg_mgr_poll(&mgr, terminal_active() ? 10 : 100);
 #endif
 		image_render_tick(&mgr);
 		catalog_sync_tick(&mgr);
-        repo_sources_tick(&mgr);
-        vpn_http_tick(&mgr);
+		repo_sources_tick(&mgr);
+		vpn_http_tick(&mgr);
 		remote_tick();
 		firmware_tick();
 	}
 	mg_mgr_free(&mgr);
-	remote_free();auth_free();
+	remote_free();
+	auth_free();
 #if defined(SB_MUSIC_PLAYBACK_TESTING) || defined(SB_MUSIC_RUNTIME)
-	if(!sb_web_music_shutdown())return 2;
+	if (!sb_web_music_shutdown())
+		return 2;
 #endif
 	return 0;
 }

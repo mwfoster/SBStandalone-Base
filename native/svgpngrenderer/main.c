@@ -31,14 +31,35 @@
 #define INPUT_LIMIT (1024u * 1024u)
 #define OUTPUT_LIMIT (2u * 1024u * 1024u)
 
-/** Return a documented CLI error without exposing SVG contents. */
+/**
+ * @brief Prints a fixed error reason to stderr and returns an exit code.
+ *
+ * Never includes SVG contents in the message.
+ *
+ * @param code Exit status to return (sysexits-style, e.g. 64 or 65).
+ * @param reason Fixed error description.
+ * @return code, unchanged.
+ */
 static int fail(int code, const char *reason)
 {
 	fprintf(stderr, "svgpngrenderer: %s\n", reason);
 	return code;
 }
 
-/** Validate a well-nested, deliberately limited XML/SVG vocabulary. */
+/**
+ * @brief Checks that an SVG document uses only a small, well-nested subset.
+ *
+ * Accepts one <svg> root, an optional leading XML declaration, comments and
+ * the shape, group, gradient, title and desc elements, with at most 4096
+ * tags and nesting depth 64. Rejects text outside the root, entity
+ * references, '<' or '&' in attribute values, class/filter/mask/clip-path
+ * and event handler attributes, style values naming unsupported features,
+ * and any href or url() that is not a local "#" reference. Character data
+ * inside elements is not inspected.
+ *
+ * @param s NUL-terminated SVG text.
+ * @return 1 when the document is supported, 0 otherwise.
+ */
 static int supported_svg(const char *s)
 {
 	const char *allowed[] = {"svg",
@@ -199,7 +220,12 @@ static int supported_svg(const char *s)
 	return roots == 1 && depth == 0;
 }
 
-/** Parse an exact bounded decimal output dimension. */
+/**
+ * @brief Parses an output dimension given as plain decimal digits.
+ *
+ * @param s Text to parse.
+ * @return The value when it is 16-512, or 0 when invalid or out of range.
+ */
 static int dimension(const char *s)
 {
 	char *end;
@@ -210,7 +236,24 @@ static int dimension(const char *s)
 	return !*end && value >= 16 && value <= 512 ? (int)value : 0;
 }
 
-/** Convert one local SVG into an atomic RGBA PNG, with bounded resources. */
+/**
+ * @brief Converts one local SVG, PNG or JPEG file into a resized PNG.
+ *
+ * Options: --input FILE --output FILE [--width N --height N] (16-512,
+ * default 320x320). Applies a 32 MiB address-space limit, a 5 s CPU limit
+ * (10 s for raster input) and no core dumps. PNG and JPEG input (at most
+ * 8 MiB) is handed to raster_render(). SVG input (at most 1 MiB) must pass
+ * supported_svg() and a geometry limit, is rendered by NanoSVG centred and
+ * scaled to fit, and is encoded with stb. Output is written to a temporary
+ * file and renamed into place, so readers never see a partial PNG.
+ *
+ * @param argc Number of command-line arguments.
+ * @param argv Command-line argument vector.
+ * @return 0 on success; 64 for usage errors, 65 for invalid input, 66 when
+ *         the input is not a readable regular file, 73 for output errors, 75
+ *         for resource-limit or allocation failures; raster input returns
+ *         raster_render()'s code.
+ */
 int main(int argc, char **argv)
 {
 	const char *input = NULL, *output = NULL;
@@ -256,7 +299,8 @@ int main(int argc, char **argv)
 	    (!memcmp(signature, "\211PNG\r\n\032\n", 8) ||
 	     (signature[0] == 255 && signature[1] == 216))) {
 		/* Large scanline-decoded rasters need more CPU on ARM926 than a
-		 * small SVG. Keep a hard bound within the service's 20s deadline. */
+		 * small SVG. Keep a hard bound within the service's 20s
+		 * deadline. */
 		cpu.rlim_cur = 10;
 		if (setrlimit(RLIMIT_CPU, &cpu)) {
 			close(fd);
@@ -266,7 +310,8 @@ int main(int argc, char **argv)
 			close(fd);
 			return fail(65, "raster input exceeds 8 MiB");
 		}
-		return raster_render(fd, output, (unsigned)width, (unsigned)height);
+		return raster_render(
+			fd, output, (unsigned)width, (unsigned)height);
 	}
 	if (st.st_size <= 0 || st.st_size > INPUT_LIMIT) {
 		close(fd);

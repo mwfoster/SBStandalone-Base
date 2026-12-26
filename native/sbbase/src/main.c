@@ -76,13 +76,13 @@
 typedef struct {
 	int fd, kind, helo, close_after_drain, http_resume;
 	int upnp_fd;
-	uint64_t upnp_request,upnp_deadline;
+	uint64_t upnp_request, upnp_deadline;
 	char *upnp_reply;
-	size_t upnp_length,upnp_sent;
+	size_t upnp_length, upnp_sent;
 	sb_upnp_request *upnp_selection;
 	int upnp_edit;
 	void *upnp_items;
-	unsigned upnp_item_count,upnp_update_id,upnp_page_count;
+	unsigned upnp_item_count, upnp_update_id, upnp_page_count;
 	uint64_t upnp_intent;
 	sb_output output;
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
@@ -163,11 +163,13 @@ typedef struct {
 static firmware_subscription firmware_subscriptions[CLIENTS];
 
 static char catalog_data[65536] = "{\"count\":0,\"item_loop\":[]}";
+
 typedef struct {
-    size_t offset, length;
-    char target[64], name[65], version[33], minimum[64], maximum[64];
-    int blocked;
+	size_t offset, length;
+	char target[64], name[65], version[33], minimum[64], maximum[64];
+	int blocked;
 } catalog_entry;
+
 static catalog_entry catalog_entries[128];
 static size_t catalog_entry_count;
 
@@ -177,9 +179,19 @@ static uint64_t upnp_intent_generation;
 static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t exit_signal = 0;
 static sb_tinysc *tinysc_lifecycle;
-/* Connection timers use the monotonic clock: devices boot with a 1970 clock
- * and jump at the first NTP sync (SB-018). */
-static time_t mono_s(void) { return (time_t)(np_monotonic_ms() / 1000); }
+
+/**
+ * @brief Returns the monotonic clock in whole seconds.
+ *
+ * Connection timers use the monotonic clock because devices boot with a 1970
+ * wall clock that jumps at the first NTP sync (SB-018).
+ *
+ * @return Seconds derived from np_monotonic_ms().
+ */
+static time_t mono_s(void)
+{
+	return (time_t)(np_monotonic_ms() / 1000);
+}
 #ifdef SB_MUSIC_RUNTIME
 static void music_runtime_tick(void);
 static int music_safety_allowed(void);
@@ -192,8 +204,11 @@ static int
 json_string(const char *body, const char *key, char *out, size_t cap);
 
 /**
- * @brief Handle stop.
- * @param sig Numeric value for sig.
+ * @brief Records the terminating signal and asks the event loop to exit.
+ *
+ * Signal handler for SIGINT and SIGTERM; only writes sig_atomic_t globals.
+ *
+ * @param sig Signal number, kept in exit_signal for death_notice().
  */
 static void stop(int sig)
 {
@@ -201,10 +216,17 @@ static void stop(int sig)
 	running = 0;
 }
 
-/* Death-rattle diagnostics: a silent process exit is unacceptable in a
- * supervised production service. Fatal signals announce themselves with
- * async-signal-safe writes, then re-raise for the canonical exit status.
- * Clean shutdowns report the terminating signal (0 = internal exit). */
+/**
+ * @brief Announces a fatal signal on stderr, then re-raises it.
+ *
+ * Death-rattle diagnostics: a silent process exit is unacceptable in a
+ * supervised production service. The handler writes a fixed MUSIC_FATAL line
+ * with async-signal-safe write(), restores SIG_DFL and re-raises the signal so
+ * the process still exits with the canonical status.
+ *
+ * @param sig Fatal signal number (SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE or
+ *            another signal, which is reported generically).
+ */
 static void fatal(int sig)
 {
 	const char *m = "MUSIC_FATAL signal\n";
@@ -223,15 +245,25 @@ static void fatal(int sig)
 	raise(sig);
 }
 
+/**
+ * @brief Logs the terminating signal at process exit.
+ *
+ * Registered with atexit() so clean shutdowns are never silent. Prints
+ * "MUSIC_EXIT terminating_signal=N", where 0 means an internal exit that was
+ * not caused by stop().
+ */
 static void death_notice(void)
 {
-	fprintf(stderr, "MUSIC_EXIT terminating_signal=%d\n",
-		(int)exit_signal);
+	fprintf(stderr, "MUSIC_EXIT terminating_signal=%d\n", (int)exit_signal);
 }
 
 /**
- * @brief Request a configuration reload after a signal.
- * @param sig Numeric value for sig.
+ * @brief Requests an applet catalog reload from the event loop.
+ *
+ * SIGHUP handler; sets reload_catalog, which the main loop consumes by calling
+ * load_catalog() on the configured catalog path.
+ *
+ * @param sig Signal number; unused.
  */
 static void reload(int sig)
 {
@@ -240,21 +272,30 @@ static void reload(int sig)
 }
 
 /**
- * @brief Put a file descriptor into nonblocking mode.
- * @param fd Open file descriptor.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Marks a descriptor close-on-exec and nonblocking.
+ *
+ * @param fd Open file descriptor; its descriptor flags are replaced with
+ *           FD_CLOEXEC and O_NONBLOCK is added to its status flags.
+ * @return 0 (or another non-negative fcntl() result) on success; -1 with
+ *         errno set when any fcntl() call fails.
  */
 static int nonblock(int fd)
 {
 	int f = fcntl(fd, F_GETFL, 0);
-	return f < 0 || fcntl(fd,F_SETFD,FD_CLOEXEC)<0 ? -1 : fcntl(fd, F_SETFL, f | O_NONBLOCK);
+	return f < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0
+		       ? -1
+		       : fcntl(fd, F_SETFL, f | O_NONBLOCK);
 }
 
 /**
- * @brief Create a listening loopback socket.
- * @param type Numeric value for type.
- * @param port Network port number.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Creates a nonblocking socket bound to 127.0.0.1.
+ *
+ * Sets SO_REUSEADDR, binds to the loopback address and, for SOCK_STREAM,
+ * listens with a backlog of 8. The socket is closed on every failure path.
+ *
+ * @param type Socket type, SOCK_STREAM or SOCK_DGRAM.
+ * @param port Local port in host byte order (truncated to 16 bits).
+ * @return The new descriptor, owned by the caller; -1 on failure.
  */
 static int listener(int type, unsigned port)
 {
@@ -277,26 +318,45 @@ static int listener(int type, unsigned port)
 		close(fd);
 		return -1;
 	}
-	if(nonblock(fd)<0){close(fd);return -1;}
+	if (nonblock(fd) < 0) {
+		close(fd);
+		return -1;
+	}
 	return fd;
 }
 
-/**
- * @brief Close client.
- * @param c Client connection state.
- */
 static sb_ownership_bridge ownership_bridge;
 static sb_physical_owner production_owner;
 #ifndef SB_MUSIC_RUNTIME
 static uint64_t ownership_connection_sequence;
 #endif
 
+/**
+ * @brief Closes a client connection and resets its slot for reuse.
+ *
+ * Closes the socket and any pending UPnP IPC descriptor, frees UPnP reply,
+ * selection and item buffers, detaches the ownership bridge and music
+ * playback connection, disposes music browse state, discards queued output
+ * and clears the Comet identity and subscription fields. Safe to call on an
+ * already closed slot.
+ *
+ * @param c Client slot to reset; fd is set to -1.
+ */
 static void close_client(client *c)
 {
- if(c->upnp_fd>=0)close(c->upnp_fd);
- c->upnp_fd=-1;free(c->upnp_reply);c->upnp_reply=NULL;free(c->upnp_selection);c->upnp_selection=NULL;free(c->upnp_items);c->upnp_items=NULL;
- if(c->ownership_connection)sb_ob_connection(&ownership_bridge,c->ownership_connection,0);
- c->ownership_connection=0;c->ownership_wait=0;
+	if (c->upnp_fd >= 0)
+		close(c->upnp_fd);
+	c->upnp_fd = -1;
+	free(c->upnp_reply);
+	c->upnp_reply = NULL;
+	free(c->upnp_selection);
+	c->upnp_selection = NULL;
+	free(c->upnp_items);
+	c->upnp_items = NULL;
+	if (c->ownership_connection)
+		sb_ob_connection(&ownership_bridge, c->ownership_connection, 0);
+	c->ownership_connection = 0;
+	c->ownership_wait = 0;
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
 	if (local_music && c->music_connection)
 		sb_playback_detach(local_music, c->music_connection);
@@ -318,11 +378,18 @@ static void close_client(client *c)
 }
 
 /**
- * @brief Send data.
- * @param c Client connection state.
- * @param data Data supplied to the operation.
- * @param size Size of the supplied buffer or object.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Queues bytes for a client, closing it if they cannot be queued.
+ *
+ * When a music HTTP request is active, music_tail() may consume the bytes
+ * instead. Otherwise the data is appended to the client's output queue.
+ * The connection is closed when the socket is gone, already draining for
+ * close, or the queue rejects the data.
+ *
+ * @param c    Client connection.
+ * @param data Bytes to send; copied, not retained.
+ * @param size Number of bytes in data.
+ * @return 1 when the data was queued or consumed; 0 when the client was
+ *         closed.
  */
 static int send_data(client *c, const char *data, size_t size)
 {
@@ -346,11 +413,16 @@ static int send_data(client *c, const char *data, size_t size)
 }
 
 /**
- * @brief Handle http reply.
- * @param c Client connection state.
- * @param status Input text for status.
- * @param body Input text for body.
- * @param keep Whether keep is enabled.
+ * @brief Sends a complete HTTP/1.1 JSON response with Content-Length.
+ *
+ * Without keep-alive the connection is closed immediately, or marked
+ * close_after_drain when output is still queued. With keep-alive the client
+ * idle timer is refreshed.
+ *
+ * @param c      Client connection; may be closed on return.
+ * @param status Status line text, such as "200 OK".
+ * @param body   NUL-terminated JSON body.
+ * @param keep   Nonzero to send "Connection: keep-alive" and keep the socket.
  */
 static void
 http_reply(client *c, const char *status, const char *body, int keep)
@@ -378,9 +450,14 @@ http_reply(client *c, const char *status, const char *body, int keep)
 }
 
 /**
- * @brief Handle stream start.
- * @param c Client connection state.
- * @param body Input text for body.
+ * @brief Turns an HTTP client into a chunked Comet event stream.
+ *
+ * Sends the chunked response header and body as the first chunk, then marks
+ * the client as a stream (kind 3) and clears its receive buffer. With music
+ * playback integration it also records the current queue context.
+ *
+ * @param c    Client connection; may be closed on return if sending fails.
+ * @param body First event, a JSON array; must fit the 9 KiB chunk buffer.
  */
 static void stream_start(client *c, const char *body)
 {
@@ -408,8 +485,9 @@ static void stream_start(client *c, const char *body)
 }
 
 /**
- * @brief Handle stream heartbeat.
- * @param c Client connection state.
+ * @brief Sends an empty "[]" chunk to keep a Comet stream alive.
+ *
+ * @param c Stream client; its keepalive time is refreshed on success.
  */
 static void stream_heartbeat(client *c)
 {
@@ -418,9 +496,11 @@ static void stream_heartbeat(client *c)
 }
 
 /**
- * @brief Handle stream event.
- * @param c Client connection state.
- * @param body Input text for body.
+ * @brief Sends one JSON event array as a chunk on a Comet stream.
+ *
+ * @param c    Stream client; may be closed on return if sending fails.
+ * @param body NUL-terminated JSON event array; must fit the 9 KiB chunk
+ *             buffer together with the chunk framing.
  */
 static void stream_event(client *c, const char *body)
 {
@@ -432,22 +512,41 @@ static void stream_event(client *c, const char *body)
 		c->keepalive = mono_s();
 }
 
-/**
- * @brief Handle player status json.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- */
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
+/**
+ * @brief Tells whether player status should come from local music playback.
+ *
+ * True when Music owns the output, or when nobody owns it, no other active
+ * Now Playing source is playing and the local music queue is not empty.
+ *
+ * @return 1 when local music status applies; 0 otherwise or when local music
+ *         is not running.
+ */
 static int playlist_music_selected(void)
 {
- if(!local_music)return 0;
- if(local_owner.value.current==SB_OWNER_MUSIC)return 1;
- if(local_owner.value.current!=SB_OWNER_NONE)return 0;
- const np_status *status=np_current(nowplaying);
- if(status->active&&status->state!=NP_STOPPED&&strcmp(status->source,"MyMusic"))return 0;
- return sb_queue_snapshot(sb_playback_queue(local_music)).count!=0;
+	if (!local_music)
+		return 0;
+	if (local_owner.value.current == SB_OWNER_MUSIC)
+		return 1;
+	if (local_owner.value.current != SB_OWNER_NONE)
+		return 0;
+	const np_status *status = np_current(nowplaying);
+	if (status->active && status->state != NP_STOPPED &&
+	    strcmp(status->source, "MyMusic"))
+		return 0;
+	return sb_queue_snapshot(sb_playback_queue(local_music)).count != 0;
 }
 #endif
+/**
+ * @brief Builds the LMS "status" JSON for the player.
+ *
+ * Uses local music playback status when playlist_music_selected() says so,
+ * otherwise the Now Playing manager, and then merges alarm and sleep fields
+ * into the same object.
+ *
+ * @param out Output buffer for the JSON object.
+ * @param cap Size of out in bytes.
+ */
 static void player_status_json(char *out, size_t cap)
 {
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
@@ -461,13 +560,15 @@ static void player_status_json(char *out, size_t cap)
 }
 
 /**
- * @brief Handle split playerstatus path.
- * @param path Filesystem path to process.
- * @param client_id Mutable text buffer for client id.
- * @param client_cap Length or capacity associated with the preceding buffer.
- * @param requested_player Mutable text buffer for requested player.
- * @param player_cap Length or capacity associated with the preceding buffer.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Splits "/<cid>/slim/playerstatus/<player>" into its two parts.
+ *
+ * @param path             Comet channel path to parse.
+ * @param client_id        Receives the client ID, NUL-terminated.
+ * @param client_cap       Size of client_id; the ID must be shorter.
+ * @param requested_player Receives the player MAC, NUL-terminated.
+ * @param player_cap       Size of requested_player; must exceed 17.
+ * @return 1 when parsed; 0 when the path does not match, the client ID is
+ *         empty or too long, or the player part is not 17 characters.
  */
 static int split_playerstatus_path(const char *path,
 				   char *client_id,
@@ -493,9 +594,10 @@ static int split_playerstatus_path(const char *path,
 }
 
 /**
- * @brief Handle stream for id.
- * @param id Identifier of the requested item.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds the open Comet stream for a client ID.
+ *
+ * @param id Bayeux client ID to match exactly.
+ * @return The matching stream client (kind 3), or NULL when none is open.
  */
 static client *stream_for_id(const char *id)
 {
@@ -517,6 +619,15 @@ static client *stream_for_id(const char *id)
 #define SB_SUBSCRIBED_CIDS 8
 static char subscribed_cids[SB_SUBSCRIBED_CIDS][32];
 
+/**
+ * @brief Adds a request client ID to the global playerstatus subscriber set.
+ *
+ * Duplicates are ignored. When all slots are used, the oldest entry is
+ * dropped: old request identities can outlive their disconnected Jive
+ * stream, and the cache must stay bounded without refusing new subscribers.
+ *
+ * @param cid Client ID to add; NULL or empty is ignored.
+ */
 static void subscribed_cid_add(const char *cid)
 {
 	int i;
@@ -534,13 +645,22 @@ static void subscribed_cid_add(const char *cid)
 			return;
 		}
 	/* Old request identities can outlive their disconnected Jive stream.
-	 * Keep this cache bounded without permanently refusing new subscribers. */
-	memmove(subscribed_cids,subscribed_cids+1,
-		(SB_SUBSCRIBED_CIDS-1)*sizeof subscribed_cids[0]);
-	snprintf(subscribed_cids[SB_SUBSCRIBED_CIDS-1],
-		sizeof subscribed_cids[0],"%s",cid);
+	 * Keep this cache bounded without permanently refusing new subscribers.
+	 */
+	memmove(subscribed_cids,
+		subscribed_cids + 1,
+		(SB_SUBSCRIBED_CIDS - 1) * sizeof subscribed_cids[0]);
+	snprintf(subscribed_cids[SB_SUBSCRIBED_CIDS - 1],
+		 sizeof subscribed_cids[0],
+		 "%s",
+		 cid);
 }
 
+/**
+ * @brief Removes a client ID from the playerstatus subscriber set.
+ *
+ * @param cid Client ID to remove; NULL or empty is ignored.
+ */
 static void subscribed_cid_clear(const char *cid)
 {
 	int i;
@@ -551,6 +671,11 @@ static void subscribed_cid_clear(const char *cid)
 			subscribed_cids[i][0] = 0;
 }
 
+/**
+ * @brief Tells whether any client is subscribed to playerstatus.
+ *
+ * @return 1 when the subscriber set is non-empty; 0 otherwise.
+ */
 static int subscribed_cid_any(void)
 {
 	int i;
@@ -561,7 +686,12 @@ static int subscribed_cid_any(void)
 }
 
 /**
- * @brief Handle publish playerstatus.
+ * @brief Pushes the current player status to every live Comet stream.
+ *
+ * Builds one status snapshot and, for each subscribed request CID, sends it
+ * on that CID's playerstatus channel to all open streams (see the WP4a.6 note
+ * above). Does nothing without a player ID or subscribers. Logs delivery
+ * counts in Now Playing test mode.
  */
 static void publish_playerstatus(void)
 {
@@ -608,8 +738,12 @@ static void publish_playerstatus(void)
 }
 
 /**
- * @brief Handle register playerstatus.
- * @param path Filesystem path to process.
+ * @brief Subscribes a client to playerstatus pushes from a reply channel.
+ *
+ * Only channels of the form "/<cid>/slim/playerstatus/<player>" naming the
+ * current player are accepted; the CID is added to the global set.
+ *
+ * @param path Comet "response" channel of a status request.
  */
 static void register_playerstatus(const char *path)
 {
@@ -627,7 +761,17 @@ static void register_playerstatus(const char *path)
 			cid);
 }
 
-/** Construct the exact optional firmware result, gated by private device state.
+/**
+ * @brief Builds the firmwareupgrade result for a device.
+ *
+ * Always reports firmwareUpgrade 0. A firmwareUrl is added only for a "baby"
+ * (Radio) whose reported version matches the privately recorded installed
+ * firmware state.
+ *
+ * @param version  Firmware version reported by the device.
+ * @param machine  Device machine type, such as "baby".
+ * @param out      Output buffer for the JSON object.
+ * @param capacity Size of out in bytes.
  */
 static void firmware_payload(const char *version,
 			     const char *machine,
@@ -645,7 +789,18 @@ static void firmware_payload(const char *version,
 		snprintf(out, capacity, "{\"firmwareUpgrade\":0}");
 }
 
-/** Extract one literal command parameter; escaped/oversized values fail closed.
+/**
+ * @brief Extracts a literal "name:value" command parameter from a request.
+ *
+ * Searches for name inside [message, end) and copies the characters up to
+ * the closing quote. Escaped, multi-line, empty or oversized values fail
+ * closed and leave out empty.
+ *
+ * @param message  Start of the request JSON; must be NUL-terminated.
+ * @param end      Exclusive end of the request.
+ * @param name     Parameter prefix including the colon, such as "machine:".
+ * @param out      Receives the value, or an empty string on failure.
+ * @param capacity Size of out in bytes.
  */
 static void firmware_parameter(const char *message,
 			       const char *end,
@@ -666,7 +821,18 @@ static void firmware_parameter(const char *message,
 	out[length] = 0;
 }
 
-/** Register one bounded logical firmware subscription, independent of TCP fd.
+/**
+ * @brief Records a firmware status subscription for a Comet client.
+ *
+ * Accepts only "/<cid>/slim/firmwarestatus" with a 1-31 character
+ * alphanumeric or '-' CID. The subscription is keyed by client ID, not by
+ * TCP connection; it reuses the client's slot, or an empty or idle one, and
+ * is silently dropped when the table is full.
+ *
+ * @param path    Comet reply channel of the subscribing request.
+ * @param version Device firmware version, stored for later payloads.
+ * @param machine Device machine type, stored for later payloads.
+ * @param payload Last payload sent, used to detect changes.
  */
 static void firmware_subscribe(const char *path,
 			       const char *version,
@@ -692,8 +858,7 @@ static void firmware_subscribe(const char *path,
 			slot = s;
 			break;
 		}
-		if (!s->client_id[0] ||
-		    mono_s() - s->seen > HTTP_IDLE_SECONDS)
+		if (!s->client_id[0] || mono_s() - s->seen > HTTP_IDLE_SECONDS)
 			slot = s;
 	}
 	if (!slot)
@@ -707,7 +872,15 @@ static void firmware_subscribe(const char *path,
 	slot->seen = mono_s();
 }
 
-/** Deliver changed firmware status only, preserving ordinary Comet traffic. */
+/**
+ * @brief Pushes firmware status to subscribers whose payload changed.
+ *
+ * Subscriptions without a live stream are expired after HTTP_IDLE_SECONDS.
+ * Unchanged payloads are skipped, except for the client that just
+ * (re)connected, which always receives the current status.
+ *
+ * @param reconnected Client ID that just opened a stream, or NULL.
+ */
 static void firmware_publish(const char *reconnected)
 {
 	for (unsigned i = 0; i < CLIENTS; i++) {
@@ -738,8 +911,13 @@ static void firmware_publish(const char *reconnected)
 }
 
 /**
- * @brief Handle unregister playerstatus.
- * @param body Input text for body.
+ * @brief Handles a Bayeux "unsubscribe" in a request body.
+ *
+ * Removes firmware subscriptions on the named channel and, for a
+ * playerstatus channel, clears the stream's subscription flags and removes
+ * the CID from the global set when it names the current player.
+ *
+ * @param body Request JSON; nothing happens without an "unsubscribe" key.
  */
 static void unregister_playerstatus(const char *body)
 {
@@ -765,7 +943,11 @@ static void unregister_playerstatus(const char *body)
 }
 
 /**
- * @brief Handle publish player.
+ * @brief Pushes serverstatus with the single local player to all streams.
+ *
+ * Sends power, sequence number and playing state on each open stream's
+ * "/<cid>/slim/serverstatus" channel. Does nothing before a configuration and
+ * player ID exist.
  */
 static void publish_player(void)
 {
@@ -801,18 +983,22 @@ static void publish_player(void)
 				 player_id,
 				 player_model,
 				 player_modelname,
-				 np_player_power(nowplaying),np_player_sequence(nowplaying),
+				 np_player_power(nowplaying),
+				 np_player_sequence(nowplaying),
 				 np_current(nowplaying)->state == NP_PLAYING);
-			SB_DEBUG_LOG(
-				"COMET PUSH client=%s\n",
-				clients[i].client_id);
+			SB_DEBUG_LOG("COMET PUSH client=%s\n",
+				     clients[i].client_id);
 			stream_event(&clients[i], event);
 		}
 }
 
 /**
- * @brief Handle token.
- * @param out Destination buffer for the result.
+ * @brief Generates an 8-hex-digit Bayeux client ID.
+ *
+ * Mixes time, PID and a call counter; unique enough for a loopback server but
+ * not cryptographically random.
+ *
+ * @param out Receives the NUL-terminated ID (9 bytes).
  */
 static void token(char out[9])
 {
@@ -823,8 +1009,9 @@ static void token(char out[9])
 }
 
 /**
- * @brief Handle json unescape slashes.
- * @param s Mutable text buffer for s.
+ * @brief Replaces every "\/" with "/" in place.
+ *
+ * @param s NUL-terminated JSON text; modified in place.
  */
 static void json_unescape_slashes(char *s)
 {
@@ -838,9 +1025,11 @@ static void json_unescape_slashes(char *s)
 }
 
 /**
- * @brief Validate player id.
- * @param id Identifier of the requested item.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a colon-separated MAC address.
+ *
+ * @param id NUL-terminated candidate, such as "00:04:20:aa:bb:cc".
+ * @return 1 for exactly 17 characters of hex pairs separated by ':';
+ *         0 otherwise.
  */
 static int valid_player_id(const char *id)
 {
@@ -860,12 +1049,17 @@ static int valid_player_id(const char *id)
 }
 
 /**
- * @brief Handle json string.
- * @param body Input text for body.
- * @param key Input text for key.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Copies the string value of the first occurrence of a JSON key.
+ *
+ * A lightweight scanner, not a parser: it finds key with strstr(), skips
+ * spaces and colons and copies up to the next '"'. Escapes are not decoded,
+ * and a value longer than the buffer is silently truncated.
+ *
+ * @param body NUL-terminated JSON text.
+ * @param key  Quoted key to find, such as "\"clientId\"".
+ * @param out  Receives the value; unchanged when 0 is returned.
+ * @param cap  Size of out; must be at least 2.
+ * @return 1 when a quoted value was found; 0 otherwise.
  */
 static int json_string(const char *body, const char *key, char *out, size_t cap)
 {
@@ -889,12 +1083,16 @@ static int json_string(const char *body, const char *key, char *out, size_t cap)
 }
 
 /**
- * @brief Handle json raw.
- * @param body Input text for body.
- * @param key Input text for key.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Copies the raw JSON token that follows a key.
+ *
+ * Quoted values are copied with their quotes (escapes are skipped, not
+ * decoded); other values end at ',', '}', ']' or whitespace.
+ *
+ * @param body NUL-terminated JSON text.
+ * @param key  Quoted key to find with strstr().
+ * @param out  Receives the token text.
+ * @param cap  Size of out; must be at least 2.
+ * @return 1 when a non-empty token fits in out; 0 otherwise.
  */
 static int json_raw(const char *body, const char *key, char *out, size_t cap)
 {
@@ -925,11 +1123,12 @@ static int json_raw(const char *body, const char *key, char *out, size_t cap)
 }
 
 /**
- * @brief Handle before.
- * @param start Input text for start.
- * @param needle Input text for needle.
- * @param end Input text for end.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tells whether needle first occurs before a boundary.
+ *
+ * @param start  NUL-terminated text to search from.
+ * @param needle Text to find.
+ * @param end    Exclusive boundary.
+ * @return 1 when the first match starts before end; 0 otherwise.
  */
 static int before(const char *start, const char *needle, const char *end)
 {
@@ -938,12 +1137,16 @@ static int before(const char *start, const char *needle, const char *end)
 }
 
 /**
- * @brief Add json.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param used Object referenced by used.
- * @param json Input text for json.
- * @return Zero when appended; -1 when the reply buffer is full.
+ * @brief Appends one JSON element to an array being built.
+ *
+ * Adds a ',' first when the array already holds an element (used > 1, since
+ * position 0 holds '[').
+ *
+ * @param out  Array buffer, NUL-terminated after each append.
+ * @param cap  Size of out in bytes.
+ * @param used Current length of out; advanced past the appended text.
+ * @param json Element to append.
+ * @return 0 when appended; -1 when the buffer is full (out is unchanged).
  */
 static int add_json(char *out, size_t cap, size_t *used, const char *json)
 {
@@ -959,9 +1162,18 @@ static int add_json(char *out, size_t cap, size_t *used, const char *json)
 }
 
 /**
- * @brief Load catalog.
- * @param path Filesystem path to process.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Loads an applet catalog file into the served catalog.
+ *
+ * Validates the JSON, copies each object of its "applets" array into an
+ * LMS-style {"count":N,"item_loop":[...]} document and indexes target, name,
+ * version, version bounds and blocked/conflict flags. Work happens in a
+ * heap staging area, so the active catalog is replaced only on success.
+ *
+ * @param path    Catalog file to read; NULL fails.
+ * @param maximum Largest accepted file size in bytes.
+ * @return Number of applets loaded; -1 when the file is missing, too small
+ *         or too large, invalid, or does not fit (more than 128 entries or
+ *         64 KiB of output).
  */
 static int load_catalog_file(const char *path, long maximum)
 {
@@ -970,11 +1182,16 @@ static int load_catalog_file(const char *path, long maximum)
 	long size;
 	size_t used = 0;
 	int count = 0, depth, in_string, escape;
-    struct catalog_stage { char data[sizeof catalog_data]; catalog_entry entries[128]; } *staged = NULL;
+
+	struct catalog_stage {
+		char data[sizeof catalog_data];
+		catalog_entry entries[128];
+	} *staged = NULL;
+
 	if (!path || !(f = fopen(path, "rb")))
 		return -1;
-	if (fseek(f, 0, SEEK_END) || ((size = ftell(f)) < 2) || size > maximum ||
-	    fseek(f, 0, SEEK_SET)) {
+	if (fseek(f, 0, SEEK_END) || ((size = ftell(f)) < 2) ||
+	    size > maximum || fseek(f, 0, SEEK_SET)) {
 		fclose(f);
 		return -1;
 	}
@@ -984,16 +1201,23 @@ static int load_catalog_file(const char *path, long maximum)
 		return -1;
 	}
 	if (fread(b, 1, (size_t)size, f) != (size_t)size) {
-		free(staged); free(b);
+		free(staged);
+		free(b);
 		fclose(f);
 		return -1;
 	}
 	fclose(f);
 	b[size] = 0;
-    if (!sb_lms_json_valid_catalog(b, (size_t)size) || !(staged = calloc(1,sizeof *staged))) { free(staged); free(b); return -1; }
+	if (!sb_lms_json_valid_catalog(b, (size_t)size) ||
+	    !(staged = calloc(1, sizeof *staged))) {
+		free(staged);
+		free(b);
+		return -1;
+	}
 	p = strstr(b, "\"applets\"");
 	if (!p || (p = strchr(p, '[')) == NULL) {
-		free(staged); free(b);
+		free(staged);
+		free(b);
 		return -1;
 	}
 	strcpy(staged->data, "{\"count\":0,\"item_loop\":[");
@@ -1025,11 +1249,14 @@ static int load_catalog_file(const char *path, long maximum)
 		} while (*p && depth);
 		if (depth ||
 		    used + (size_t)(p - start) + 4 >= sizeof staged->data) {
-			free(staged); free(b);
+			free(staged);
+			free(b);
 			return -1;
 		}
-		if ((size_t)count >= sizeof staged->entries / sizeof staged->entries[0]) {
-			free(staged); free(b);
+		if ((size_t)count >=
+		    sizeof staged->entries / sizeof staged->entries[0]) {
+			free(staged);
+			free(b);
 			return -1;
 		}
 		if (count)
@@ -1040,17 +1267,36 @@ static int load_catalog_file(const char *path, long maximum)
 		{
 			char saved = *p;
 			*p = 0;
-			json_string(start, "\"target\"", staged->entries[count].target,
+			json_string(start,
+				    "\"target\"",
+				    staged->entries[count].target,
 				    sizeof staged->entries[count].target);
-            json_string(start,"\"name\"",staged->entries[count].name,sizeof staged->entries[count].name);
-            json_string(start,"\"version\"",staged->entries[count].version,sizeof staged->entries[count].version);
-            json_string(start,"\"min_target_version\"",staged->entries[count].minimum,sizeof staged->entries[count].minimum);
-            json_string(start,"\"max_target_version\"",staged->entries[count].maximum,sizeof staged->entries[count].maximum);
-            char blocked[8]="", conflict[8]="";
-            json_raw(start,"\"blocked\"",blocked,sizeof blocked);
-            json_raw(start,"\"conflict\"",conflict,sizeof conflict);
-            staged->entries[count].blocked=!strcmp(blocked,"true")||!strcmp(conflict,"true");
-            *p = saved;
+			json_string(start,
+				    "\"name\"",
+				    staged->entries[count].name,
+				    sizeof staged->entries[count].name);
+			json_string(start,
+				    "\"version\"",
+				    staged->entries[count].version,
+				    sizeof staged->entries[count].version);
+			json_string(start,
+				    "\"min_target_version\"",
+				    staged->entries[count].minimum,
+				    sizeof staged->entries[count].minimum);
+			json_string(start,
+				    "\"max_target_version\"",
+				    staged->entries[count].maximum,
+				    sizeof staged->entries[count].maximum);
+			char blocked[8] = "", conflict[8] = "";
+			json_raw(start, "\"blocked\"", blocked, sizeof blocked);
+			json_raw(start,
+				 "\"conflict\"",
+				 conflict,
+				 sizeof conflict);
+			staged->entries[count].blocked =
+				!strcmp(blocked, "true") ||
+				!strcmp(conflict, "true");
+			*p = saved;
 		}
 		memcpy(staged->data + used, start, (size_t)(p - start));
 		used += (size_t)(p - start);
@@ -1058,7 +1304,8 @@ static int load_catalog_file(const char *path, long maximum)
 		count++;
 	}
 	if (used + 3 >= sizeof staged->data) {
-		free(staged); free(b);
+		free(staged);
+		free(b);
 		return -1;
 	}
 	staged->data[used++] = ']';
@@ -1068,45 +1315,80 @@ static int load_catalog_file(const char *path, long maximum)
 		char prefix[32];
 		size_t old = strlen("{\"count\":0");
 		snprintf(prefix, sizeof prefix, "{\"count\":%d", count);
-        size_t added=strlen(prefix)-old;
-        if (used+added+1>=sizeof staged->data) { free(staged); free(b); return -1; }
-        memmove(staged->data+strlen(prefix),staged->data+old,used-old+1);
-        for(int i=0;i<count;i++)staged->entries[i].offset+=added;
-        memcpy(staged->data,prefix,strlen(prefix));
+		size_t added = strlen(prefix) - old;
+		if (used + added + 1 >= sizeof staged->data) {
+			free(staged);
+			free(b);
+			return -1;
+		}
+		memmove(staged->data + strlen(prefix),
+			staged->data + old,
+			used - old + 1);
+		for (int i = 0; i < count; i++)
+			staged->entries[i].offset += added;
+		memcpy(staged->data, prefix, strlen(prefix));
 	}
-	memcpy(catalog_data,staged->data,sizeof catalog_data);
-    memcpy(catalog_entries,staged->entries,sizeof catalog_entries);
-    catalog_entry_count = (size_t)count;
-	free(staged); free(b);
+	memcpy(catalog_data, staged->data, sizeof catalog_data);
+	memcpy(catalog_entries, staged->entries, sizeof catalog_entries);
+	catalog_entry_count = (size_t)count;
+	free(staged);
+	free(b);
 	return count;
 }
 
+/**
+ * @brief Loads the applet catalog, preferring a matching snapshot.
+ *
+ * When the configuration has a stamp and its snapshot file records the same
+ * "base_revision", the snapshot (up to 512 KiB) is loaded. Otherwise, or if
+ * that fails, the catalog file itself (up to 64 KiB) is loaded.
+ *
+ * @param path Configured catalog path.
+ * @return Number of applets loaded; -1 on failure (active catalog kept).
+ */
 static int load_catalog(const char *path)
 {
-    char snapshot[1024], expected[128], recorded[128]="", header[512];
-    if (!sb_applet_config_stamp(path,expected,sizeof expected)) {
-        sb_applet_snapshot_path(path,snapshot,sizeof snapshot);
-        FILE *f=fopen(snapshot,"rb");
-        if(f){size_t n=fread(header,1,sizeof header-1,f);header[n]=0;fclose(f);
-            if(json_string(header,"\"base_revision\"",recorded,sizeof recorded)&&
-               !strcmp(recorded,expected)) {
-                int count=load_catalog_file(snapshot,512*1024);
-                if(count>=0)return count;
-            }
-        }
-    }
-    return load_catalog_file(path,65536);
+	char snapshot[1024], expected[128], recorded[128] = "", header[512];
+	if (!sb_applet_config_stamp(path, expected, sizeof expected)) {
+		sb_applet_snapshot_path(path, snapshot, sizeof snapshot);
+		FILE *f = fopen(snapshot, "rb");
+		if (f) {
+			size_t n = fread(header, 1, sizeof header - 1, f);
+			header[n] = 0;
+			fclose(f);
+			if (json_string(header,
+					"\"base_revision\"",
+					recorded,
+					sizeof recorded) &&
+			    !strcmp(recorded, expected)) {
+				int count =
+					load_catalog_file(snapshot, 512 * 1024);
+				if (count >= 0)
+					return count;
+			}
+		}
+	}
+	return load_catalog_file(path, 65536);
 }
 
 /**
- * Return only applets compatible with the requesting device.
- * @param target Requested model; missing target defaults to this Radio's baby.
- * @param out Response JSON buffer.
+ * @brief Builds the jiveapplets reply with applets compatible with a device.
+ *
+ * Skips blocked entries and entries whose target or firmware bounds do not
+ * match. Untargeted and wildcard entries are shared by all models. When
+ * several entries share a name, only the newest version (or the first of
+ * equal versions) is returned. Capacity failures return an empty catalog
+ * rather than a partial or malformed JSON response.
+ *
+ * @param target   Requested model; empty defaults to "baby" (Radio).
+ * @param firmware Device firmware version used for bound checks.
+ * @param out      Response JSON buffer.
  * @param capacity Buffer size, including the terminator.
- * Untargeted and wildcard entries are shared by all models. Capacity failures
- * return an empty catalog rather than a partial or malformed JSON response.
  */
-static void catalog_response(const char *target, const char *firmware, char *out, size_t capacity)
+static void catalog_response(const char *target,
+			     const char *firmware,
+			     char *out,
+			     size_t capacity)
 {
 	char header[64];
 	size_t i, used = 0, count = 0, length;
@@ -1114,27 +1396,45 @@ static void catalog_response(const char *target, const char *firmware, char *out
 	if (!target[0])
 		target = "baby";
 	for (i = 0; i < catalog_entry_count; i++) {
-        catalog_entry *entry=&catalog_entries[i];
-        if(entry->blocked||!sb_applet_compatible(entry->target,target,entry->minimum,entry->maximum,firmware))continue;
-        int superseded=0;
-        for(size_t j=0;j<catalog_entry_count;j++){
-            catalog_entry *other=&catalog_entries[j];
-            if(i==j||strcmp(entry->name,other->name)||other->blocked||
-               !sb_applet_compatible(other->target,target,other->minimum,other->maximum,firmware))continue;
-            int newer=sb_applet_version_compare(other->version,entry->version);
-            if(newer>0||(newer==0&&j<i)){superseded=1;break;}
-        }
-        if(superseded)continue;
+		catalog_entry *entry = &catalog_entries[i];
+		if (entry->blocked || !sb_applet_compatible(entry->target,
+							    target,
+							    entry->minimum,
+							    entry->maximum,
+							    firmware))
+			continue;
+		int superseded = 0;
+		for (size_t j = 0; j < catalog_entry_count; j++) {
+			catalog_entry *other = &catalog_entries[j];
+			if (i == j || strcmp(entry->name, other->name) ||
+			    other->blocked ||
+			    !sb_applet_compatible(other->target,
+						  target,
+						  other->minimum,
+						  other->maximum,
+						  firmware))
+				continue;
+			int newer = sb_applet_version_compare(other->version,
+							      entry->version);
+			if (newer > 0 || (newer == 0 && j < i)) {
+				superseded = 1;
+				break;
+			}
+		}
+		if (superseded)
+			continue;
 		length = catalog_entries[i].length;
 		if (used + length + 67 >= capacity)
 			goto empty;
 		if (count++)
 			out[used++] = ',';
-		memcpy(out + used, catalog_data + catalog_entries[i].offset, length);
+		memcpy(out + used,
+		       catalog_data + catalog_entries[i].offset,
+		       length);
 		used += length;
 	}
-	length = (size_t)snprintf(header, sizeof header,
-				 "{\"count\":%zu,\"item_loop\":[", count);
+	length = (size_t)snprintf(
+		header, sizeof header, "{\"count\":%zu,\"item_loop\":[", count);
 	if (used + length + 3 > capacity)
 		goto empty;
 	memmove(out + length, out, used);
@@ -1146,12 +1446,14 @@ empty:
 }
 
 /**
- * @brief Read one bounded, unescaped command string from a JSON cursor.
+ * @brief Reads one bounded, unescaped command string from a JSON cursor.
+ *
  * @param cursor Current input position; advanced after a successful read.
- * @param end Exclusive request boundary.
- * @param out Destination string buffer.
- * @param cap Destination capacity including the terminator.
- * @return One on success, zero for malformed or oversized input.
+ * @param end    Exclusive request boundary.
+ * @param out    Destination string buffer.
+ * @param cap    Destination capacity including the terminator.
+ * @return 1 on success; 0 for malformed, escaped, control-character or
+ *         oversized input.
  */
 static int
 command_string(const char **cursor, const char *end, char *out, size_t cap)
@@ -1176,11 +1478,12 @@ command_string(const char **cursor, const char *end, char *out, size_t cap)
 }
 
 /**
- * @brief Consume a JSON delimiter and surrounding leading whitespace.
+ * @brief Consumes a JSON delimiter and any whitespace before it.
+ *
  * @param cursor Input cursor, advanced on success.
- * @param end Exclusive request boundary.
- * @param ch Required delimiter.
- * @return One when the delimiter is present, otherwise zero.
+ * @param end    Exclusive request boundary.
+ * @param ch     Required delimiter.
+ * @return 1 when the delimiter is present; 0 otherwise.
  */
 static int command_delimiter(const char **cursor, const char *end, char ch)
 {
@@ -1193,14 +1496,17 @@ static int command_delimiter(const char **cursor, const char *end, char ch)
 }
 
 /**
- * @brief Send a Jive connect command to its matching SlimProto connection.
- * @param start Beginning of the current CometD request.
- * @param end Exclusive request boundary; never inspect the next batch item.
- * @return Zero for another command, one for success, minus one on failure.
+ * @brief Sends a Jive connect command to its matching SlimProto connection.
  *
  * Jive sends connect to the old server, which must emit serv to the player.
  * Only literal unicast IPv4 addresses are accepted: no DNS, shell, network
  * probe, or special SqueezeNetwork destination is needed in this callback.
+ *
+ * @param start Beginning of the current CometD request.
+ * @param end   Exclusive request boundary; never inspect the next batch item.
+ * @return 0 when the request is not a connect command; 1 when serv was sent;
+ *         -1 for a malformed request, invalid address, unknown player or
+ *         send failure.
  */
 static int switch_server(const char *start, const char *end)
 {
@@ -1252,9 +1558,11 @@ static int switch_server(const char *start, const char *end)
 }
 
 /**
- * @brief Find the end of one JSON message without relying on optional IDs.
+ * @brief Finds the end of one JSON message without relying on optional IDs.
+ *
  * @param p Opening brace of a message.
- * @return Position after its closing brace, or NULL for incomplete input.
+ * @return Position after its matching closing brace; NULL for incomplete
+ *         input.
  */
 static const char *message_end(const char *p)
 {
@@ -1278,11 +1586,22 @@ static const char *message_end(const char *p)
 }
 
 /**
- * @brief Dispatch CometD commands and construct their response batch.
+ * @brief Dispatches CometD /slim/request messages and builds the reply batch.
+ *
+ * Each message with a "response" channel is parsed as an LMS command and
+ * answered by the first handler that accepts it: server switch, sleep,
+ * alarms, Now Playing queries, then built-in commands (serverstatus,
+ * firmwareupgrade, date, jiveapplets, menustatus, menu, status, power,
+ * mixer, pause, play, stop, playlist index). Unknown commands get an empty
+ * item_loop. Each success adds an acknowledgement plus a data message; a
+ * reply that does not fit is replaced by a response_too_large error so
+ * success is never acknowledged without data (SB-016). Stop, pause and
+ * power-off also clear the pending UPnP intent.
+ *
  * @param body Received JSON batch.
- * @param cfg Local server configuration.
- * @param out Response JSON buffer.
- * @param cap Capacity of the response buffer.
+ * @param cfg  Local server configuration.
+ * @param out  Receives the JSON array of replies.
+ * @param cap  Capacity of out; must be at least 2.
  */
 static void
 request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
@@ -1318,18 +1637,32 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 			continue;
 		}
 
-
 		parsed = sb_lms_command_parse(p, (size_t)(next - p), &command);
-		if(parsed==SB_COMMAND_OK && (!strcmp(command.arguments[0],"stop") ||
-		 (!strcmp(command.arguments[0],"power")&&command.count>1&&!strcmp(command.arguments[1],"0")) ||
-		 (!strcmp(command.arguments[0],"pause")&&(command.count==1||strcmp(command.arguments[1],"0")))))upnp_intent_generation=0;
+		if (parsed == SB_COMMAND_OK &&
+		    (!strcmp(command.arguments[0], "stop") ||
+		     (!strcmp(command.arguments[0], "power") &&
+		      command.count > 1 &&
+		      !strcmp(command.arguments[1], "0")) ||
+		     (!strcmp(command.arguments[0], "pause") &&
+		      (command.count == 1 ||
+		       strcmp(command.arguments[1], "0")))))
+			upnp_intent_generation = 0;
 		if (parsed != SB_COMMAND_OK) {
-			snprintf(msg, sizeof msg,
-				 "{%s\"channel\":\"/slim/request\",\"successful\":false,\"error\":\"%s\"}",
-				 id_field, sb_lms_command_error(parsed));
+			snprintf(msg,
+				 sizeof msg,
+				 "{%s\"channel\":\"/slim/"
+				 "request\",\"successful\":false,\"error\":\"%"
+				 "s\"}",
+				 id_field,
+				 sb_lms_command_error(parsed));
 			add_json(out, cap, &used, msg);
-			snprintf(msg, sizeof msg, "{%s\"channel\":\"%s\",\"data\":{\"error\":\"%s\"}}",
-				 id_field, reply, sb_lms_command_error(parsed));
+			snprintf(msg,
+				 sizeof msg,
+				 "{%s\"channel\":\"%s\",\"data\":{\"error\":\"%"
+				 "s\"}}",
+				 id_field,
+				 reply,
+				 sb_lms_command_error(parsed));
 			add_json(out, cap, &used, msg);
 			p = next;
 			continue;
@@ -1380,25 +1713,32 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 			/* This status bootstraps SqueezePlay's server switch.
 			 * Reporting zero until the later SlimProto HELO makes
 			 * the client detach before it can establish that
-			 * connection, resulting in a reconnect loop. Built here,
-			 * not substituted into arbitrary replies (SB-017). */
+			 * connection, resulting in a reconnect loop. Built
+			 * here, not substituted into arbitrary replies
+			 * (SB-017). */
 			char player[900] = "[]";
 			if (player_id[0])
-				snprintf(
-					player,
-					sizeof player,
-					"[{\"playerindex\":\"0\",\"playerid\":\"%s\","
-					"\"name\":\"Standalone\",\"model\":\"%s\","
-					"\"modelname\":\"%s\",\"isplayer\":1,"
-					"\"connected\":1,"
-					"\"power\":%d,\"firmware\":\"7.7.3\",\"ip\":"
-					"\"127.0.0.1\",\"seq_no\":%u,\"displaytype\":"
-					"\"none\",\"isplaying\":%d,\"canpoweroff\":1}]",
-					player_id,
-					player_model,
-					player_modelname,
-					np_player_power(nowplaying),np_player_sequence(nowplaying),
-					np_current(nowplaying)->state == NP_PLAYING);
+				snprintf(player,
+					 sizeof player,
+					 "[{\"playerindex\":\"0\",\"playerid\":"
+					 "\"%s\","
+					 "\"name\":\"Standalone\",\"model\":\"%"
+					 "s\","
+					 "\"modelname\":\"%s\",\"isplayer\":1,"
+					 "\"connected\":1,"
+					 "\"power\":%d,\"firmware\":\"7.7.3\","
+					 "\"ip\":"
+					 "\"127.0.0.1\",\"seq_no\":%u,"
+					 "\"displaytype\":"
+					 "\"none\",\"isplaying\":%d,"
+					 "\"canpoweroff\":1}]",
+					 player_id,
+					 player_model,
+					 player_modelname,
+					 np_player_power(nowplaying),
+					 np_player_sequence(nowplaying),
+					 np_current(nowplaying)->state ==
+						 NP_PLAYING);
 			snprintf(data,
 				 sizeof data,
 				 "{\"httpport\":\"%u\",\"ip\":\"%s\","
@@ -1422,7 +1762,8 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 			firmware_parameter(
 				p, next, "machine:", machine, sizeof machine);
 			firmware_payload(version, machine, data, sizeof data);
-			if ((sb_lms_tag(&command, "subscribe") && !strcmp(sb_lms_tag(&command, "subscribe"), "0")))
+			if ((sb_lms_tag(&command, "subscribe") &&
+			     !strcmp(sb_lms_tag(&command, "subscribe"), "0")))
 				firmware_subscribe(
 					reply, version, machine, data);
 		}
@@ -1436,9 +1777,11 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 
 		else if (!strcmp(command.arguments[0], "jiveapplets")) {
 			char target[64], firmware[64];
-			firmware_parameter(p, next, "target:", target, sizeof target);
-			firmware_parameter(p,next,"version:",firmware,sizeof firmware);
-            catalog_response(target, firmware, data, sizeof data);
+			firmware_parameter(
+				p, next, "target:", target, sizeof target);
+			firmware_parameter(
+				p, next, "version:", firmware, sizeof firmware);
+			catalog_response(target, firmware, data, sizeof data);
 		}
 
 		/* SlimMenus requires LMS' notification-array shape before it
@@ -1466,29 +1809,46 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 		}
 
 		else if (!strcmp(command.arguments[0], "power")) {
-			const char *seq=sb_lms_tag(&command,"seq_no");
-			uint32_t sequence=seq?(uint32_t)strtoull(seq,NULL,10):0;
-			if(command.count>1&&strcmp(command.arguments[1],"?")){
-				int on=!strcmp(command.arguments[1],"1");
-				if(np_set_player_power(nowplaying,on,sequence)){
-					if(!on)(void)np_queue_command(nowplaying,"stop",0);
-					publish_playerstatus();publish_player();
+			const char *seq = sb_lms_tag(&command, "seq_no");
+			uint32_t sequence =
+				seq ? (uint32_t)strtoull(seq, NULL, 10) : 0;
+			if (command.count > 1 &&
+			    strcmp(command.arguments[1], "?")) {
+				int on = !strcmp(command.arguments[1], "1");
+				if (np_set_player_power(
+					    nowplaying, on, sequence)) {
+					if (!on)
+						(void)np_queue_command(
+							nowplaying, "stop", 0);
+					publish_playerstatus();
+					publish_player();
 				}
 			}
-			snprintf(data,sizeof data,"{\"_power\":%d}",np_player_power(nowplaying));
-		}
-		else if (!strcmp(command.arguments[0], "mixer")) {
-			const char *seq=sb_lms_tag(&command,"seq_no");
-			if(command.count>2&&strcmp(command.arguments[2],"?")){
-				(void)np_set_player_volume(nowplaying,atoi(command.arguments[2]),seq?(uint32_t)strtoull(seq,NULL,10):0);
+			snprintf(data,
+				 sizeof data,
+				 "{\"_power\":%d}",
+				 np_player_power(nowplaying));
+		} else if (!strcmp(command.arguments[0], "mixer")) {
+			const char *seq = sb_lms_tag(&command, "seq_no");
+			if (command.count > 2 &&
+			    strcmp(command.arguments[2], "?")) {
+				(void)np_set_player_volume(
+					nowplaying,
+					atoi(command.arguments[2]),
+					seq ? (uint32_t)strtoull(seq, NULL, 10)
+					    : 0);
 				publish_playerstatus();
 			}
-			snprintf(data,sizeof data,"{\"_volume\":%d}",np_player_volume(nowplaying));
-		}
-		else if (!strcmp(command.arguments[0], "pause")) {
+			snprintf(data,
+				 sizeof data,
+				 "{\"_volume\":%d}",
+				 np_player_volume(nowplaying));
+		} else if (!strcmp(command.arguments[0], "pause")) {
 			np_queue_command(nowplaying,
-					 (command.count > 1 && !strcmp(command.arguments[1], "0")) ? "play"
-								  : "pause",
+					 (command.count > 1 &&
+					  !strcmp(command.arguments[1], "0"))
+						 ? "play"
+						 : "pause",
 					 0);
 			strcpy(data,
 			       "{\"count\":0,\"offset\":0,\"item_loop\":[]}");
@@ -1509,8 +1869,9 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 		else if (!strcmp(command.arguments[0], "playlist") &&
 			 !strcmp(command.arguments[1], "index")) {
 			np_queue_command(nowplaying,
-					 !strcmp(command.arguments[2], "-1") ? "previous"
-								   : "next",
+					 !strcmp(command.arguments[2], "-1")
+						 ? "previous"
+						 : "next",
 					 0);
 			strcpy(data,
 			       "{\"count\":0,\"offset\":0,\"item_loop\":[]}");
@@ -1534,8 +1895,10 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 			 data);
 		/* Never acknowledge success without its data (SB-016). */
 		if (used + strlen(ack) + strlen(msg) + 4 >= cap) {
-			fprintf(stderr, "COMET reply too large channel=%s bytes=%lu\n",
-				reply, (unsigned long)strlen(msg));
+			fprintf(stderr,
+				"COMET reply too large channel=%s bytes=%lu\n",
+				reply,
+				(unsigned long)strlen(msg));
 			snprintf(msg,
 				 sizeof msg,
 				 "{%s\"channel\":\"%s\",\"successful\":false,"
@@ -1567,17 +1930,22 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 #endif
 #endif
 
-/**
- * @brief Handle http.
- * @param c Client connection state.
- * @param cfg Object referenced by cfg.
- */
 #include "ownership_http.inc"
 
-/* Bounded reject diagnostic: Jive replays its whole backlog after any
- * error, so a silent 400 turns one poison batch into an undiagnosable
- * reconnect storm. Log length, whether the body is valid JSON under a
- * generous budget, and a sanitized head. */
+/**
+ * @brief Logs a bounded, sanitized dump of a rejected Comet body.
+ *
+ * Jive replays its whole backlog after any error, so a silent 400 turns one
+ * poison batch into an undiagnosable reconnect storm. Logs the length,
+ * buffer offsets, whether the body is valid JSON under a generous budget and
+ * the first 16 KiB with CR, LF and non-printable bytes replaced. Uses a
+ * static buffer, so it is not reentrant.
+ *
+ * @param c         Client whose buffer holds body.
+ * @param body      Start of the request body inside c->buf.
+ * @param need      Body length in bytes.
+ * @param big_valid Nonzero when the body is valid under the larger budget.
+ */
 static void comet_malformed_log(const client *c,
 				const char *body,
 				size_t need,
@@ -1589,8 +1957,10 @@ static void comet_malformed_log(const client *c,
 	size_t off = (size_t)(body - s);
 	for (i = 0; i < n; i++) {
 		unsigned char ch = (unsigned char)body[i];
-		dump[i] = (ch == '\r') ? 'R' : (ch == '\n') ? 'N' :
-			  (ch >= 32 && ch < 127) ? (char)ch : '?';
+		dump[i] = (ch == '\r')		   ? 'R'
+			  : (ch == '\n')	   ? 'N'
+			  : (ch >= 32 && ch < 127) ? (char)ch
+						   : '?';
 	}
 	dump[n] = 0;
 	fprintf(stderr,
@@ -1603,12 +1973,24 @@ static void comet_malformed_log(const client *c,
 }
 
 #include "upnp_http.inc"
-static void handle_http_once(client *c,
-				 const sb_config *cfg,
-				 char *body,
-				 long need,
-				 int chunked);
+static void handle_http_once(
+	client *c, const sb_config *cfg, char *body, long need, int chunked);
 
+/**
+ * @brief Processes every complete HTTP request buffered for a client.
+ *
+ * Consume-then-shift: Jive pipelines back-to-back POSTs on its reusable
+ * sockets, and loopback coalesces them into one recv. Discarding the tail
+ * would desync the socket permanently. Each round parses one request
+ * (Content-Length or a single chunk), NUL-guards its body, dispatches it via
+ * handle_http_once() and shifts the leftover bytes. Async music, streams,
+ * chunked uploads and draining sockets stop after one request. After 64
+ * rounds, http_resume is set so the loop continues on the next turn. Bodies
+ * above SB_MAX_HTTP_BODY or with a bad chunk size get 413 and are closed.
+ *
+ * @param c   HTTP client whose buffer holds c->used received bytes.
+ * @param cfg Server configuration passed to request handlers.
+ */
 static void handle_http(client *c, const sb_config *cfg)
 {
 	/* Consume-then-shift: Jive pipelines back-to-back POSTs on its
@@ -1632,8 +2014,9 @@ static void handle_http(client *c, const sb_config *cfg)
 		if (!end)
 			return;
 
-		char header_tail=*end;
-		*end=0; /* Header searches must not inspect a pipelined request/body. */
+		char header_tail = *end;
+		*end = 0; /* Header searches must not inspect a pipelined
+			     request/body. */
 		cl = strstr(s, "Content-Length:");
 		if (!cl)
 			cl = strstr(s, "content-length:");
@@ -1642,7 +2025,7 @@ static void handle_http(client *c, const sb_config *cfg)
 
 		chunked = !cl && (strstr(s, "Transfer-Encoding: chunked") ||
 				  strstr(s, "transfer-encoding: chunked"));
-		*end=header_tail;
+		*end = header_tail;
 		body = end + 4;
 
 		if (chunked) {
@@ -1677,13 +2060,12 @@ static void handle_http(client *c, const sb_config *cfg)
 		total = c->used;
 		/* NUL-guard the slice: dispatch uses unbounded strstr and
 		 * must not see pipelined bytes. Restored below. */
-		if (!chunked &&
-		    (size_t)(body - s) + (size_t)need < total) {
+		if (!chunked && (size_t)(body - s) + (size_t)need < total) {
 			save = body[need];
 			body[need] = 0;
 			guarded = 1;
 		}
-		if(test_nowplaying) {
+		if (test_nowplaying) {
 			char bh[25];
 			int m = need < 24 ? (need < 0 ? 0 : (int)need) : 24, q;
 			for (q = 0; q < m; q++) {
@@ -1718,13 +2100,16 @@ static void handle_http(client *c, const sb_config *cfg)
 			continue;
 		}
 		consumed = (size_t)(body - s) + (size_t)need;
-		if(test_nowplaying) fprintf(stderr,
-			"COMET SHIFT fd=%d consumed=%lu total=%lu left=%lu\n",
-			c->fd,
-			(unsigned long)consumed,
-			(unsigned long)total,
-			(unsigned long)(consumed >= total ?
-					0 : total - consumed));
+		if (test_nowplaying)
+			fprintf(stderr,
+				"COMET SHIFT fd=%d consumed=%lu total=%lu "
+				"left=%lu\n",
+				c->fd,
+				(unsigned long)consumed,
+				(unsigned long)total,
+				(unsigned long)(consumed >= total
+							? 0
+							: total - consumed));
 		if (consumed >= total) {
 			c->used = 0;
 			return;
@@ -1735,21 +2120,37 @@ static void handle_http(client *c, const sb_config *cfg)
 	}
 	/* Yield after a bounded turn, but drain buffered requests on the next
 	 * event-loop turn even if the peer has no more bytes to send. */
-	if(c->used)c->http_resume=1;
+	if (c->used)
+		c->http_resume = 1;
 }
 
-static void handle_http_once(client *c,
-			     const sb_config *cfg,
-			     char *body,
-			     long need,
-			     int chunked)
+/**
+ * @brief Dispatches one parsed HTTP request.
+ *
+ * Routes /api/network-music, /api/music/ownership, the loopback-only
+ * /api/tinysc/lifecycle, /api/nowplaying, test endpoints, /health,
+ * /api/debug/comet and POST /cometd. Comet bodies must be valid JSON; then
+ * handshake assigns a client ID and the first valid MAC as player ID,
+ * connect/reconnect turns the socket into an event stream, disconnect drops
+ * the client's streams and subscriptions, and other messages go to
+ * request_responses(). Uses a static response buffer, so it is not
+ * reentrant.
+ *
+ * @param c       HTTP client; may be closed or become a stream on return.
+ * @param cfg     Server configuration.
+ * @param body    NUL-terminated request body inside c->buf.
+ * @param need    Body length in bytes.
+ * @param chunked Nonzero when the body came from chunked encoding.
+ */
+static void handle_http_once(
+	client *c, const sb_config *cfg, char *body, long need, int chunked)
 {
 	char *s = (char *)c->buf, *end = strstr(s, "\r\n\r\n"), *channel, *id;
 	/* Sized for the largest producer (jiveapplets catalog, ~60 KB); static
-	 * because the poll loop is single-threaded and this is not reentrant. */
+	 * because the poll loop is single-threaded and this is not reentrant.
+	 */
 	static char response[65536];
-	char cid[32], reply[160] = "/response", mac[32],
-				       rid[32] = "1";
+	char cid[32], reply[160] = "/response", mac[32], rid[32] = "1";
 	int i, keep_response = 0;
 	response[0] = 0;
 	char method[8], path[512];
@@ -1762,21 +2163,43 @@ static void handle_http_once(client *c,
 			   0);
 		return;
 	}
-	if(!strcmp(path,"/api/network-music")){upnp_http(c,method,s,(size_t)(end-s)+2,body,(size_t)need,chunked);return;}
+	if (!strcmp(path, "/api/network-music")) {
+		upnp_http(c,
+			  method,
+			  s,
+			  (size_t)(end - s) + 2,
+			  body,
+			  (size_t)need,
+			  chunked);
+		return;
+	}
 
-if(!strcmp(path,"/api/music/ownership")){
-  ownership_http(c,method,s,(size_t)(end-s)+2,body,(size_t)need,chunked);
-  return;
- }
- if(!strcmp(path,"/api/tinysc/lifecycle")){
-  struct sockaddr_in peer;socklen_t size=sizeof peer;char json[2048];
-  if(strcmp(method,"GET")||getpeername(c->fd,(struct sockaddr *)&peer,&size)||
-     peer.sin_family!=AF_INET||ntohl(peer.sin_addr.s_addr)!=INADDR_LOOPBACK){
-   http_reply(c,"404 Not Found","{}",0);return;
-  }
-  if(!sb_ts_json(tinysc_lifecycle,json,sizeof json))strcpy(json,"{}");
-  http_reply(c,"200 OK",json,0);return;
- }
+	if (!strcmp(path, "/api/music/ownership")) {
+		ownership_http(c,
+			       method,
+			       s,
+			       (size_t)(end - s) + 2,
+			       body,
+			       (size_t)need,
+			       chunked);
+		return;
+	}
+	if (!strcmp(path, "/api/tinysc/lifecycle")) {
+		struct sockaddr_in peer;
+		socklen_t size = sizeof peer;
+		char json[2048];
+		if (strcmp(method, "GET") ||
+		    getpeername(c->fd, (struct sockaddr *)&peer, &size) ||
+		    peer.sin_family != AF_INET ||
+		    ntohl(peer.sin_addr.s_addr) != INADDR_LOOPBACK) {
+			http_reply(c, "404 Not Found", "{}", 0);
+			return;
+		}
+		if (!sb_ts_json(tinysc_lifecycle, json, sizeof json))
+			strcpy(json, "{}");
+		http_reply(c, "200 OK", json, 0);
+		return;
+	}
 #if defined(SB_MUSIC_PLAYBACK_INTEGRATION) && !defined(SB_MUSIC_RUNTIME)
 	if (local_music && !strcmp(method, "GET") &&
 	    playback_test_route(c, path))
@@ -1884,12 +2307,12 @@ if(!strcmp(path,"/api/music/ownership")){
 		return;
 	}
 #endif
-	if (strncmp(s, "POST /cometd ", 13) && strncmp(s, "GET /health ", 12)
-	    && strncmp(s, "GET /api/debug/comet ", 19)
+	if (strncmp(s, "POST /cometd ", 13) && strncmp(s, "GET /health ", 12) &&
+	    strncmp(s, "GET /api/debug/comet ", 19)
 #ifndef SB_MUSIC_RUNTIME
-        && strncmp(s, "POST /test/next-track ", 22)
+	    && strncmp(s, "POST /test/next-track ", 22)
 #endif
-       ) {
+	) {
 		http_reply(c,
 			   "404 Not Found",
 			   "[{\"successful\":false,\"error\":\"not found\"}]",
@@ -1930,8 +2353,7 @@ if(!strcmp(path,"/api/music/ownership")){
 			w += snprintf(w, (size_t)(end - w), "],\"streams\":[");
 		for (i = 0; i < CLIENTS && w < end - 128; i++) {
 			client *sc = &clients[i];
-			if (sc->fd < 0 || sc->kind != 3 ||
-			    !sc->client_id[0])
+			if (sc->fd < 0 || sc->kind != 3 || !sc->client_id[0])
 				continue;
 			w += snprintf(w,
 				      (size_t)(end - w),
@@ -1976,16 +2398,17 @@ if(!strcmp(path,"/api/music/ownership")){
 		 * keep the strict 400 (see music_prefix_drain). */
 		int big_valid =
 			sb_lms_json_valid_budget(body, (size_t)need, 65536);
-		if (music_prefix_drain(c,
-				       body,
-				       (size_t)need,
-				       big_valid))
+		if (music_prefix_drain(c, body, (size_t)need, big_valid))
 			return;
 		comet_malformed_log(c, body, (size_t)need, big_valid);
 #else
 		comet_malformed_log(c, body, (size_t)need, 0);
 #endif
-		http_reply(c, "400 Bad Request", "[{\"successful\":false,\"error\":\"malformed_json\"}]", 0);
+		http_reply(
+			c,
+			"400 Bad Request",
+			"[{\"successful\":false,\"error\":\"malformed_json\"}]",
+			0);
 		return;
 	}
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
@@ -2050,16 +2473,19 @@ if(!strcmp(path,"/api/music/ownership")){
 		/* After a Base restart the old client ID has no subscriptions.
 		 * Accepting its reconnect would strand stock Jive with cached
 		 * menus: only a handshake makes Comet replay its subscriptions.
-		 * A live replacement stream still inherits its subscriptions. */
+		 * A live replacement stream still inherits its subscriptions.
+		 */
 		if (reconnecting && !stream_for_id(cid)) {
 			char escaped[192];
 			np_json_escape(escaped, sizeof escaped, cid);
-			snprintf(response, sizeof response,
+			snprintf(response,
+				 sizeof response,
 				 "[{\"channel\":\"/meta/reconnect\","
 				 "\"clientId\":\"%s\",\"successful\":false,"
 				 "\"error\":\"402::Unknown client\","
 				 "\"advice\":{\"reconnect\":\"handshake\","
-				 "\"interval\":0}}]", escaped);
+				 "\"interval\":0}}]",
+				 escaped);
 			http_reply(c, "200 OK", response, 0);
 			return;
 		}
@@ -2093,27 +2519,25 @@ if(!strcmp(path,"/api/music/ownership")){
 		if (json_string(body, "\"subscription\"", sub, sizeof sub))
 			np_json_escape(subesc, sizeof subesc, sub);
 		snprintf(c->client_id, sizeof c->client_id, "%s", cid);
-		snprintf(
-			response,
-			sizeof response,
-			"[{\"channel\":\"/meta/"
-			"%s\",\"clientId\":\"%s\",\"successful\":true,"
-			"\"advice\":{\"reconnect\":\"retry\",\"interval\":0,"
-			"\"timeout\":60000}},"
-			"{\"channel\":\"/meta/"
-			"subscribe\",\"clientId\":\"%s\"%s%s%s,\"successful\":"
-			"true}]",
-			reconnecting ? "reconnect" : "connect",
-			cid,
-			cid,
-			subesc[0] ? ",\"subscription\":\"" : "",
-			subesc,
-			subesc[0] ? "\"" : "");
-		SB_DEBUG_LOG(
-			"COMET RX %.*s\nCOMET STREAM client=%s\n",
-			(int)need,
-			body,
-			cid);
+		snprintf(response,
+			 sizeof response,
+			 "[{\"channel\":\"/meta/"
+			 "%s\",\"clientId\":\"%s\",\"successful\":true,"
+			 "\"advice\":{\"reconnect\":\"retry\",\"interval\":0,"
+			 "\"timeout\":60000}},"
+			 "{\"channel\":\"/meta/"
+			 "subscribe\",\"clientId\":\"%s\"%s%s%s,\"successful\":"
+			 "true}]",
+			 reconnecting ? "reconnect" : "connect",
+			 cid,
+			 cid,
+			 subesc[0] ? ",\"subscription\":\"" : "",
+			 subesc,
+			 subesc[0] ? "\"" : "");
+		SB_DEBUG_LOG("COMET RX %.*s\nCOMET STREAM client=%s\n",
+			     (int)need,
+			     body,
+			     cid);
 		stream_start(c, response);
 		/* Subscriptions live in the global CID set (Jive's request
 		 * CID differs from its stream CID), so every reconnect
@@ -2145,11 +2569,7 @@ if(!strcmp(path,"/api/music/ownership")){
 		request_responses(body, cfg, response, sizeof response);
 	}
 
-	SB_DEBUG_LOG(
-		"COMET RX %.*s\nCOMET TX %s\n",
-		(int)need,
-		body,
-		response);
+	SB_DEBUG_LOG("COMET RX %.*s\nCOMET TX %s\n", (int)need, body, response);
 
 	/* Content-Length delimits each response while rhttp remains reusable.
 	 */
@@ -2159,8 +2579,12 @@ if(!strcmp(path,"/api/music/ownership")){
 }
 
 /**
- * @brief Handle keepalive.
- * @param c Client connection state.
+ * @brief Sends a SlimProto "strm t" status poll to the player.
+ *
+ * Also refreshes the keepalive and slim_poll times; only this poll moves
+ * slim_poll, so incoming traffic cannot suppress it.
+ *
+ * @param c SlimProto client; may be closed on return if sending fails.
  */
 static void keepalive(client *c)
 {
@@ -2177,8 +2601,15 @@ static void keepalive(client *c)
 }
 
 /**
- * @brief Handle slim.
- * @param c Client connection state.
+ * @brief Parses buffered SlimProto frames from the player.
+ *
+ * HELO sets the player ID and model, attaches ownership and music playback
+ * connections, sends a status poll and publishes serverstatus; a repeated or
+ * invalid HELO closes the client. Later frames go to music playback when it
+ * is enabled. A partial frame stays in the buffer; an invalid one closes the
+ * client.
+ *
+ * @param c SlimProto client; consumed bytes are removed from c->buf.
  */
 static void handle_slim(client *c)
 {
@@ -2187,9 +2618,7 @@ static void handle_slim(client *c)
 	const unsigned char *p;
 	uint32_t n;
 	SB_DEBUG_LOG(
-		"SLIM RX fd=%d bytes=%lu\n",
-		c->fd,
-		(unsigned long)c->used);
+		"SLIM RX fd=%d bytes=%lu\n", c->fd, (unsigned long)c->used);
 	while (off < c->used) {
 		int r = sb_parse_client_frame(
 			c->buf + off, c->used - off, op, &p, &n, &used);
@@ -2199,17 +2628,15 @@ static void handle_slim(client *c)
 			return;
 		}
 		if (!r) {
-			SB_DEBUG_LOG(
-				"SLIM PARTIAL fd=%d remaining=%lu\n",
-				c->fd,
-				(unsigned long)(c->used - off));
+			SB_DEBUG_LOG("SLIM PARTIAL fd=%d remaining=%lu\n",
+				     c->fd,
+				     (unsigned long)(c->used - off));
 			break;
 		}
-		SB_DEBUG_LOG(
-			"SLIM FRAME fd=%d op=%s len=%lu\n",
-			c->fd,
-			op,
-			(unsigned long)n);
+		SB_DEBUG_LOG("SLIM FRAME fd=%d op=%s len=%lu\n",
+			     c->fd,
+			     op,
+			     (unsigned long)n);
 		if (!strcmp(op, "HELO")) {
 			sb_slim_event event;
 			if (c->helo || sb_slim_parse(op, p, n, &event) != 1) {
@@ -2226,13 +2653,12 @@ static void handle_slim(client *c)
 				 mac[3],
 				 mac[4],
 				 mac[5]);
-			player_model = !strcmp(event.hello.model, "fab4")
-					       ? "fab4"
-				       : !strcmp(event.hello.model, "baby")
-					       ? "baby"
-				       : !strcmp(event.hello.model, "rg35xxh")
-					       ? "rg35xxh"
-					       : "unknown";
+			player_model =
+				!strcmp(event.hello.model, "fab4")   ? "fab4"
+				: !strcmp(event.hello.model, "baby") ? "baby"
+				: !strcmp(event.hello.model, "rg35xxh")
+					? "rg35xxh"
+					: "unknown";
 			player_modelname = !strcmp(player_model, "fab4")
 						   ? "Squeezebox Touch"
 					   : !strcmp(player_model, "baby")
@@ -2244,11 +2670,18 @@ static void handle_slim(client *c)
 			strcpy(c->slim_player, player_id);
 			c->helo = 1;
 #ifndef SB_MUSIC_RUNTIME
-   if(ownership_bridge.enabled){
-    if(ownership_connection_sequence==UINT64_MAX){close_client(c);return;}
-    c->ownership_connection=++ownership_connection_sequence;
-    sb_ob_connection(&ownership_bridge,c->ownership_connection,1);
-   }
+			if (ownership_bridge.enabled) {
+				if (ownership_connection_sequence ==
+				    UINT64_MAX) {
+					close_client(c);
+					return;
+				}
+				c->ownership_connection =
+					++ownership_connection_sequence;
+				sb_ob_connection(&ownership_bridge,
+						 c->ownership_connection,
+						 1);
+			}
 #endif
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
 			sb_browse_player(music_browse, player_id);
@@ -2263,15 +2696,19 @@ static void handle_slim(client *c)
 					return;
 				}
 #ifdef SB_MUSIC_RUNTIME
-                c->ownership_connection=c->music_connection;
-                sb_ob_connection(&ownership_bridge,c->ownership_connection,1);
+				c->ownership_connection = c->music_connection;
+				sb_ob_connection(&ownership_bridge,
+						 c->ownership_connection,
+						 1);
 #endif
-				sb_browse_playback(music_browse,
+				sb_browse_playback(
+					music_browse,
 
 #ifdef SB_MUSIC_RUNTIME
-                           music_idle_only ? 0 :
+					music_idle_only ? 0 :
 #endif
-                           event.hello.codecs & 3u);
+							event.hello.codecs &
+								3u);
 			}
 #endif
 #endif
@@ -2301,8 +2738,13 @@ static void handle_slim(client *c)
 }
 
 /**
- * @brief Handle defaults.
- * @param c Object referenced by c.
+ * @brief Fills a configuration with built-in defaults.
+ *
+ * Zeroes the structure and sets name, UUID, LMS version, advertised IP
+ * 127.0.0.1, HTTP port 9000, SlimProto and discovery port 3483 and time sync
+ * enabled.
+ *
+ * @param c Configuration to initialize.
  */
 static void defaults(sb_config *c)
 {
@@ -2317,20 +2759,28 @@ static void defaults(sb_config *c)
 }
 
 /**
- * @brief Run the program entry point.
+ * @brief Runs the sbbase daemon or one of its one-shot modes.
+ *
+ * "--version", "--self-test" and "--check-config FILE" run once and exit.
+ * Otherwise parses options, loads the catalog and alarms, installs signal
+ * handlers, opens the discovery, SlimProto and HTTP listeners on loopback
+ * and runs the poll loop until SIGINT or SIGTERM. SIGHUP reloads the
+ * catalog.
+ *
  * @param argc Number of command-line arguments.
  * @param argv Command-line argument vector.
- * @return Process exit status.
+ * @return 0 on clean exit or successful one-shot mode; 1 when memory runs
+ *         out; 2 for usage, configuration, setup or shutdown failures.
  */
 int main(int argc, char **argv)
 {
 	sb_config cfg;
- const char *ownership_token_path=NULL;
- int arbitration_enabled=0;
+	const char *ownership_token_path = NULL;
+	int arbitration_enabled = 0;
 	int udp, tcp, http, i;
 	client cs[CLIENTS];
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
-	struct pollfd pf[7 + 2*CLIENTS];
+	struct pollfd pf[7 + 2 * CLIENTS];
 #ifndef SB_MUSIC_RUNTIME
 	const char *playback_root = NULL;
 	int playback_network_fixture = 0;
@@ -2338,7 +2788,7 @@ int main(int argc, char **argv)
 	unsigned playback_http_port = 0;
 #endif
 #else
-	struct pollfd pf[5 + 2*CLIENTS];
+	struct pollfd pf[5 + 2 * CLIENTS];
 #endif
 	int poll_count = 3 + CLIENTS;
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
@@ -2384,14 +2834,25 @@ int main(int argc, char **argv)
 
 	for (i = 1; i < argc; i++) {
 #ifdef SB_MUSIC_RUNTIME
-        int parsed=music_runtime_argument(argc,argv,&i);
-        if(parsed<0)return 2;
-        if(parsed)continue;
+		int parsed = music_runtime_argument(argc, argv, &i);
+		if (parsed < 0)
+			return 2;
+		if (parsed)
+			continue;
 #endif
-  if(!strcmp(argv[i],"--ownership-token")&&i+1<argc){ownership_token_path=argv[++i];continue;}
-  if(!strcmp(argv[i],"--tinysc-arbitration")){arbitration_enabled=1;continue;}
+		if (!strcmp(argv[i], "--ownership-token") && i + 1 < argc) {
+			ownership_token_path = argv[++i];
+			continue;
+		}
+		if (!strcmp(argv[i], "--tinysc-arbitration")) {
+			arbitration_enabled = 1;
+			continue;
+		}
 #if defined(SB_MUSIC_PLAYBACK_INTEGRATION) && !defined(SB_MUSIC_RUNTIME)
-		if (!strcmp(argv[i], "--test-network-playback")) { playback_network_fixture=1; continue; }
+		if (!strcmp(argv[i], "--test-network-playback")) {
+			playback_network_fixture = 1;
+			continue;
+		}
 		if (!strcmp(argv[i], "--test-music-root") && i + 1 < argc) {
 			playback_root = argv[++i];
 			continue;
@@ -2441,52 +2902,82 @@ int main(int argc, char **argv)
 			}
 		}
 #ifndef SB_MUSIC_RUNTIME
-        else if (!strcmp(argv[i], "--test-nowplaying"))
+		else if (!strcmp(argv[i], "--test-nowplaying"))
 			test_nowplaying = 1;
 #endif
 		else {
 			fprintf(stderr,
 				"usage: %s [--config FILE] "
-				"[--test-nowplaying] [--ownership-token FILE] [--tinysc-arbitration]\n",
+				"[--test-nowplaying] [--ownership-token FILE] "
+				"[--tinysc-arbitration]\n",
 				argv[0]);
 			return 2;
 		}
 	}
 
 #ifdef SB_MUSIC_RUNTIME
- if(music_runtime.check_only){
-  if(!music_browse_only||ownership_token_path||music_idle_only||music_runtime.scan||music_runtime.scan_only||
-     music_runtime.initialize||music_runtime.resource_fd>=0||music_runtime.port){np_destroy(nowplaying);return 2;}
-  int ok=runtime_open_check();music_runtime_stop();np_destroy(nowplaying);return ok?0:2;
- }
+	if (music_runtime.check_only) {
+		if (!music_browse_only || ownership_token_path ||
+		    music_idle_only || music_runtime.scan ||
+		    music_runtime.scan_only || music_runtime.initialize ||
+		    music_runtime.resource_fd >= 0 || music_runtime.port) {
+			np_destroy(nowplaying);
+			return 2;
+		}
+		int ok = runtime_open_check();
+		music_runtime_stop();
+		np_destroy(nowplaying);
+		return ok ? 0 : 2;
+	}
 #endif
- /* Persistent opt-in also covers legacy applet supervisors after a Base-only
-  * restart. Presence requests arbitration; the worker validates ownership and
-  * permissions. An unreadable policy must not silently disable arbitration. */
- {
-  struct stat policy;
-  if(!lstat("/mnt/storage/standalonebase/tinysc-arbitration.enabled",&policy)||errno!=ENOENT)
-   arbitration_enabled=1;
- }
- #ifdef SB_MUSIC_RUNTIME
- if(music_browse_only && (ownership_token_path || music_runtime.scan_only || music_idle_only)){
-  fputs("music: browse-only excludes ownership and scan-only modes\n",stderr);return 2;
- }
- #endif
+	/* Persistent opt-in also covers legacy applet supervisors after a
+	 * Base-only restart. Presence requests arbitration; the worker
+	 * validates ownership and permissions. An unreadable policy must not
+	 * silently disable arbitration. */
+	{
+		struct stat policy;
+		if (!lstat("/mnt/storage/standalonebase/"
+			   "tinysc-arbitration.enabled",
+			   &policy) ||
+		    errno != ENOENT)
+			arbitration_enabled = 1;
+	}
 #ifdef SB_MUSIC_RUNTIME
- if(music_idle_only && (!ownership_token_path || music_runtime.scan_only)){
-  fputs("music: idle qualification requires production ownership\n",stderr);return 2;
- }
+	if (music_browse_only && (ownership_token_path ||
+				  music_runtime.scan_only || music_idle_only)) {
+		fputs("music: browse-only excludes ownership and scan-only "
+		      "modes\n",
+		      stderr);
+		return 2;
+	}
 #endif
- if(ownership_token_path){
+#ifdef SB_MUSIC_RUNTIME
+	if (music_idle_only &&
+	    (!ownership_token_path || music_runtime.scan_only)) {
+		fputs("music: idle qualification requires production "
+		      "ownership\n",
+		      stderr);
+		return 2;
+	}
+#endif
+	if (ownership_token_path) {
 #if defined(SB_MUSIC_PLAYBACK_INTEGRATION) && !defined(SB_MUSIC_RUNTIME)
-  if(playback_root){fputs("production ownership and fixture runtime are exclusive\n",stderr);return 2;}
+		if (playback_root) {
+			fputs("production ownership and fixture runtime are "
+			      "exclusive\n",
+			      stderr);
+			return 2;
+		}
 #endif
-  sb_owner_init(&production_owner,1);
-  if(!sb_ob_open(&ownership_bridge,&production_owner,ownership_token_path)){
-   fputs("ownership: private provisioning failed\n",stderr);return 2;
-  }
- }
+		sb_owner_init(&production_owner, 1);
+		if (!sb_ob_open(&ownership_bridge,
+				&production_owner,
+				ownership_token_path)) {
+			fputs("ownership: private provisioning failed\n",
+			      stderr);
+			return 2;
+		}
+	}
 	signal(SIGINT, stop);
 	char alarm_path[512] = "";
 	if (cfg.catalog_path[0]) {
@@ -2515,32 +3006,58 @@ int main(int argc, char **argv)
 	signal(SIGFPE, fatal);
 	atexit(death_notice);
 
- if(arbitration_enabled){
-  sb_ts_options options={.enabled=1,.poll_ms=500,.stop_timeout_ms=15000,
-   .run_dir="/var/run/standalonebase",
-   .policy_path="/mnt/storage/standalonebase/tinysc-arbitration.enabled",
-   .original_service="/etc/init.d/squeezecenter.stock",
-   .control_path="/usr/share/jive/applets/StandaloneBase/sb-tinysc-control"};
-  tinysc_lifecycle=sb_ts_start(&options);
-  if(!tinysc_lifecycle){fputs("TinySC arbitration initialization refused\n",stderr);return 2;}
-  uint64_t until=np_monotonic_ms()+16000;
-  while(running&&!sb_ts_ready(tinysc_lifecycle)&&np_monotonic_ms()<until){
-   sb_ts_status status;sb_ts_snapshot(tinysc_lifecycle,&status);
-   if(status.state==SB_TS_FAILED)break;
-   struct pollfd event={sb_ts_fd(tinysc_lifecycle),POLLIN,0};
-   (void)poll(&event,1,100);sb_ts_drain(tinysc_lifecycle);
-  }
-  if(!running||!sb_ts_ready(tinysc_lifecycle)){
-   sb_ts_status status;sb_ts_snapshot(tinysc_lifecycle,&status);
-   fprintf(stderr,"TinySC arbitration failed: %s (%u processes)\n",status.error,status.count);
-   for(unsigned row=0;row<status.count;row++){
-    const sb_ts_process *p=&status.processes[row];
-    fprintf(stderr,"TINYSC_REMAIN pid=%ld start=%llu role=%u state=%c parent=%ld\n",
-     (long)p->pid,(unsigned long long)p->start,p->role,p->state,(long)p->parent);
-   }
-   sb_ts_close(tinysc_lifecycle);return 2;
-  }
- }
+	if (arbitration_enabled) {
+		sb_ts_options options = {
+			.enabled = 1,
+			.poll_ms = 500,
+			.stop_timeout_ms = 15000,
+			.run_dir = "/var/run/standalonebase",
+			.policy_path = "/mnt/storage/standalonebase/"
+				       "tinysc-arbitration.enabled",
+			.original_service = "/etc/init.d/squeezecenter.stock",
+			.control_path = "/usr/share/jive/applets/"
+					"StandaloneBase/sb-tinysc-control"};
+		tinysc_lifecycle = sb_ts_start(&options);
+		if (!tinysc_lifecycle) {
+			fputs("TinySC arbitration initialization refused\n",
+			      stderr);
+			return 2;
+		}
+		uint64_t until = np_monotonic_ms() + 16000;
+		while (running && !sb_ts_ready(tinysc_lifecycle) &&
+		       np_monotonic_ms() < until) {
+			sb_ts_status status;
+			sb_ts_snapshot(tinysc_lifecycle, &status);
+			if (status.state == SB_TS_FAILED)
+				break;
+			struct pollfd event = {
+				sb_ts_fd(tinysc_lifecycle), POLLIN, 0};
+			(void)poll(&event, 1, 100);
+			sb_ts_drain(tinysc_lifecycle);
+		}
+		if (!running || !sb_ts_ready(tinysc_lifecycle)) {
+			sb_ts_status status;
+			sb_ts_snapshot(tinysc_lifecycle, &status);
+			fprintf(stderr,
+				"TinySC arbitration failed: %s (%u "
+				"processes)\n",
+				status.error,
+				status.count);
+			for (unsigned row = 0; row < status.count; row++) {
+				const sb_ts_process *p = &status.processes[row];
+				fprintf(stderr,
+					"TINYSC_REMAIN pid=%ld start=%llu "
+					"role=%u state=%c parent=%ld\n",
+					(long)p->pid,
+					(unsigned long long)p->start,
+					p->role,
+					p->state,
+					(long)p->parent);
+			}
+			sb_ts_close(tinysc_lifecycle);
+			return 2;
+		}
+	}
 
 	if (test_nowplaying)
 		np_demo(nowplaying);
@@ -2602,11 +3119,24 @@ int main(int argc, char **argv)
 #endif
 #if defined(SB_MUSIC_PLAYBACK_INTEGRATION) && !defined(SB_MUSIC_RUNTIME)
 	if (playback_network_fixture) {
-		if(playback_root||music_browse||!local_mock_adapters||playback_ipc<0||!playback_http_port)return 2;
-		sb_owner_init(&local_owner,1);
-		if(!sb_owner_register(&local_owner,SB_OWNER_MUSIC,104))return 2;
-		local_music=sb_playback_create(1,NULL,NULL,&local_owner,nowplaying,playback_ipc,playback_http_port,playback_send,NULL);
-		if(!local_music||!sb_playback_probe_resources(local_music,np_monotonic_ms()))return 2;
+		if (playback_root || music_browse || !local_mock_adapters ||
+		    playback_ipc < 0 || !playback_http_port)
+			return 2;
+		sb_owner_init(&local_owner, 1);
+		if (!sb_owner_register(&local_owner, SB_OWNER_MUSIC, 104))
+			return 2;
+		local_music = sb_playback_create(1,
+						 NULL,
+						 NULL,
+						 &local_owner,
+						 nowplaying,
+						 playback_ipc,
+						 playback_http_port,
+						 playback_send,
+						 NULL);
+		if (!local_music || !sb_playback_probe_resources(
+					    local_music, np_monotonic_ms()))
+			return 2;
 	} else if (playback_root || playback_ipc >= 0 || playback_http_port) {
 		if (!music_browse || !local_mock_adapters || !playback_root ||
 		    playback_ipc < 0 || !playback_http_port ||
@@ -2616,24 +3146,33 @@ int main(int argc, char **argv)
 	}
 #endif
 #ifdef SB_MUSIC_RUNTIME
-    if((!music_browse_only && !ownership_bridge.enabled) || !music_runtime_start()){sb_ob_close(&ownership_bridge);return 2;}
-    if (music_runtime.scan_only) {
-        sb_ml_request close_request = {0};
-        sb_ml_result result;
-        close_request.operation = SB_ML_CLOSE;
-        int ok = sb_music_library_exchange(music_library, &close_request, &result) == SB_ML_OK;
-        uint64_t until = np_monotonic_ms() + 5000;
-        if (ok) {
-            sb_ml_status destroyed;
-            while ((destroyed = sb_music_library_destroy(music_library)) == SB_ML_BUSY && np_monotonic_ms() < until) {
-                struct timespec pause = {0, 1000000}; nanosleep(&pause, NULL);
-            }
-            ok = destroyed == SB_ML_OK;
-        }
-        music_runtime_stop();
-        sb_ob_close(&ownership_bridge);
-        return ok ? 0 : 2;
-    }
+	if ((!music_browse_only && !ownership_bridge.enabled) ||
+	    !music_runtime_start()) {
+		sb_ob_close(&ownership_bridge);
+		return 2;
+	}
+	if (music_runtime.scan_only) {
+		sb_ml_request close_request = {0};
+		sb_ml_result result;
+		close_request.operation = SB_ML_CLOSE;
+		int ok = sb_music_library_exchange(music_library,
+						   &close_request,
+						   &result) == SB_ML_OK;
+		uint64_t until = np_monotonic_ms() + 5000;
+		if (ok) {
+			sb_ml_status destroyed;
+			while ((destroyed = sb_music_library_destroy(
+					music_library)) == SB_ML_BUSY &&
+			       np_monotonic_ms() < until) {
+				struct timespec pause = {0, 1000000};
+				nanosleep(&pause, NULL);
+			}
+			ok = destroyed == SB_ML_OK;
+		}
+		music_runtime_stop();
+		sb_ob_close(&ownership_bridge);
+		return ok ? 0 : 2;
+	}
 #endif
 	udp = listener(SOCK_DGRAM, cfg.discovery_port);
 	tcp = listener(SOCK_STREAM, cfg.slim_port);
@@ -2644,8 +3183,12 @@ int main(int argc, char **argv)
 	}
 	for (i = 0; i < CLIENTS; i++) {
 		cs[i].fd = -1;
-		cs[i].upnp_fd=-1;cs[i].upnp_reply=NULL;cs[i].upnp_selection=NULL;cs[i].upnp_items=NULL;
-        cs[i].ownership_wait=0;cs[i].ownership_connection=0;
+		cs[i].upnp_fd = -1;
+		cs[i].upnp_reply = NULL;
+		cs[i].upnp_selection = NULL;
+		cs[i].upnp_items = NULL;
+		cs[i].ownership_wait = 0;
+		cs[i].ownership_connection = 0;
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
 		cs[i].music_connection = cs[i].music_control_context = 0;
 #endif
@@ -2670,10 +3213,12 @@ int main(int argc, char **argv)
 		cfg.http_port);
 	if (test_nowplaying)
 		fprintf(stderr, "NOWPLAYING TEST enabled\n");
- sb_ts_operational(tinysc_lifecycle,1);
+	sb_ts_operational(tinysc_lifecycle, 1);
 
 	while (running) {
-		for(i=0;i<CLIENTS;i++)if(cs[i].fd>=0)upnp_pump(&cs[i]);
+		for (i = 0; i < CLIENTS; i++)
+			if (cs[i].fd >= 0)
+				upnp_pump(&cs[i]);
 		if (reload_catalog) {
 			reload_catalog = 0;
 			if (cfg.catalog_path[0] &&
@@ -2687,7 +3232,7 @@ int main(int argc, char **argv)
 					"active catalog\n");
 		}
 #ifdef SB_MUSIC_RUNTIME
-        music_runtime_tick();
+		music_runtime_tick();
 #endif
 		ownership_events(cs);
 		pf[0] = (struct pollfd){udp, POLLIN, 0};
@@ -2697,7 +3242,10 @@ int main(int argc, char **argv)
 			pf[3 + i] = (struct pollfd){
 				cs[i].fd,
 				(short)((cs[i].close_after_drain ? 0 : POLLIN) |
-					((cs[i].output.length || cs[i].upnp_reply) ? POLLOUT : 0)),
+					((cs[i].output.length ||
+					  cs[i].upnp_reply)
+						 ? POLLOUT
+						 : 0)),
 				0};
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
@@ -2719,16 +3267,19 @@ int main(int argc, char **argv)
 			    cs[i].music_http->sending)
 				pf[3 + i].events |= POLLOUT;
 #endif
-  pf[poll_count]=(struct pollfd){sb_ts_fd(tinysc_lifecycle),POLLIN,0};
-        for(i=0;i<CLIENTS;i++)pf[poll_count+1+i]=(struct pollfd){cs[i].upnp_fd,POLLIN,0};
-		if (poll(pf, poll_count+1+CLIENTS, 1000) < 0) {
+		pf[poll_count] =
+			(struct pollfd){sb_ts_fd(tinysc_lifecycle), POLLIN, 0};
+		for (i = 0; i < CLIENTS; i++)
+			pf[poll_count + 1 + i] =
+				(struct pollfd){cs[i].upnp_fd, POLLIN, 0};
+		if (poll(pf, poll_count + 1 + CLIENTS, 1000) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
-  sb_ts_drain(tinysc_lifecycle);
+		sb_ts_drain(tinysc_lifecycle);
 #ifdef SB_MUSIC_RUNTIME
-  music_runtime_tick();
+		music_runtime_tick();
 #endif
 
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
@@ -2800,7 +3351,10 @@ int main(int argc, char **argv)
 		for (int li = 1; li <= 2; li++)
 			if (pf[li].revents & POLLIN) {
 				int fd = accept(pf[li].fd, NULL, NULL);
-				if(fd>=0&&nonblock(fd)<0){close(fd);fd=-1;}
+				if (fd >= 0 && nonblock(fd) < 0) {
+					close(fd);
+					fd = -1;
+				}
 				if (fd >= 0) {
 					for (i = 0;
 					     i < CLIENTS && cs[i].fd >= 0;
@@ -2827,7 +3381,8 @@ int main(int argc, char **argv)
 						cs[i].close_after_drain = 0;
 						cs[i].http_resume = 0;
 						cs[i].keepalive = mono_s();
-						cs[i].slim_poll = cs[i].keepalive;
+						cs[i].slim_poll =
+							cs[i].keepalive;
 						cs[i].client_id[0] = 0;
 						cs[i].playerstatus_subscribed =
 							0;
@@ -2862,7 +3417,10 @@ int main(int argc, char **argv)
 					close_client(&cs[i]);
 					continue;
 				}
-				if(cs[i].upnp_fd>=0||cs[i].upnp_reply){upnp_pump(&cs[i]);continue;}
+				if (cs[i].upnp_fd >= 0 || cs[i].upnp_reply) {
+					upnp_pump(&cs[i]);
+					continue;
+				}
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
 				if (cs[i].music_http) {
 					if (rev & POLLIN) {
@@ -2897,23 +3455,28 @@ int main(int argc, char **argv)
 						close_client(&cs[i]);
 						continue;
 					}
-						cs[i].keepalive = mono_s();
-					if (test_nowplaying && cs[i].kind == 2 && n > 0) {
+					cs[i].keepalive = mono_s();
+					if (test_nowplaying &&
+					    cs[i].kind == 2 && n > 0) {
 						char hx[49];
 						int m = n < 16 ? (int)n : 16;
 						for (int q = 0; q < m; q++)
 							sprintf(hx + 3 * q,
 								"%02x ",
-								cs[i].buf[cs[i].used +
+								cs[i].buf
+									[cs[i].used +
 									 (size_t)q]);
 						hx[3 * m] = 0;
 						fprintf(stderr,
-							"COMET RECV slot=%d fd=%d "
-							"n=%ld used=%lu head=%s\n",
+							"COMET RECV slot=%d "
+							"fd=%d "
+							"n=%ld used=%lu "
+							"head=%s\n",
 							i,
 							cs[i].fd,
 							(long)n,
-							(unsigned long)cs[i].used,
+							(unsigned long)cs[i]
+								.used,
 							hx);
 					}
 					cs[i].used += (size_t)n;
@@ -2926,7 +3489,8 @@ int main(int argc, char **argv)
 				/* A completed music request may have shifted
 				 * pipelined bytes down; re-enter the parser
 				 * without waiting for the next recv. */
-				if (cs[i].http_resume && !cs[i].close_after_drain
+				if (cs[i].http_resume &&
+				    !cs[i].close_after_drain
 #ifdef SB_MUSIC_BROWSE_INTEGRATION
 				    && !cs[i].music_http
 #endif
@@ -2993,11 +3557,11 @@ int main(int argc, char **argv)
 	}
 #endif
 #ifdef SB_MUSIC_RUNTIME
-    music_runtime_stop();
+	music_runtime_stop();
 #endif
 	sb_ob_close(&ownership_bridge);
- sb_ts_operational(tinysc_lifecycle,0);
- sb_ts_close(tinysc_lifecycle);
+	sb_ts_operational(tinysc_lifecycle, 0);
+	sb_ts_close(tinysc_lifecycle);
 	np_destroy(nowplaying);
 	sb_alarms_close(alarms);
 	return 0;

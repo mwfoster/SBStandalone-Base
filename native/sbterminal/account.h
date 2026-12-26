@@ -1,3 +1,5 @@
+/* Account authentication and identity transition for the sbterminal
+ * privileged helper (implemented in account.c). */
 #ifndef SBT_ACCOUNT_H
 #define SBT_ACCOUNT_H
 #include <sys/types.h>

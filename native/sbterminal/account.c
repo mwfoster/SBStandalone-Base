@@ -12,6 +12,14 @@
 #include <time.h>
 #include <stdio.h>
 
+/**
+ * @brief Zeroes memory through a volatile pointer so it is not optimised out.
+ *
+ * Used for credential, password-database and crypt state buffers.
+ *
+ * @param data Memory to clear.
+ * @param n Number of bytes to clear.
+ */
 static void erase(void *data, size_t n)
 {
 	volatile unsigned char *p = data;
@@ -19,11 +27,27 @@ static void erase(void *data, size_t n)
 		*p++ = 0;
 }
 
+/**
+ * @brief Reports whether this host matches the supported login platform.
+ *
+ * @return 1 when sbt_platform_reason() returns SBT_OK, else 0.
+ */
 int sbt_platform_supported(void)
 {
 	return sbt_platform_policy();
 }
 
+/**
+ * @brief Checks that an account's login shell may be started.
+ *
+ * The shell must be an absolute, executable, root-controlled file (see
+ * sbt_trusted()). When /etc/shells is present it must be root-controlled
+ * and list the shell exactly; when it is absent only the SqueezeOS BusyBox
+ * defaults /bin/sh and /bin/ash are accepted.
+ *
+ * @param path Shell path from the password entry.
+ * @return 1 when the shell is allowed, 0 otherwise.
+ */
 static int allowed_shell(const char *path)
 {
 	if (!path[0] || path[0] != '/' || !sbt_trusted(path, 0) ||
@@ -51,6 +75,17 @@ static int allowed_shell(const char *path)
 	return found;
 }
 
+/**
+ * @brief Checks that a password hash uses a supported, bounded scheme.
+ *
+ * Accepts 13-character legacy DES hashes and $1$ (MD5), $5$ (SHA-256) and
+ * $6$ (SHA-512) hashes shorter than 256 bytes; an explicit "rounds=" value
+ * must be 1000 to 100000 so crypt time stays bounded. Empty and locked
+ * ("!" or "*") hashes are rejected.
+ *
+ * @param hash Password hash from passwd or shadow.
+ * @return 1 when supported, 0 otherwise.
+ */
 static int hash_supported(const char *hash)
 {
 	if (!hash[0] || hash[0] == '!' || hash[0] == '*')
@@ -71,6 +106,24 @@ static int hash_supported(const char *hash)
 	return strlen(hash) < 256;
 }
 
+/**
+ * @brief Authenticates a user against the local passwd/shadow files.
+ *
+ * Applies the full local policy in order: supported platform, account
+ * lookup and metadata bounds, root only as "root" and only when requested,
+ * allowed shell, /etc/nologin for non-root users, locked accounts, trusted
+ * shadow file, a sane clock (not before 2024-01-01), forced change, future
+ * change date, account and password expiry, and a supported non-empty
+ * hash. The password is compared in constant time against crypt_r(). All
+ * passwd/shadow buffers and crypt state are wiped before returning.
+ *
+ * @param name Account name (already syntax-checked by the caller).
+ * @param password NUL-terminated password; not modified or wiped here.
+ * @param root_allowed Non-zero when the client asked for a root login.
+ * @param a Receives uid, gid, name, home and shell on success.
+ * @param failure Receives SBT_OK on success or the first failed check.
+ * @return 1 when the password is valid and policy allows the login, else 0.
+ */
 static int verify(const char *name,
 		  char *password,
 		  int root_allowed,
@@ -142,7 +195,7 @@ static int verify(const char *name,
 	if (hash_supported(hash)) {
 		struct crypt_data state;
 		memset(&state, 0, sizeof state);
-		errno=0;
+		errno = 0;
 		char *calculated = crypt_r(password, hash, &state);
 		int crypt_error = errno;
 		if (calculated && calculated[0] != '*') {
@@ -180,6 +233,22 @@ done:
 	return valid;
 }
 
+/**
+ * @brief Receives one SBT_AUTH packet and authenticates its credentials.
+ *
+ * Waits up to 15 s for the packet. Its payload is a root flag byte (0 or
+ * 1), a 1-64 character account name of [A-Za-z0-9_.-], a NUL, a 1-512
+ * byte password and a final NUL, with nothing after it. Verification runs
+ * under alarm(15) so a slow crypt cannot hang the helper. The packet
+ * buffer, including the password, is wiped on every path.
+ *
+ * @param fd Connected SOCK_SEQPACKET socket from the web server.
+ * @param account Receives the authenticated account on success.
+ * @param failure Receives the failure reason (SBT_E_AUTH_TIMEOUT,
+ *                SBT_E_AUTH_CANCELLED, SBT_E_AUTH_FRAME or a policy reason)
+ *                or SBT_OK on success.
+ * @return 1 when authenticated, 0 otherwise.
+ */
 int sbt_authenticate(int fd, sbt_account *account, sbt_failure *failure)
 {
 	unsigned char packet[1024];
@@ -224,6 +293,20 @@ done:
 	return ok;
 }
 
+/**
+ * @brief Drops to the authenticated account and executes its login shell.
+ *
+ * Sets supplementary groups, gid and uid, verifies that real and effective
+ * IDs all changed, changes to the home directory, and execs the shell as a
+ * login shell ("-name") with a minimal fixed environment (HOME, USER,
+ * LOGNAME, SHELL, PATH, TERM=xterm, history disabled, LANG=C). Only returns
+ * on failure. In SB_TERMINAL_TESTING builds,
+ * SB_TERMINAL_TEST_TRANSITION_FAIL forces an SBT_E_IDENTITY_UID failure.
+ *
+ * @param a Authenticated account from sbt_authenticate().
+ * @param failure Receives the reason and errno for the failed step.
+ * @return 0 (only reached on failure).
+ */
 int sbt_enter_account(const sbt_account *a, sbt_failure *failure)
 {
 #ifdef SB_TERMINAL_TESTING

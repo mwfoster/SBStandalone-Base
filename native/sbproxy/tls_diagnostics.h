@@ -14,7 +14,23 @@ typedef struct {
 	char negotiated[96];
 } sb_tls_diagnostic;
 
-/** Preserve HTTP hop tracing and capture only allowlisted TLS connection text.
+/**
+ * @brief Forwards curl debug events to hop tracing and records TLS details.
+ *
+ * Installed as CURLOPT_DEBUGFUNCTION when diagnostics are enabled. Always
+ * passes the event to sb_trace_curl_debug() first, so HTTP hop tracing keeps
+ * working. When diagnostics are enabled, only CURLINFO_TEXT lines are
+ * inspected (copied into a 255-byte local buffer): an IPv4 "Trying ip:port"
+ * line updates the attempted peer, and an "SSL connection using" line is
+ * sanitized into diag->negotiated. curl's raw verbose stream is never logged.
+ *
+ * @param curl Easy handle that produced the event.
+ * @param kind curl debug event type.
+ * @param data Event payload; not NUL-terminated.
+ * @param size Number of bytes in data.
+ * @param opaque The sb_tls_diagnostic registered as CURLOPT_DEBUGDATA;
+ *               updated in place.
+ * @return Always 0, as curl requires.
  */
 static int sb_tls_debug(
 	CURL *curl, curl_infotype kind, char *data, size_t size, void *opaque)
@@ -44,8 +60,19 @@ static int sb_tls_debug(
 	return 0;
 }
 
-/** Install the optional callback; absent/zero environment keeps existing
- * tracing. */
+/**
+ * @brief Resets the diagnostic state and installs curl tracing callbacks.
+ *
+ * Always enables the normal hop tracing via sb_trace_curl(). Only when the
+ * environment variable SBPROXY_TLS_DIAGNOSTICS is exactly "1" does it replace
+ * the debug callback with sb_tls_debug(); otherwise existing tracing is left
+ * unchanged.
+ *
+ * @param curl Easy handle to configure.
+ * @param diag Diagnostic state to zero and initialize; must outlive the
+ *             transfer because curl keeps a pointer to it.
+ * @param trace Trace context for the request; borrowed, not owned.
+ */
 static void
 sb_tls_configure(CURL *curl, sb_tls_diagnostic *diag, sb_http_trace *trace)
 {
@@ -60,7 +87,20 @@ sb_tls_configure(CURL *curl, sb_tls_diagnostic *diag, sb_http_trace *trace)
 	}
 }
 
-/** Emit available TLS metadata once per transfer, only when explicitly enabled.
+/**
+ * @brief Logs one tls_diagnostics line for a finished HTTPS transfer.
+ *
+ * Does nothing unless diagnostics are enabled and the effective URL is
+ * https. The line holds the sanitized host, curl result code, TLS backend,
+ * error detail, the remote address (or the last attempted IPv4 address when
+ * no connection was made) and the negotiated cipher text, if captured.
+ * Certificate verification is always reported as disabled.
+ *
+ * @param curl Easy handle of the completed transfer.
+ * @param diag Diagnostic state filled during the transfer.
+ * @param result curl result code of the transfer.
+ * @param error curl error buffer text; NULL or empty falls back to
+ *              curl_easy_strerror(result).
  */
 static void sb_tls_finish(CURL *curl,
 			  const sb_tls_diagnostic *diag,

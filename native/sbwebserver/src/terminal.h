@@ -1,3 +1,4 @@
+/* Web terminal module: HTTPS endpoints and WebSocket bridge to the helper. */
 #ifndef SB_WEB_TERMINAL_H
 #define SB_WEB_TERMINAL_H
 #include "mongoose.h"

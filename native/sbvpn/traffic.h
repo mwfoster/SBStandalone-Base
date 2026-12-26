@@ -1,3 +1,5 @@
+/* Memory-only byte/packet accounting for the owned TUN interface: counter
+ * sampling (sysfs or /proc/net/dev) and per-session totals and rates. */
 #ifndef SB_VPN_TRAFFIC_H
 #define SB_VPN_TRAFFIC_H
 #include <stdint.h>

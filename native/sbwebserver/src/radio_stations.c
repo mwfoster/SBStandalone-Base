@@ -44,8 +44,13 @@ static time_t detect_at;
 static int detect_value = -1;
 
 /**
- * @brief Check whether extended is mounted.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Reports whether Extended Storage is mounted at /mnt/sbdata.
+ *
+ * Looks in /proc/mounts for a UBIFS mount of ubi0:sbdata or /dev/ubi0_5. Always
+ * reports true when SB_RADIO_CONFIG_ROOT is set (tests and overrides).
+ *
+ * @return 1 when mounted or overridden, 0 otherwise or when /proc/mounts cannot
+ *         be read.
  */
 static int extended_mounted(void)
 {
@@ -60,7 +65,8 @@ static int extended_mounted(void)
 		if (sscanf(line, "%127s %255s %31s", dev, mnt, type) == 3 &&
 		    !strcmp(mnt, "/mnt/sbdata") &&
 		    (!strcmp(type, "sbubifs") || !strcmp(type, "ubifs")) &&
-		    (!strcmp(dev, "ubi0:sbdata") || !strcmp(dev, "/dev/ubi0_5"))) {
+		    (!strcmp(dev, "ubi0:sbdata") ||
+		     !strcmp(dev, "/dev/ubi0_5"))) {
 			fclose(f);
 			return 1;
 		}
@@ -69,8 +75,13 @@ static int extended_mounted(void)
 }
 
 /**
- * @brief Get the active configuration storage root.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the directory that holds the radio station configuration.
+ *
+ * Uses SB_RADIO_CONFIG_ROOT when set, /mnt/sbdata/config/radio when Extended
+ * Storage is mounted, otherwise SB_RADIO_INTERNAL_ROOT or
+ * /mnt/storage/standalonebase/radio. The directory may not exist yet.
+ *
+ * @return Pointer to an environment value or string literal; never NULL.
  */
 static const char *root(void)
 {
@@ -83,14 +94,22 @@ static const char *root(void)
 	return e && *e ? e : "/mnt/storage/standalonebase/radio";
 }
 
-/** Expose the existing storage selection to the configuration backup module. */
-const char *radio_config_root(void) { return root(); }
+/**
+ * @brief Exposes the active radio configuration directory to the backup module.
+ *
+ * @return Same as root(): the current configuration directory; never NULL.
+ */
+const char *radio_config_root(void)
+{
+	return root();
+}
 
 /**
- * @brief Build a path below the active configuration root.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @param leaf Input text for leaf.
+ * @brief Builds the path of a file below the active configuration directory.
+ *
+ * @param out Buffer that receives the path; truncated to fit.
+ * @param n Size of out in bytes.
+ * @param leaf Relative name, such as "stations.json" or "logos".
  */
 static void path(char *out, size_t n, const char *leaf)
 {
@@ -98,11 +117,12 @@ static void path(char *out, size_t n, const char *leaf)
 }
 
 /**
- * @brief Send an HTTP response with the supplied body.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param type Input text for type.
- * @param b Input text for b.
+ * @brief Sends an HTTP reply with hardened, non-cacheable headers.
+ *
+ * @param c Connection that receives the reply.
+ * @param code HTTP status code.
+ * @param type Content-Type value.
+ * @param b Body text; NULL sends an empty body.
  */
 static void
 reply(struct mg_connection *c, int code, const char *type, const char *b)
@@ -119,10 +139,14 @@ reply(struct mg_connection *c, int code, const char *type, const char *b)
 }
 
 /**
- * @brief Send a JSON error response.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param m Input text for m.
+ * @brief Sends a JSON error object {"error": message}.
+ *
+ * Escapes quotes and backslashes, drops control characters and truncates the
+ * message to fit an internal 900-byte buffer.
+ *
+ * @param c Connection that receives the reply.
+ * @param code HTTP status code.
+ * @param m Error message.
  */
 static void fail(struct mg_connection *c, int code, const char *m)
 {
@@ -140,10 +164,12 @@ static void fail(struct mg_connection *c, int code, const char *m)
 }
 
 /**
- * @brief Compare a bounded string with a null-terminated string.
- * @param a Input value for a.
- * @param b Input text for b.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Compares a Mongoose string with a C string for exact, case-sensitive
+ * equality.
+ *
+ * @param a Length-delimited string.
+ * @param b NUL-terminated string.
+ * @return 1 when equal, otherwise 0.
  */
 static int exact(struct mg_str a, const char *b)
 {
@@ -151,9 +177,10 @@ static int exact(struct mg_str a, const char *b)
 }
 
 /**
- * @brief Check whether radio is api.
- * @param u Input value for u.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether a request URI belongs to the radio API.
+ *
+ * @param u Request URI.
+ * @return 1 when u starts with "/api/radio", otherwise 0.
  */
 int radio_is_api(struct mg_str u)
 {
@@ -161,10 +188,14 @@ int radio_is_api(struct mg_str u)
 }
 
 /**
- * @brief Check whether component is safe.
- * @param s Input text for s.
- * @param max Size or count for max.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a safe single path component.
+ *
+ * Allows 1 to max characters from letters, digits, '-', '_' and '.', and
+ * rejects any ".." sequence and path separators.
+ *
+ * @param s NUL-terminated name; may be NULL.
+ * @param max Maximum allowed length.
+ * @return 1 when the name is safe, otherwise 0.
  */
 static int safe_component(const char *s, size_t max)
 {
@@ -179,9 +210,14 @@ static int safe_component(const char *s, size_t max)
 }
 
 /**
- * @brief Validate utf8.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is well-formed UTF-8 without disallowed control
+ * characters.
+ *
+ * Rejects overlong encodings, surrogates, code points above U+10FFFF and C0
+ * controls other than tab, LF and CR.
+ *
+ * @param s NUL-terminated string.
+ * @return 1 when valid, otherwise 0.
  */
 static int valid_utf8(const char *s)
 {
@@ -214,10 +250,15 @@ static int valid_utf8(const char *s)
 }
 
 /**
- * @brief Validate url.
- * @param s Input text for s.
- * @param optional Whether optional is enabled.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a non-empty http:// or https:// URL without
+ * control characters.
+ *
+ * Control characters are rejected because CR/LF would reach the player's HTTP
+ * request (SB-073). No other syntax is checked.
+ *
+ * @param s NUL-terminated URL; may be NULL.
+ * @param optional Value returned for a NULL or empty string.
+ * @return 1 when valid, optional when empty, otherwise 0.
  */
 static int valid_url(const char *s, int optional)
 {
@@ -232,27 +273,61 @@ static int valid_url(const char *s, int optional)
 	       (!strncmp(s, "https://", 8) && s[8]);
 }
 
-/* Validate OPML locations without contacting them. The Lua transport supports
- * DNS/IPv4 authorities and optional ordinary numeric ports, not local files. */
-static int valid_opml_url(const char *s) {
-    if (!valid_url(s,0) || strlen(s)>4096) return 0;
-    for (const unsigned char *p=(const unsigned char *)s;*p;p++) if (*p<=32 || *p==127 || *p=='#' || *p=='\\') return 0;
-    const char *host=s+(!strncmp(s,"https://",8) ? 8 : 7);
-    size_t len=strcspn(host,"/?");if (!len) return 0;
-    const char *colon=memchr(host,':',len);size_t hostlen=colon ? (size_t)(colon-host) : len;
-    if (!hostlen) return 0;
-    for (size_t i=0;i<hostlen;i++) if (!isalnum((unsigned char)host[i]) && host[i]!='.' && host[i]!='-' && host[i]!='_') return 0;
-    if (colon) {
-        unsigned port=0;size_t size=len-hostlen-1;if (!size || size>5) return 0;
-        for (size_t i=1;i<=size;i++) { if (!isdigit((unsigned char)colon[i])) return 0;port=port*10+(unsigned)(colon[i]-'0'); }
-        if (!port || port>65535) return 0;
-    }
-    return 1;
+/**
+ * @brief Checks that an OPML URL can be fetched by the Lua transport, without
+ * contacting it.
+ *
+ * In addition to valid_url(), requires at most 4096 characters with no spaces,
+ * fragments or backslashes, a host made of letters, digits, '.', '-' and '_',
+ * and an optional numeric port of 1-65535.
+ *
+ * @param s NUL-terminated URL.
+ * @return 1 when acceptable, otherwise 0.
+ */
+static int valid_opml_url(const char *s)
+{
+	if (!valid_url(s, 0) || strlen(s) > 4096)
+		return 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+		if (*p <= 32 || *p == 127 || *p == '#' || *p == '\\')
+			return 0;
+	const char *host = s + (!strncmp(s, "https://", 8) ? 8 : 7);
+	size_t len = strcspn(host, "/?");
+	if (!len)
+		return 0;
+	const char *colon = memchr(host, ':', len);
+	size_t hostlen = colon ? (size_t)(colon - host) : len;
+	if (!hostlen)
+		return 0;
+	for (size_t i = 0; i < hostlen; i++)
+		if (!isalnum((unsigned char)host[i]) && host[i] != '.' &&
+		    host[i] != '-' && host[i] != '_')
+			return 0;
+	if (colon) {
+		unsigned port = 0;
+		size_t size = len - hostlen - 1;
+		if (!size || size > 5)
+			return 0;
+		for (size_t i = 1; i <= size; i++) {
+			if (!isdigit((unsigned char)colon[i]))
+				return 0;
+			port = port * 10 + (unsigned)(colon[i] - '0');
+		}
+		if (!port || port > 65535)
+			return 0;
+	}
+	return 1;
 }
 
 /**
- * @brief Check whether storage is available.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Reports whether the radio configuration directory exists or can be
+ * created.
+ *
+ * Checks that the directory is a writable directory, or that its nearest
+ * existing parent is writable. Override roots count as available when they do
+ * not exist yet.
+ *
+ * @return 1 when configuration can be stored, otherwise 0.
  */
 static int storage_available(void)
 {
@@ -277,9 +352,11 @@ static int storage_available(void)
 }
 
 /**
- * @brief Handle mkdir one.
- * @param p Input text for p.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Creates one directory with mode 0700, treating an existing one as
+ * success.
+ *
+ * @param p Directory path.
+ * @return 0 on success or when it already exists, -1 on any other error.
  */
 static int mkdir_one(const char *p)
 {
@@ -287,10 +364,11 @@ static int mkdir_one(const char *p)
 }
 
 /**
- * @brief Handle prepare storage.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Creates the configuration and logos directories as needed.
+ *
+ * @param e Buffer that receives an error message on failure.
+ * @param n Size of e in bytes.
+ * @return 0 on success, -1 with e set when a directory cannot be created.
  */
 static int prepare_storage(char *e, size_t n)
 {
@@ -324,10 +402,11 @@ static int prepare_storage(char *e, size_t n)
 }
 
 /**
- * @brief Handle dir has.
- * @param base Input text for base.
- * @param name Name of the item to process.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether base contains a subdirectory called name.
+ *
+ * @param base Parent directory.
+ * @param name Entry name to look for.
+ * @return 1 when base/name exists and is a directory, otherwise 0.
  */
 static int dir_has(const char *base, const char *name)
 {
@@ -338,8 +417,15 @@ static int dir_has(const char *base, const char *name)
 }
 
 /**
- * @brief Get radio applet status.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Detects whether the Standalone Radio applet is installed, cached for
+ * five seconds.
+ *
+ * Looks for a StandaloneRadio or SBStandalone directory in the roots listed in
+ * SB_APPLET_ROOTS (separated by ':' or ';') or in the standard Jive applet
+ * directories.
+ *
+ * @return 1 when installed, 0 when not installed, -1 when no applet root exists
+ *         or memory is exhausted.
  */
 int radio_applet_status(void)
 {
@@ -388,7 +474,7 @@ int radio_applet_status(void)
 }
 
 /**
- * @brief Handle radio applet cache invalidate.
+ * @brief Forces the next radio_applet_status() call to re-detect the applet.
  */
 void radio_applet_cache_invalidate(void)
 {
@@ -396,8 +482,9 @@ void radio_applet_cache_invalidate(void)
 }
 
 /**
- * @brief Release cfg.
- * @param c Object referenced by c.
+ * @brief Frees a configuration's station array and zeroes the structure.
+ *
+ * @param c Configuration to clear; may be NULL.
  */
 static void free_cfg(Config *c)
 {
@@ -408,15 +495,19 @@ static void free_cfg(Config *c)
 }
 
 /**
- * @brief Handle field.
- * @param o Input value for o.
- * @param k Input text for k.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param required Numeric value for required.
- * @param e Mutable text buffer for e.
- * @param en Size or count for en.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Copies an optional or required JSON string member into a fixed buffer.
+ *
+ * Rejects values that do not fit or are not valid UTF-8. A missing optional
+ * member yields an empty string.
+ *
+ * @param o JSON object to read from.
+ * @param k Member name without the "$." prefix.
+ * @param out Buffer that receives the value.
+ * @param cap Size of out in bytes.
+ * @param required Nonzero when a missing member is an error.
+ * @param e Buffer that receives an error message on failure.
+ * @param en Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 static int field(struct mg_str o,
 		 const char *k,
@@ -448,12 +539,18 @@ static int field(struct mg_str o,
 }
 
 /**
- * @brief Handle obj bounds.
- * @param json Input value for json.
- * @param key Input text for key.
- * @param begin Input text for begin.
- * @param end Input text for end.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Finds the contents of the array that follows the first "key"
+ * occurrence.
+ *
+ * A simple scan, not a full parser: it locates the first quoted key text
+ * anywhere in the document (strstr(), so json.buf must be NUL-terminated), then
+ * matches brackets while skipping strings.
+ *
+ * @param json JSON document.
+ * @param key Member name to search for.
+ * @param begin Receives a pointer just after the opening '['.
+ * @param end Receives a pointer to the matching ']'.
+ * @return 0 when the array was found, -1 otherwise.
  */
 static int obj_bounds(struct mg_str json,
 		      const char *key,
@@ -490,12 +587,22 @@ static int obj_bounds(struct mg_str json,
 }
 
 /**
- * @brief Parse config.
- * @param j Input value for j.
- * @param c Object referenced by c.
- * @param e Mutable text buffer for e.
- * @param en Size or count for en.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Parses and validates a schemaVersion 1 station configuration document.
+ *
+ * Requires an integer revision and a stations array of at most 250 objects.
+ * Each station needs a safe ID without dots, a non-empty name, a valid stream
+ * URL (an OPML URL for type "opml"), a boolean enabled and an integer order;
+ * logo URL, logo file name and codec (auto, mp3, aac, ogg, flac) are checked
+ * when present. IDs and order values must be unique. type defaults to "station"
+ * and codec to "auto".
+ *
+ * @param j Document text of at most 256 KiB; must be NUL-terminated (see
+ *          obj_bounds()).
+ * @param c Receives the configuration; the caller must free it with free_cfg()
+ *          on success. Freed and zeroed on failure.
+ * @param e Buffer that receives an error message on failure.
+ * @param en Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 static int parse_config(struct mg_str j, Config *c, char *e, size_t en)
 {
@@ -596,10 +703,12 @@ static int parse_config(struct mg_str j, Config *c, char *e, size_t en)
 			  e,
 			  en) ||
 		    field(o, "codec", x->codec, sizeof x->codec, 0, e, en) ||
-            field(o,"type",x->type,sizeof x->type,0,e,en))
+		    field(o, "type", x->type, sizeof x->type, 0, e, en))
 			goto bad;
-        if (!x->type[0]) strcpy(x->type,"station");
-        if (!strcmp(x->type,"opml")) strcpy(x->codec,"auto");
+		if (!x->type[0])
+			strcpy(x->type, "station");
+		if (!strcmp(x->type, "opml"))
+			strcpy(x->codec, "auto");
 		if (!x->codec[0])
 			strcpy(x->codec, "auto");
 		if (!mg_json_get_bool(o, "$.enabled", &enabled) ||
@@ -615,8 +724,8 @@ static int parse_config(struct mg_str j, Config *c, char *e, size_t en)
 		x->order = (int)order;
 		if (!safe_component(x->id, 64) || strchr(x->id, '.') ||
 		    !x->name[0] || !valid_url(x->stream, 0) ||
-            (strcmp(x->type,"station") && strcmp(x->type,"opml")) ||
-            (!strcmp(x->type,"opml") && !valid_opml_url(x->stream)) ||
+		    (strcmp(x->type, "station") && strcmp(x->type, "opml")) ||
+		    (!strcmp(x->type, "opml") && !valid_opml_url(x->stream)) ||
 		    !valid_url(x->logo_url, 1) ||
 		    (x->logo_file[0] && !safe_component(x->logo_file, 128)) ||
 		    (strcmp(x->codec, "auto") && strcmp(x->codec, "mp3") &&
@@ -648,12 +757,15 @@ bad:
 }
 
 /**
- * @brief Read file.
- * @param z Object referenced by z.
- * @param missing Object referenced by missing.
- * @param e Mutable text buffer for e.
- * @param en Size or count for en.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Reads stations.json from the configuration directory into memory.
+ *
+ * @param z Receives the file length on success.
+ * @param missing Set to 1 when the file does not exist, otherwise 0.
+ * @param e Buffer that receives an error message on other failures.
+ * @param en Size of e in bytes.
+ * @return NUL-terminated malloc()ed contents owned by the caller, or NULL when
+ *         the file is missing, shorter than 2 bytes, larger than 256 KiB or
+ *         unreadable.
  */
 static char *read_file(size_t *z, int *missing, char *e, size_t en)
 {
@@ -696,21 +808,29 @@ static char *read_file(size_t *z, int *missing, char *e, size_t en)
 }
 
 /**
- * @brief Handle load.
- * @param c Object referenced by c.
- * @param e Mutable text buffer for e.
- * @param en Size or count for en.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Validates restored station data with the same rules as an import.
+ *
+ * @param data Station document from a configuration backup.
+ * @return 1 when the document is valid, otherwise 0.
  */
-/** Validate restored station data with the same schema and URL rules as imports. */
 int radio_validate_backup(struct mg_str data)
 {
-    Config c = {0}; char error[300];
-    int result = parse_config(data, &c, error, sizeof error);
-    free_cfg(&c);
-    return result == 0;
+	Config c = {0};
+	char error[300];
+	int result = parse_config(data, &c, error, sizeof error);
+	free_cfg(&c);
+	return result == 0;
 }
 
+/**
+ * @brief Loads the current station configuration, or an empty one when none
+ * exists.
+ *
+ * @param c Receives the configuration; free with free_cfg().
+ * @param e Buffer that receives an error message on failure.
+ * @param en Size of e in bytes.
+ * @return 0 on success, -1 on read, parse or allocation failure.
+ */
 static int load(Config *c, char *e, size_t en)
 {
 	size_t z = 0;
@@ -730,9 +850,13 @@ static int load(Config *c, char *e, size_t en)
 }
 
 /**
- * @brief Handle js.
- * @param f Open stream to process.
- * @param s Input text for s.
+ * @brief Writes a string to a stream as a quoted JSON string literal.
+ *
+ * Escapes quotes, backslashes, LF, CR and tab, and drops other control
+ * characters.
+ *
+ * @param f Output stream.
+ * @param s String to write; NULL writes "".
  */
 static void js(FILE *f, const char *s)
 {
@@ -755,9 +879,10 @@ static void js(FILE *f, const char *s)
 }
 
 /**
- * @brief Write cfg.
- * @param f Open stream to process.
- * @param c Object referenced by c.
+ * @brief Writes a configuration as indented schemaVersion 1 JSON.
+ *
+ * @param f Output stream.
+ * @param c Configuration to write.
  */
 static void write_cfg(FILE *f, const Config *c)
 {
@@ -770,7 +895,8 @@ static void write_cfg(FILE *f, const Config *c)
 		fputs(i ? ",\n    {" : "\n    {", f);
 		fputs("\n      \"id\": ", f);
 		js(f, x->id);
-        fputs(",\n      \"type\": ", f); js(f,x->type);
+		fputs(",\n      \"type\": ", f);
+		js(f, x->type);
 		fputs(",\n      \"name\": ", f);
 		js(f, x->name);
 		fputs(",\n      \"description\": ", f);
@@ -792,10 +918,12 @@ static void write_cfg(FILE *f, const Config *c)
 }
 
 /**
- * @brief Handle serialize.
- * @param c Object referenced by c.
- * @param z Object referenced by z.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Serializes a configuration to a newly allocated JSON string.
+ *
+ * @param c Configuration to serialize.
+ * @param z Receives the length in bytes.
+ * @return malloc()ed NUL-terminated JSON owned by the caller, or NULL when a
+ *         temporary file cannot be used or the output exceeds 256 KiB.
  */
 static char *serialize(const Config *c, size_t *z)
 {
@@ -827,8 +955,12 @@ static char *serialize(const Config *c, size_t *z)
 }
 
 /**
- * @brief Acquire the station-configuration lock.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Takes the exclusive station configuration lock (.stations.lock).
+ *
+ * Blocks until the flock() is granted. The configuration directory must already
+ * exist.
+ *
+ * @return Lock descriptor to pass to unlock_cfg(), or -1 on failure.
  */
 static int lock_cfg(void)
 {
@@ -847,8 +979,9 @@ static int lock_cfg(void)
 }
 
 /**
- * @brief Release the station-configuration lock.
- * @param fd Open file descriptor.
+ * @brief Releases the station configuration lock and closes its descriptor.
+ *
+ * @param fd Descriptor returned by lock_cfg().
  */
 static void unlock_cfg(int fd)
 {
@@ -859,11 +992,15 @@ static void unlock_cfg(int fd)
 }
 
 /**
- * @brief Handle persist.
- * @param c Object referenced by c.
- * @param e Mutable text buffer for e.
- * @param en Size or count for en.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Writes a configuration atomically to stations.json.
+ *
+ * Creates the directories, writes a mode 0600 temporary file, fsyncs it,
+ * renames it into place and fsyncs the directory.
+ *
+ * @param c Configuration to write.
+ * @param e Buffer that receives an error message on failure.
+ * @param en Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 static int persist(Config *c, char *e, size_t en)
 {
@@ -910,13 +1047,18 @@ static int persist(Config *c, char *e, size_t en)
 }
 
 /**
- * @brief Handle body station.
- * @param b Input value for b.
- * @param x Object referenced by x.
- * @param partial Numeric value for partial.
- * @param e Mutable text buffer for e.
- * @param en Size or count for en.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Builds a station from a create or update request body.
+ *
+ * name and streamUrl are required; enabled defaults to true and order to 0
+ * (meaning "choose one"). Validates URLs, type, logo file name and codec as
+ * parse_config() does. The ID is never taken from the body: callers set it.
+ *
+ * @param b JSON request body.
+ * @param x Receives the station; zeroed first.
+ * @param partial Nonzero for updates; currently has no effect.
+ * @param e Buffer that receives an error message on failure.
+ * @param en Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 static int
 body_station(struct mg_str b, Station *x, int partial, char *e, size_t en)
@@ -935,12 +1077,14 @@ body_station(struct mg_str b, Station *x, int partial, char *e, size_t en)
 	    field(b, "logoUrl", x->logo_url, sizeof x->logo_url, 0, e, en) ||
 	    field(b, "logoFile", x->logo_file, sizeof x->logo_file, 0, e, en) ||
 	    field(b, "codec", x->codec, sizeof x->codec, 0, e, en) ||
-        field(b,"type",x->type,sizeof x->type,0,e,en))
+	    field(b, "type", x->type, sizeof x->type, 0, e, en))
 		return -1;
 	bool enabled;
 	double order;
-	if (!x->type[0]) strcpy(x->type,"station");
-        if (!strcmp(x->type,"opml")) strcpy(x->codec,"auto");
+	if (!x->type[0])
+		strcpy(x->type, "station");
+	if (!strcmp(x->type, "opml"))
+		strcpy(x->codec, "auto");
 	if (!x->codec[0])
 		strcpy(x->codec, "auto");
 	if (!mg_json_get_bool(b, "$.enabled", &enabled))
@@ -949,8 +1093,8 @@ body_station(struct mg_str b, Station *x, int partial, char *e, size_t en)
 	if (mg_json_get_num(b, "$.order", &order) && order == (int)order)
 		x->order = (int)order;
 	if (!x->name[0] || !valid_url(x->stream, 0) ||
-            (strcmp(x->type,"station") && strcmp(x->type,"opml")) ||
-            (!strcmp(x->type,"opml") && !valid_opml_url(x->stream)) ||
+	    (strcmp(x->type, "station") && strcmp(x->type, "opml")) ||
+	    (!strcmp(x->type, "opml") && !valid_opml_url(x->stream)) ||
 	    !valid_url(x->logo_url, 1) ||
 	    (x->logo_file[0] && !safe_component(x->logo_file, 128)) ||
 	    (strcmp(x->codec, "auto") && strcmp(x->codec, "mp3") &&
@@ -965,10 +1109,11 @@ body_station(struct mg_str b, Station *x, int partial, char *e, size_t en)
 }
 
 /**
- * @brief Handle expected.
- * @param b Input value for b.
- * @param ok Object referenced by ok.
- * @return Value produced by the operation.
+ * @brief Reads the expectedRevision member used for optimistic concurrency.
+ *
+ * @param b JSON request body.
+ * @param ok Set to 1 when the member is a non-negative integer, otherwise 0.
+ * @return The revision; meaningful only when *ok is 1.
  */
 static unsigned expected(struct mg_str b, int *ok)
 {
@@ -979,11 +1124,16 @@ static unsigned expected(struct mg_str b, int *ok)
 }
 
 /**
- * @brief Handle slug.
- * @param name Name of the item to process.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @param c Object referenced by c.
+ * @brief Derives a unique station ID from its name.
+ *
+ * Lowercases letters and digits and turns runs of other characters into single
+ * hyphens; an empty result becomes "station". When the ID is taken it appends
+ * -2, -3, ... to the first 50 characters until it is unique.
+ *
+ * @param name Station name.
+ * @param out Buffer that receives the ID.
+ * @param n Size of out in bytes.
+ * @param c Configuration whose IDs must be avoided.
  */
 static void slug(const char *name, char *out, size_t n, const Config *c)
 {
@@ -1020,9 +1170,12 @@ static void slug(const char *name, char *out, size_t n, const Config *c)
 }
 
 /**
- * @brief Send cfg.
- * @param c Mongoose connection handling the request.
- * @param cfg Object referenced by cfg.
+ * @brief Sends the configuration as JSON with a storageAvailable flag.
+ *
+ * The flag is added both to the body and as an X-Storage-Available header.
+ *
+ * @param c Connection that receives the reply.
+ * @param cfg Configuration to send.
  */
 static void send_cfg(struct mg_connection *c, const Config *cfg)
 {
@@ -1053,10 +1206,11 @@ static void send_cfg(struct mg_connection *c, const Config *cfg)
 }
 
 /**
- * @brief Find station.
- * @param c Object referenced by c.
- * @param id Identifier of the requested item.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Finds a station by ID.
+ *
+ * @param c Configuration to search.
+ * @param id Station ID.
+ * @return Index of the station, or -1 when not found.
  */
 static int find_station(Config *c, const char *id)
 {
@@ -1067,11 +1221,17 @@ static int find_station(Config *c, const char *id)
 }
 
 /**
- * @brief Save checked.
- * @param c Mongoose connection handling the request.
- * @param cfg Object referenced by cfg.
- * @param want Numeric value for want.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Saves a modified configuration when the client's revision still
+ * matches.
+ *
+ * Increments the revision, persists the configuration and replies with it.
+ * Replies 409 when the revision changed or 507 when saving fails (the revision
+ * is restored).
+ *
+ * @param c Connection that receives the reply.
+ * @param cfg Modified configuration loaded under the lock.
+ * @param want Revision the client based its change on.
+ * @return 0 when saved, -1 when an error reply was sent.
  */
 static int save_checked(struct mg_connection *c, Config *cfg, unsigned want)
 {
@@ -1091,9 +1251,11 @@ static int save_checked(struct mg_connection *c, Config *cfg, unsigned want)
 }
 
 /**
- * @brief Handle csvq.
- * @param f Open stream to process.
- * @param s Input text for s.
+ * @brief Writes a CSV field, quoting it when it contains quotes, commas or
+ * newlines.
+ *
+ * @param f Output stream.
+ * @param s Field text.
  */
 static void csvq(FILE *f, const char *s)
 {
@@ -1110,9 +1272,10 @@ static void csvq(FILE *f, const char *s)
 }
 
 /**
- * @brief Handle export csv.
- * @param c Mongoose connection handling the request.
- * @param cfg Object referenced by cfg.
+ * @brief Sends the stations as a downloadable stations.csv attachment.
+ *
+ * @param c Connection that receives the reply.
+ * @param cfg Configuration to export.
  */
 static void export_csv(struct mg_connection *c, Config *cfg)
 {
@@ -1140,7 +1303,11 @@ static void export_csv(struct mg_connection *c, Config *cfg)
 				fputc(',', f);
 			csvq(f, v[k]);
 		}
-		fprintf(f, ",%s,%d,%s\n", x->enabled ? "true" : "false", x->order,x->type);
+		fprintf(f,
+			",%s,%d,%s\n",
+			x->enabled ? "true" : "false",
+			x->order,
+			x->type);
 	}
 	fflush(f);
 	fseek(f, 0, SEEK_END);
@@ -1166,11 +1333,15 @@ static void export_csv(struct mg_connection *c, Config *cfg)
 }
 
 /**
- * @brief Handle image type.
- * @param b Input text for b.
- * @param n Capacity or item count associated with the operation.
- * @param ext Input text for ext.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Identifies an uploaded logo as PNG, WebP or JPEG from its bytes.
+ *
+ * PNG requires an IHDR with dimensions of 1-4096 pixels; WebP requires a
+ * RIFF/WEBP header; JPEG requires SOI and EOI markers at the ends.
+ *
+ * @param b Image bytes.
+ * @param n Length of b in bytes.
+ * @param ext Receives "png", "webp" or "jpg" on success.
+ * @return 1 when the type was recognized, otherwise 0.
  */
 static int image_type(const unsigned char *b, size_t n, const char **ext)
 {
@@ -1198,9 +1369,14 @@ static int image_type(const unsigned char *b, size_t n, const char **ext)
 }
 
 /**
- * @brief Handle upload logo.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
+ * @brief Stores a logo uploaded as the multipart field "logo".
+ *
+ * Accepts 4 bytes to 1 MiB of PNG, JPEG or WebP and stores it atomically as
+ * logos/logo-<random 64-bit hex>.<ext> with mode 0600. Replies 201 with the
+ * logo file name and URL, or with a JSON error.
+ *
+ * @param c Connection that receives the reply.
+ * @param m Multipart request.
  */
 static void upload_logo(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -1248,12 +1424,13 @@ static void upload_logo(struct mg_connection *c, struct mg_http_message *m)
 	snprintf(final, sizeof final, "%s/logo-%s.%s", dir, id, ext);
 	snprintf(tmp, sizeof tmp, "%s.tmp.%ld", final, (long)getpid());
 	FILE *f = fopen(tmp, "wb");
-	int bad = !f || fwrite(part.body.buf, 1, part.body.len, f) != part.body.len ||
+	int bad = !f ||
+		  fwrite(part.body.buf, 1, part.body.len, f) != part.body.len ||
 		  fflush(f)
 #ifndef _WIN32
 		  || fsync(fileno(f))
 #endif
-		  ;
+		;
 	/* Close exactly once on every path (SB-045). */
 	if (f && fclose(f))
 		bad = 1;
@@ -1275,10 +1452,11 @@ static void upload_logo(struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Serve logo.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param name Name of the item to process.
+ * @brief Serves a stored logo file by name.
+ *
+ * @param c Connection that receives the file or an error.
+ * @param m Request, used for conditional and range handling.
+ * @param name Logo file name; must pass safe_component().
  */
 static void
 serve_logo(struct mg_connection *c, struct mg_http_message *m, const char *name)
@@ -1300,9 +1478,15 @@ serve_logo(struct mg_connection *c, struct mg_http_message *m, const char *name)
 }
 
 /**
- * @brief Handle import config.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
+ * @brief Imports a station configuration, replacing or merging the current one.
+ *
+ * Requires expectedRevision and a valid config document. With mode "merge"
+ * stations with matching IDs are replaced and new ones appended (up to the
+ * limit); otherwise the whole list is replaced. Runs under the configuration
+ * lock and replies with the saved configuration or an error.
+ *
+ * @param c Connection that receives the reply.
+ * @param m Request with a JSON body.
  */
 static void import_config(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -1382,10 +1566,17 @@ done:
 }
 
 /**
- * @brief Handle radio handle.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Handles an authenticated /api/radio request.
+ *
+ * Requires the Standalone Radio applet (404 or 503 otherwise) and bodies of at
+ * most 256 KiB except logo uploads. Supports logo GET, DELETE and POST, import,
+ * stations GET, export (JSON or CSV), station POST, PUT and DELETE, and
+ * reorder. Stream testing always returns 501. Every change requires
+ * expectedRevision and runs under the configuration lock.
+ *
+ * @param c Connection that receives the reply.
+ * @param m Parsed HTTP request.
+ * @return Always 1: a reply is sent for every request.
  */
 int radio_handle(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -1523,7 +1714,9 @@ int radio_handle(struct mg_connection *c, struct mg_http_message *m)
 		goto done;
 	}
 	if (m->uri.len > 20 &&
-	    !memcmp(m->uri.buf, "/api/radio/stations/", 20) &&!(exact(m->uri,"/api/radio/stations/reorder") && exact(m->method,"POST"))) {
+	    !memcmp(m->uri.buf, "/api/radio/stations/", 20) &&
+	    !(exact(m->uri, "/api/radio/stations/reorder") &&
+	      exact(m->method, "POST"))) {
 		size_t n = m->uri.len - 20;
 		if (n >= sizeof id)
 			n = sizeof id - 1;

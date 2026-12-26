@@ -1,3 +1,6 @@
+/* Bounded non-blocking per-connection output queue, optionally scoped to a
+ * controller connection, owner generation and stream epoch. */
+
 #ifndef SB_OUTPUT_QUEUE_H
 #define SB_OUTPUT_QUEUE_H
 #include <stddef.h>

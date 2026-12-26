@@ -11,11 +11,28 @@
 #include <string.h>
 #include <sys/utsname.h>
 
+/**
+ * @brief Adds two counters, saturating at UINT64_MAX instead of wrapping.
+ *
+ * @param a First addend.
+ * @param b Second addend.
+ * @return a + b, or UINT64_MAX on overflow.
+ */
 static uint64_t add(uint64_t a, uint64_t b)
 {
 	return UINT64_MAX - a < b ? UINT64_MAX : a + b;
 }
 
+/**
+ * @brief Parses one unsigned decimal counter as found in sysfs or procfs.
+ *
+ * Leading blanks and trailing whitespace (including a newline) are allowed;
+ * signs and any other trailing text are rejected.
+ *
+ * @param s     Text to parse; NULL is rejected.
+ * @param value Receives the counter; untouched on failure.
+ * @return 0 on success, -1 on malformed input or overflow.
+ */
 int vpn_traffic_counter(const char *s, uint64_t *value)
 {
 	if (!s || !value)
@@ -37,6 +54,13 @@ int vpn_traffic_counter(const char *s, uint64_t *value)
 	return 0;
 }
 
+/**
+ * @brief Checks that an interface name is safe to use in a sysfs path.
+ *
+ * @param name Interface name; NULL is rejected.
+ * @return 1 when name is 1-15 characters of [A-Za-z0-9_.-] and not "." or
+ *         "..", otherwise 0.
+ */
 static int valid_interface(const char *name)
 {
 	return name && *name && strlen(name) < 16 &&
@@ -46,6 +70,18 @@ static int valid_interface(const char *name)
 	       strcmp(name, ".") && strcmp(name, "..");
 }
 
+/**
+ * @brief Extracts one interface's counters from /proc/net/dev text.
+ *
+ * The matching line must contain exactly 16 numeric fields; receive bytes
+ * and packets are fields 0 and 1, transmit bytes and packets fields 8 and 9.
+ *
+ * @param text NUL-terminated contents of /proc/net/dev.
+ * @param name Interface to look up; must pass valid_interface().
+ * @param out  Receives the counters with source set to 2 (procfs); the
+ *             index field is zeroed. Untouched on failure.
+ * @return 0 when the interface line was found and parsed, -1 otherwise.
+ */
 int vpn_traffic_proc(const char *text, const char *name, VpnTrafficSample *out)
 {
 	if (!text || !out || !valid_interface(name))
@@ -95,6 +131,15 @@ int vpn_traffic_proc(const char *text, const char *name, VpnTrafficSample *out)
 	return -1;
 }
 
+/**
+ * @brief Reads one counter from /sys/class/net/NAME/statistics/FIELD.
+ *
+ * @param name  Interface name, already validated.
+ * @param field Statistics file name, such as "rx_bytes".
+ * @param out   Receives the counter value.
+ * @return 0 on success, -1 when the file cannot be read completely or does
+ *         not hold a valid counter.
+ */
 static int read_counter(const char *name, const char *field, uint64_t *out)
 {
 	char path[128], buffer[64];
@@ -113,6 +158,21 @@ static int read_counter(const char *name, const char *field, uint64_t *out)
 	return failed ? -1 : vpn_traffic_counter(buffer, out);
 }
 
+/**
+ * @brief Samples the byte and packet counters of a network interface.
+ *
+ * Tries sysfs first and falls back to /proc/net/dev unless a source is
+ * pinned. The interface index is read before and after sampling, and the
+ * sample is discarded if the interface disappeared or was recreated in
+ * between.
+ *
+ * @param name   Interface name; must pass valid_interface().
+ * @param source 1 to use only sysfs, 2 to use only procfs, any other value
+ *               to try sysfs and then procfs.
+ * @param out    Receives the sample, including the interface index and the
+ *               source used. Untouched on failure.
+ * @return 0 on success, -1 on failure.
+ */
 int vpn_traffic_read(const char *name, int source, VpnTrafficSample *out)
 {
 	if (!valid_interface(name))
@@ -150,6 +210,16 @@ int vpn_traffic_read(const char *name, int source, VpnTrafficSample *out)
 	return 0;
 }
 
+/**
+ * @brief Reports the width of the kernel's interface counters.
+ *
+ * The measured 2.6.26 kernel exports net_device_stats unsigned longs, so
+ * its counters wrap at the native word size. Modern Linux's sysfs/proc
+ * implementation exports 64-bit link stats.
+ *
+ * @return 32 on a 32-bit 2.6.26 kernel (the bit width of unsigned long),
+ *         otherwise 64.
+ */
 int vpn_traffic_bits(void)
 {
 	struct utsname u;
@@ -161,6 +231,18 @@ int vpn_traffic_bits(void)
 	return 64;
 }
 
+/**
+ * @brief Starts a new accounting session, discarding all previous totals.
+ *
+ * The session number is incremented and every other field is reset; the
+ * session is not running until vpn_traffic_attach() is called.
+ *
+ * @param t       Accounting state to reset.
+ * @param profile Profile identifier, truncated to 32 characters.
+ * @param reason  Why the interval started, truncated to 23 characters.
+ * @param now     Monotonic start time in milliseconds.
+ * @param wall    Wall-clock start time in seconds since the epoch.
+ */
 void vpn_traffic_begin(VpnTraffic *t,
 		       const char *profile,
 		       const char *reason,
@@ -176,6 +258,16 @@ void vpn_traffic_begin(VpnTraffic *t,
 	snprintf(t->reason, sizeof t->reason, "%s", reason);
 }
 
+/**
+ * @brief Binds the running session to a newly created tunnel interface.
+ *
+ * Totals are kept; the previous sample, pinned counter source and rate
+ * state are cleared so the next sample starts a fresh baseline.
+ *
+ * @param t    Accounting state to update.
+ * @param name Tunnel interface name, truncated to 15 characters.
+ * @param bits Counter width from vpn_traffic_bits(), used to detect wraps.
+ */
 void vpn_traffic_attach(VpnTraffic *t, const char *name, int bits)
 {
 	snprintf(t->interface, sizeof t->interface, "%s", name);
@@ -189,6 +281,13 @@ void vpn_traffic_attach(VpnTraffic *t, const char *name, int bits)
 	t->rate_ready = 0;
 }
 
+/**
+ * @brief Stops collecting samples while keeping the session totals.
+ *
+ * @param t         Accounting state to update.
+ * @param completed Non-zero when the session ended normally and its totals
+ *                  are final.
+ */
 void vpn_traffic_pause(VpnTraffic *t, int completed)
 {
 	t->running = 0;
@@ -199,6 +298,14 @@ void vpn_traffic_pause(VpnTraffic *t, int completed)
 	t->rx_rate = t->tx_rate = 0;
 }
 
+/**
+ * @brief Records that the latest counter sample could not be taken.
+ *
+ * Marks the data unavailable and clears the current rates and the rate
+ * baseline; totals are kept.
+ *
+ * @param t Accounting state to update.
+ */
 void vpn_traffic_missing(VpnTraffic *t)
 {
 	t->sample_failed = 1;
@@ -207,6 +314,24 @@ void vpn_traffic_missing(VpnTraffic *t)
 	t->rate_ready = 0;
 }
 
+/**
+ * @brief Computes the increase of a counter between two samples.
+ *
+ * A small boundary crossing is a wrap; other decreases are resets. A
+ * decrease counts as a wrap only when the old value was within 64 MiB of
+ * the counter's maximum (for the given width) and the new value is below
+ * 64 MiB.
+ *
+ * @param current Counter value in the new sample.
+ * @param old     Counter value in the previous sample.
+ * @param bits    Counter width in bits (32 or 64).
+ * @param reset   Set to 1 when the decrease is treated as a counter reset;
+ *                otherwise left unchanged.
+ * @param wrap    Set to 1 when the decrease is treated as a wrap; otherwise
+ *                left unchanged.
+ * @return Increase since the previous sample; after a reset, current
+ *         itself.
+ */
 static uint64_t
 delta(uint64_t current, uint64_t old, int bits, int *reset, int *wrap)
 {
@@ -227,6 +352,16 @@ delta(uint64_t current, uint64_t old, int bits, int *reset, int *wrap)
 	return current;
 }
 
+/**
+ * @brief Converts a byte count over an interval into bytes per second.
+ *
+ * Splits the division to avoid overflowing the intermediate product.
+ *
+ * @param bytes   Bytes transferred in the interval.
+ * @param elapsed Interval length in milliseconds.
+ * @return Bytes per second, 0 when elapsed is 0 or too large, or
+ *         UINT64_MAX when the result would overflow.
+ */
 static uint64_t rate(uint64_t bytes, uint64_t elapsed)
 {
 	if (!elapsed || elapsed > UINT64_MAX / 1000)
@@ -236,6 +371,22 @@ static uint64_t rate(uint64_t bytes, uint64_t elapsed)
 	return bytes / elapsed * 1000 + (bytes % elapsed) * 1000 / elapsed;
 }
 
+/**
+ * @brief Folds a new counter sample into the session totals and rates.
+ *
+ * Ignored while the session is not running. A sample from a different
+ * source than the pinned one is treated as missing. The first sample after
+ * attach, or one from a recreated interface (different index), is added in
+ * full and counts as a reset when a previous sample existed. Counter
+ * decreases are classified as wraps or resets by delta(). Rates are
+ * recomputed at most every 500 ms and are zeroed when either direction
+ * exceeds 1 GiB/s, which indicates an anomalous reset rather than traffic.
+ *
+ * @param t    Accounting state to update.
+ * @param s    New sample from vpn_traffic_read().
+ * @param now  Monotonic sample time in milliseconds.
+ * @param wall Wall-clock sample time in seconds since the epoch.
+ */
 void vpn_traffic_update(VpnTraffic *t,
 			const VpnTrafficSample *s,
 			uint64_t now,
@@ -315,6 +466,19 @@ void vpn_traffic_update(VpnTraffic *t,
 	t->has_sample = t->have_previous = 1;
 }
 
+/**
+ * @brief Formats the accounting state as a JSON object for the API.
+ *
+ * Data is reported as available when a successful sample exists and, for a
+ * running session, is at most 6 seconds old. Rates are reported as 0 unless
+ * the data is available and the session is running.
+ *
+ * @param t   Accounting state to report.
+ * @param now Current monotonic time in milliseconds, used for the sample
+ *            age.
+ * @return JSON text allocated by mg_mprintf() that the caller must free(),
+ *         or NULL on allocation failure.
+ */
 char *vpn_traffic_json(const VpnTraffic *t, uint64_t now)
 {
 	uint64_t age = t->has_sample && now >= t->sampled_ms

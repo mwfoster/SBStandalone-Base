@@ -5,6 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @brief Verifies sb_run_dir() defaults and the SB_RUN_DIR override.
+ *
+ * Checks that an unset or empty SB_RUN_DIR yields /tmp/standalonebase and that
+ * a non-empty value (such as /dev/shm/standalonebase) is returned verbatim.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	unsetenv("SB_RUN_DIR");

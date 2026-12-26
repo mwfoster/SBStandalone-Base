@@ -42,6 +42,28 @@ struct np_manager {
 	uint32_t sequence;
 };
 
+/**
+ * @brief Publishes or withdraws the native "My Music" player as the current
+ *        Now Playing source.
+ *
+ * Trusted native projection only: the caller must already hold confirmed
+ * physical Music ownership, and this function cannot acquire or release a
+ * decoder. When owned is set, the whole status is copied from status, the
+ * source is forced to "standalone_music", the session id is cleared (no
+ * external lease) and the position clock is zeroed so positions are STAT
+ * observations rather than extrapolated. A fresh activation takes a new
+ * generation and discards queued commands; metadata and playback revisions
+ * are bumped only when the respective data changed. When owned is zero, an
+ * active "standalone_music" source is marked inactive and stopped.
+ *
+ * @param m      Now Playing manager; may be NULL (returns 0).
+ * @param status New snapshot to publish when owned is nonzero; ignored and
+ *               may be NULL when owned is zero. Not modified.
+ * @param owned  Nonzero when the native player currently owns playback.
+ * @return 1 when the state was published or withdrawn; 0 when m is NULL,
+ *         status is NULL while owned, the generation counter is exhausted,
+ *         or (when withdrawing) native music was not the active source.
+ */
 int np_native_music(np_manager *m, const np_status *status, int owned)
 {
 	if (!m)
@@ -91,8 +113,9 @@ static int
 public_metadata_json(const np_status *s, char *out, size_t cap, int length);
 
 /**
- * @brief Handle np monotonic ms.
- * @return Value produced by the operation.
+ * @brief Returns the CLOCK_MONOTONIC time in milliseconds.
+ * @return Milliseconds since an arbitrary fixed point, or 0 when
+ *         clock_gettime() fails.
  */
 uint64_t np_monotonic_ms(void)
 {
@@ -103,8 +126,12 @@ uint64_t np_monotonic_ms(void)
 }
 
 /**
- * @brief Get reset status.
- * @param m Object referenced by m.
+ * @brief Clears the current status to an inactive, stopped snapshot.
+ *
+ * Preserves the last generation number so later claims stay monotonic, and
+ * empties the command queue.
+ *
+ * @param m Now Playing manager; must not be NULL.
  */
 static void reset_status(np_manager *m)
 {
@@ -116,10 +143,16 @@ static void reset_status(np_manager *m)
 }
 
 /**
- * @brief Handle np create.
- * @param lease_seconds Numeric value for lease seconds.
- * @param command_limit Numeric value for command limit.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Allocates a Now Playing manager with default player settings.
+ *
+ * The player starts powered on at volume 50 with no active source.
+ *
+ * @param lease_seconds Seconds an external owner may go without an update or
+ *                      heartbeat before np_expire() drops it; 0 selects 120.
+ * @param command_limit Maximum number of queued commands; 0 or values above
+ *                      NP_COMMANDS_MAX select NP_COMMANDS_MAX.
+ * @return Newly allocated manager to be freed with np_destroy(), or NULL
+ *         when allocation fails.
  */
 np_manager *np_create(unsigned lease_seconds, unsigned command_limit)
 {
@@ -127,30 +160,90 @@ np_manager *np_create(unsigned lease_seconds, unsigned command_limit)
 	if (!m)
 		return NULL;
 	m->lease_seconds = lease_seconds ? lease_seconds : 120;
-	m->power=1;m->volume=50;
+	m->power = 1;
+	m->volume = 50;
 	m->command_limit = command_limit && command_limit <= NP_COMMANDS_MAX
 				   ? command_limit
 				   : NP_COMMANDS_MAX;
 	return m;
 }
 
-int np_player_power(np_manager *m){return m->power;}
-int np_player_volume(np_manager *m){return m->volume;}
-uint32_t np_player_sequence(np_manager *m){return m->sequence;}
-int np_set_player_power(np_manager *m,int on,uint32_t sequence)
+/**
+ * @brief Returns the emulated player's power state.
+ * @param m Now Playing manager; must not be NULL.
+ * @return 1 when powered on, 0 when off.
+ */
+int np_player_power(np_manager *m)
 {
- if((on!=0&&on!=1)||(sequence&&sequence<m->sequence))return 0;
- m->power=on;if(sequence)m->sequence=sequence;return 1;
-}
-int np_set_player_volume(np_manager *m,int volume,uint32_t sequence)
-{
- if(volume < -100||volume>100||(sequence&&sequence<m->sequence))return 0;
- m->volume=volume;if(sequence)m->sequence=sequence;return 1;
+	return m->power;
 }
 
 /**
- * @brief Handle np destroy.
- * @param m Object referenced by m.
+ * @brief Returns the emulated player's mixer volume.
+ * @param m Now Playing manager; must not be NULL.
+ * @return Volume in the range -100..100 (negative values mean muted).
+ */
+int np_player_volume(np_manager *m)
+{
+	return m->volume;
+}
+
+/**
+ * @brief Returns the last accepted player-control sequence number.
+ * @param m Now Playing manager; must not be NULL.
+ * @return Sequence number reported to clients as seq_no; 0 if none seen.
+ */
+uint32_t np_player_sequence(np_manager *m)
+{
+	return m->sequence;
+}
+
+/**
+ * @brief Sets the emulated player's power state.
+ *
+ * Requests carrying a sequence number older than the last accepted one are
+ * rejected so out-of-order client updates cannot roll the state back.
+ *
+ * @param m        Now Playing manager; must not be NULL.
+ * @param on       New power state; only 0 or 1 is accepted.
+ * @param sequence Client sequence number, or 0 to apply without ordering.
+ * @return 1 when applied; 0 when on is not 0/1 or sequence is stale.
+ */
+int np_set_player_power(np_manager *m, int on, uint32_t sequence)
+{
+	if ((on != 0 && on != 1) || (sequence && sequence < m->sequence))
+		return 0;
+	m->power = on;
+	if (sequence)
+		m->sequence = sequence;
+	return 1;
+}
+
+/**
+ * @brief Sets the emulated player's mixer volume.
+ *
+ * Requests carrying a sequence number older than the last accepted one are
+ * rejected so out-of-order client updates cannot roll the state back.
+ *
+ * @param m        Now Playing manager; must not be NULL.
+ * @param volume   New volume, -100..100 (negative means muted).
+ * @param sequence Client sequence number, or 0 to apply without ordering.
+ * @return 1 when applied; 0 when volume is out of range or sequence is stale.
+ */
+int np_set_player_volume(np_manager *m, int volume, uint32_t sequence)
+{
+	if (volume < -100 || volume > 100 ||
+	    (sequence && sequence < m->sequence))
+		return 0;
+	m->volume = volume;
+	if (sequence)
+		m->sequence = sequence;
+	return 1;
+}
+
+/**
+ * @brief Frees a manager created by np_create().
+ * @param m Manager to free; NULL is allowed.
  */
 void np_destroy(np_manager *m)
 {
@@ -158,9 +251,10 @@ void np_destroy(np_manager *m)
 }
 
 /**
- * @brief Handle np current.
- * @param m Object referenced by m.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the manager's current status snapshot.
+ * @param m Now Playing manager; may be NULL.
+ * @return Pointer into the manager, valid until the next mutating call or
+ *         np_destroy(); NULL when m is NULL.
  */
 const np_status *np_current(np_manager *m)
 {
@@ -168,9 +262,14 @@ const np_status *np_current(np_manager *m)
 }
 
 /**
- * @brief Handle np position.
- * @param m Object referenced by m.
- * @return Value produced by the operation.
+ * @brief Returns the current playback position, extrapolated while playing.
+ *
+ * While playing with a running position clock, the time elapsed since the
+ * last reported position is added. The result is clamped to the duration
+ * when the duration is known.
+ *
+ * @param m Now Playing manager; may be NULL.
+ * @return Position in milliseconds; 0 when m is NULL.
  */
 uint64_t np_position(np_manager *m)
 {
@@ -186,9 +285,14 @@ uint64_t np_position(np_manager *m)
 }
 
 /**
- * @brief Handle np expire.
- * @param m Object referenced by m.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Drops the active source when its lease has run out.
+ *
+ * A source expires when no update or heartbeat arrived for longer than the
+ * lease configured in np_create(). The status is then reset.
+ *
+ * @param m Now Playing manager; may be NULL.
+ * @return 1 when the source was expired and reset; 0 otherwise (NULL
+ *         manager, no active source, or lease still valid).
  */
 int np_expire(np_manager *m)
 {
@@ -202,9 +306,14 @@ int np_expire(np_manager *m)
 }
 
 /**
- * @brief Handle alloc token.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Generates a random session token from /dev/urandom.
+ *
+ * Writes 48 lowercase hex characters plus a NUL terminator. The descriptor
+ * is closed on every path.
+ *
+ * @param out Buffer of NP_TOKEN_MAX bytes (must hold at least 49) that
+ *            receives the token; contents are undefined on failure.
+ * @return 1 on success; 0 when /dev/urandom cannot be opened or read.
  */
 static int alloc_token(char out[NP_TOKEN_MAX])
 {
@@ -223,12 +332,20 @@ static int alloc_token(char out[NP_TOKEN_MAX])
 }
 
 /**
- * @brief Parse json.
- * @param js Input text for js.
- * @param len Length of the supplied data.
- * @param t Object referenced by t.
- * @param cap Numeric value for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tokenizes a JSON document into a flat, jsmn-style token array.
+ *
+ * A minimal, non-validating tokenizer: ':' and ',' are skipped, primitives
+ * are not checked for validity, and string escapes are only skipped (decode
+ * them with string_value()). Each token records its byte range in js and
+ * the index of its parent container. Raw control characters in strings,
+ * mismatched brackets and unterminated containers are rejected.
+ *
+ * @param js  JSON text; need not be NUL-terminated.
+ * @param len Number of bytes of js to scan.
+ * @param t   Token array filled by the parser.
+ * @param cap Number of entries available in t.
+ * @return Number of tokens produced when the top-level value is an object;
+ *         -1 on malformed input, token exhaustion, or a non-object root.
  */
 static int parse_json(const char *js, size_t len, jtok *t, unsigned cap)
 {
@@ -316,11 +433,15 @@ static int parse_json(const char *js, size_t len, jtok *t, unsigned cap)
 }
 
 /**
- * @brief Handle eq.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param s Input text for s.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tests whether a string token equals a C string byte for byte.
+ *
+ * Compares the raw (undecoded) token bytes, so escaped keys never match.
+ *
+ * @param j JSON text the token refers to.
+ * @param t Token to compare.
+ * @param s NUL-terminated string to compare against.
+ * @return Nonzero when t is a string token with exactly the bytes of s;
+ *         0 otherwise.
  */
 static int eq(const char *j, const jtok *t, const char *s)
 {
@@ -330,11 +451,12 @@ static int eq(const char *j, const jtok *t, const char *s)
 }
 
 /**
- * @brief Handle subtree.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @param i Numeric value for i.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Returns the index of the first token after a token's subtree.
+ * @param t Token array from parse_json().
+ * @param n Number of valid tokens in t.
+ * @param i Index of the token whose subtree is skipped.
+ * @return Index of the next sibling-or-later token; n when the subtree runs
+ *         to the end of the array.
  */
 static int subtree(jtok *t, int n, int i)
 {
@@ -346,13 +468,18 @@ static int subtree(jtok *t, int n, int i)
 }
 
 /**
- * @brief Handle member.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @param obj Numeric value for obj.
- * @param key Input text for key.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Looks up the value token of a key in a JSON object.
+ *
+ * Only direct members are searched; nested objects are skipped. Keys are
+ * compared with eq(), i.e. on raw bytes.
+ *
+ * @param j   JSON text the tokens refer to.
+ * @param t   Token array from parse_json().
+ * @param n   Number of valid tokens in t.
+ * @param obj Index of the object token; negative values are allowed.
+ * @param key NUL-terminated key to find.
+ * @return Index of the value token; -1 when obj is negative or not an
+ *         object, or the key is absent.
  */
 static int member(const char *j, jtok *t, int n, int obj, const char *key)
 {
@@ -371,9 +498,10 @@ static int member(const char *j, jtok *t, int n, int obj, const char *key)
 }
 
 /**
- * @brief Handle hex4.
- * @param s Input text for s.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Parses exactly four hexadecimal digits.
+ * @param s Pointer to at least four readable characters.
+ * @return Value 0..0xffff; -1 when any of the four characters is not a hex
+ *         digit.
  */
 static int hex4(const char *s)
 {
@@ -394,12 +522,17 @@ static int hex4(const char *s)
 }
 
 /**
- * @brief Handle put utf8.
- * @param o Mutable text buffer for o.
- * @param cap Size or count for cap.
- * @param n Capacity or item count associated with the operation.
- * @param v Numeric value for v.
- * @return Number of bytes or items produced by the operation.
+ * @brief Appends a Unicode code point to a buffer as UTF-8.
+ *
+ * Surrogate code points (U+D800..U+DFFF) and values above U+10FFFF are
+ * dropped. If the encoded sequence plus a terminator byte does not fit, the
+ * code point is silently dropped. No NUL terminator is written.
+ *
+ * @param o   Output buffer.
+ * @param cap Total size of o in bytes.
+ * @param n   Current write offset in o.
+ * @param v   Code point to encode.
+ * @return New write offset (unchanged when nothing was written).
  */
 static size_t put_utf8(char *o, size_t cap, size_t n, unsigned v)
 {
@@ -429,12 +562,18 @@ static size_t put_utf8(char *o, size_t cap, size_t n, unsigned v)
 }
 
 /**
- * @brief Handle string value.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param o Mutable text buffer for o.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Decodes a JSON string token into a NUL-terminated UTF-8 buffer.
+ *
+ * Handles the standard escapes including \u sequences and surrogate pairs.
+ * Embedded NULs (\u0000 or raw), lone surrogates, unknown escapes and
+ * truncated escapes are rejected rather than passed through.
+ *
+ * @param j   JSON text the token refers to.
+ * @param t   Token to decode; NULL or a non-string token fails.
+ * @param o   Output buffer; contents are undefined on failure.
+ * @param cap Size of o in bytes, including the terminator.
+ * @return 1 on success; 0 when the token is not a valid string or the
+ *         decoded value does not fit in cap bytes.
  */
 static int string_value(const char *j, const jtok *t, char *o, size_t cap)
 {
@@ -455,15 +594,21 @@ static int string_value(const char *j, const jtok *t, char *o, size_t cap)
 					return 0;
 				if (v >= 0xd800 && v <= 0xdbff) {
 					int low;
-					if (i + 10 >= t->end || j[i+5] != '\\' || j[i+6] != 'u' ||
-					    (low = hex4(j+i+7)) < 0xdc00 || low > 0xdfff) return 0;
-					v = 0x10000 + ((v-0xd800)<<10) + low-0xdc00;
+					if (i + 10 >= t->end ||
+					    j[i + 5] != '\\' ||
+					    j[i + 6] != 'u' ||
+					    (low = hex4(j + i + 7)) < 0xdc00 ||
+					    low > 0xdfff)
+						return 0;
+					v = 0x10000 + ((v - 0xd800) << 10) +
+					    low - 0xdc00;
 					i += 6;
 				}
 				if (!v || (v >= 0xd800 && v <= 0xdfff) ||
-				    n + (v < 0x80    ? 1u
-					 : v < 0x800 ? 2u
-						     : v < 0x10000 ? 3u : 4u) >=
+				    n + (v < 0x80      ? 1u
+					 : v < 0x800   ? 2u
+					 : v < 0x10000 ? 3u
+						       : 4u) >=
 					    cap)
 					return 0;
 				n = put_utf8(o, cap, n, (unsigned)v);
@@ -492,32 +637,128 @@ static int string_value(const char *j, const jtok *t, char *o, size_t cap)
 }
 
 /**
- * @brief Handle boolean.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param d Object referenced by d.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Extracts a field from the first object of a JSON "items" array.
+ *
+ * Equivalent to np_json_item_field() with index 0.
+ *
+ * @param json     JSON text; need not be NUL-terminated.
+ * @param len      Length of json in bytes.
+ * @param key      Field name to read from items[0].
+ * @param out      Buffer receiving the decoded string or raw primitive text.
+ * @param capacity Size of out in bytes.
+ * @return 1 when the field was found and copied; 0 otherwise.
  */
-int np_json_first_item_field(const char *json,size_t len,const char *key,char *out,size_t capacity)
+int np_json_first_item_field(const char *json,
+			     size_t len,
+			     const char *key,
+			     char *out,
+			     size_t capacity)
 {
- return np_json_item_field(json,len,0,key,out,capacity);
+	return np_json_item_field(json, len, 0, key, out, capacity);
 }
-static int projection_field(const char *json,size_t len,unsigned index,int root,const char *key,char *out,size_t capacity)
+
+/**
+ * @brief Extracts one scalar field from a provider metadata projection.
+ *
+ * Parses json with up to 2048 tokens (a large stack array). String values
+ * are decoded; primitives (numbers, true/false/null) are copied verbatim.
+ * Objects and arrays are not returned.
+ *
+ * @param json     JSON text; need not be NUL-terminated.
+ * @param len      Length of json in bytes.
+ * @param index    Zero-based position in the "items" array; ignored when
+ *                 root is set.
+ * @param root     Nonzero to read key from the top-level object instead of
+ *                 from items[index].
+ * @param key      Field name to read.
+ * @param out      Buffer receiving the NUL-terminated value.
+ * @param capacity Size of out in bytes.
+ * @return 1 when the field was found and fits; 0 when parsing fails, the
+ *         item or field is missing, the value is a container, or it is too
+ *         long.
+ */
+static int projection_field(const char *json,
+			    size_t len,
+			    unsigned index,
+			    int root,
+			    const char *key,
+			    char *out,
+			    size_t capacity)
 {
- jtok tokens[2048];int count=parse_json(json,len,tokens,2048);if(count<=0)return 0;
- int object=0;
- if(!root){int items=member(json,tokens,count,0,"items");if(items<0||tokens[items].type!=J_ARRAY)return 0;
-  object=items+1;while(index--&&object<count)object=subtree(tokens,count,object);
-  if(object>=count||tokens[object].type!=J_OBJECT||tokens[object].parent!=items)return 0;
- }
- int value=member(json,tokens,count,object,key);if(value<0)return 0;
- if(tokens[value].type==J_STRING)return string_value(json,&tokens[value],out,capacity);
- size_t n=(size_t)(tokens[value].end-tokens[value].start);if(tokens[value].type!=J_PRIMITIVE||n>=capacity)return 0;memcpy(out,json+tokens[value].start,n);out[n]=0;return 1;
+	jtok tokens[2048];
+	int count = parse_json(json, len, tokens, 2048);
+	if (count <= 0)
+		return 0;
+	int object = 0;
+	if (!root) {
+		int items = member(json, tokens, count, 0, "items");
+		if (items < 0 || tokens[items].type != J_ARRAY)
+			return 0;
+		object = items + 1;
+		while (index-- && object < count)
+			object = subtree(tokens, count, object);
+		if (object >= count || tokens[object].type != J_OBJECT ||
+		    tokens[object].parent != items)
+			return 0;
+	}
+	int value = member(json, tokens, count, object, key);
+	if (value < 0)
+		return 0;
+	if (tokens[value].type == J_STRING)
+		return string_value(json, &tokens[value], out, capacity);
+	size_t n = (size_t)(tokens[value].end - tokens[value].start);
+	if (tokens[value].type != J_PRIMITIVE || n >= capacity)
+		return 0;
+	memcpy(out, json + tokens[value].start, n);
+	out[n] = 0;
+	return 1;
 }
-int np_json_item_field(const char *json,size_t len,unsigned index,const char *key,char *out,size_t capacity)
-{return projection_field(json,len,index,0,key,out,capacity);}
-int np_json_root_field(const char *json,size_t len,const char *key,char *out,size_t capacity)
-{return projection_field(json,len,0,1,key,out,capacity);}
+
+/**
+ * @brief Extracts a field from the object at a given "items" array index.
+ * @param json     JSON text; need not be NUL-terminated.
+ * @param len      Length of json in bytes.
+ * @param index    Zero-based position in the top-level "items" array.
+ * @param key      Field name to read from that item.
+ * @param out      Buffer receiving the decoded string or raw primitive text.
+ * @param capacity Size of out in bytes.
+ * @return 1 when the field was found and copied; 0 otherwise.
+ */
+int np_json_item_field(const char *json,
+		       size_t len,
+		       unsigned index,
+		       const char *key,
+		       char *out,
+		       size_t capacity)
+{
+	return projection_field(json, len, index, 0, key, out, capacity);
+}
+
+/**
+ * @brief Extracts a field from the top-level JSON object.
+ * @param json     JSON text; need not be NUL-terminated.
+ * @param len      Length of json in bytes.
+ * @param key      Top-level field name.
+ * @param out      Buffer receiving the decoded string or raw primitive text.
+ * @param capacity Size of out in bytes.
+ * @return 1 when the field was found and copied; 0 otherwise.
+ */
+int np_json_root_field(const char *json,
+		       size_t len,
+		       const char *key,
+		       char *out,
+		       size_t capacity)
+{
+	return projection_field(json, len, 0, 1, key, out, capacity);
+}
+
+/**
+ * @brief Reads a JSON true/false primitive.
+ * @param j JSON text the token refers to.
+ * @param t Token to read.
+ * @param d Receives 1 for true or 0 for false; untouched on failure.
+ * @return 1 on success; 0 when the token is not exactly true or false.
+ */
 static int boolean(const char *j, const jtok *t, int *d)
 {
 	int n = t->end - t->start;
@@ -535,11 +776,16 @@ static int boolean(const char *j, const jtok *t, int *d)
 }
 
 /**
- * @brief Handle number.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param d Object referenced by d.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads a non-negative decimal integer primitive.
+ *
+ * Uses strtoull(), so a leading '-' wraps rather than failing; fractions
+ * and exponents are rejected.
+ *
+ * @param j JSON text the token refers to.
+ * @param t Token to read.
+ * @param d Receives the value; untouched on failure.
+ * @return 1 on success; 0 when the token is not a primitive, is 32 or more
+ *         characters long, overflows, or has trailing non-digit characters.
  */
 static int number(const char *j, const jtok *t, uint64_t *d)
 {
@@ -559,9 +805,13 @@ static int number(const char *j, const jtok *t, uint64_t *d)
 }
 
 /**
- * @brief Validate utf8.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string has well-formed UTF-8 lead/continuation bytes.
+ *
+ * Only the byte structure is validated; overlong encodings and surrogate
+ * code points are not rejected.
+ *
+ * @param s NUL-terminated string.
+ * @return 1 when every multi-byte sequence is complete; 0 otherwise.
  */
 static int valid_utf8(const char *s)
 {
@@ -589,11 +839,16 @@ static int valid_utf8(const char *s)
 }
 
 /**
- * @brief Handle esc.
- * @param o Mutable text buffer for o.
- * @param cap Size or count for cap.
- * @param s Input text for s.
- * @return Number of bytes or items produced by the operation.
+ * @brief Escapes a string for embedding inside a JSON string literal.
+ *
+ * Escapes '"', '\\', newline, carriage return and tab; other control
+ * characters are dropped. Output is truncated to fit and always
+ * NUL-terminated when cap is nonzero.
+ *
+ * @param o   Output buffer.
+ * @param cap Size of o in bytes.
+ * @param s   NUL-terminated input string.
+ * @return Number of bytes written, excluding the terminator.
  */
 static size_t esc(char *o, size_t cap, const char *s)
 {
@@ -623,9 +878,10 @@ static size_t esc(char *o, size_t cap, const char *s)
 }
 
 /**
- * @brief Handle state name.
- * @param s Input value for s.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Maps a playback state to its Now Playing API name.
+ * @param s Playback state.
+ * @return Static string "playing", "paused", "buffering", "error" or
+ *         "stopped" (the fallback); never NULL.
  */
 static const char *state_name(np_state s)
 {
@@ -637,9 +893,10 @@ static const char *state_name(np_state s)
 }
 
 /**
- * @brief Handle lms mode.
- * @param s Input value for s.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Maps a playback state to the LMS status "mode" value.
+ * @param s Playback state.
+ * @return Static string "play", "pause" or "stop" (for every other state);
+ *         never NULL.
  */
 static const char *lms_mode(np_state s)
 {
@@ -647,11 +904,16 @@ static const char *lms_mode(np_state s)
 }
 
 /**
- * @brief Handle np public json.
- * @param m Object referenced by m.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Serializes the public /api/nowplaying status document.
+ *
+ * Contains source, generation, state, position and track/station metadata
+ * but never the session token.
+ *
+ * @param m   Now Playing manager; must not be NULL.
+ * @param out Buffer receiving the JSON document.
+ * @param cap Size of out in bytes.
+ * @return Length of the JSON written; -1 when it does not fit, in which
+ *         case out holds a small error object.
  */
 int np_public_json(np_manager *m, char *out, size_t cap)
 {
@@ -694,16 +956,24 @@ int np_public_json(np_manager *m, char *out, size_t cap)
 }
 
 /**
- * @brief Handle np playerstatus json.
- * @param m Object referenced by m.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Serializes the current source as an LMS "status" response.
+ *
+ * Produces the single-item playlist JSON that Jive/SqueezePlay expects,
+ * including remoteMeta buttons and playlist capabilities. When nothing is
+ * active or the state is stopped, a minimal stopped response is returned.
+ *
+ * @param m   Now Playing manager; must not be NULL.
+ * @param out Buffer receiving the JSON document.
+ * @param cap Size of out in bytes.
+ * @return Length of the JSON written (for the stopped response, the
+ *         snprintf() result, which may exceed cap); -1 when the full
+ *         response does not fit, in which case out holds an error object.
  */
 int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 {
 	const np_status *s = &m->s;
-	char ti[512], ar[512], al[512], st[512], aw[768], text[1600], identity[NP_ID_MAX*6];
+	char ti[512], ar[512], al[512], st[512], aw[768], text[1600],
+		identity[NP_ID_MAX * 6];
 	const char *display_album;
 	uint64_t pos = np_position(m);
 	int length;
@@ -718,9 +988,16 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 				"shuffle\":0,\"mixer "
 				"volume\":%d,\"digital_volume_control\":1,"
 				"\"player_needs_upgrade\":0,\"player_is_"
-				"upgrading\":0,\"seq_no\":%u}",m->power,m->volume,m->sequence);
+				"upgrading\":0,\"seq_no\":%u}",
+				m->power,
+				m->volume,
+				m->sequence);
 	esc(ti, sizeof ti, s->track.title);
-	esc(identity,sizeof identity,s->track.id[0]?s->track.id:s->station.id[0]?s->station.id:s->source);
+	esc(identity,
+	    sizeof identity,
+	    s->track.id[0]     ? s->track.id
+	    : s->station.id[0] ? s->station.id
+			       : s->source);
 	esc(ar, sizeof ar, s->track.artist);
 	esc(al, sizeof al, s->track.album);
 	esc(st,
@@ -750,20 +1027,24 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 		"volume\":%d,\"digital_volume_control\":1,\"use_volume_"
 		"control\":1,\"player_needs_upgrade\":0,\"player_is_"
 		"upgrading\":0,\"seq_no\":%u,\"item_loop\":[{\"text\":\"%s\","
-		"\"id\":\"%s\",\"track\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\","
+		"\"id\":\"%s\",\"track\":\"%s\",\"artist\":\"%s\",\"album\":\"%"
+		"s\","
 		"\"duration\":%.3f,\"icon\":\"%s\",\"params\":{\"track_id\":-1,"
 		"\"playlist_index\":0}}],\"base\":{\"actions\":{\"more\":{"
 		"\"cmd\":[\"contextmenu\"],\"itemsParams\":\"params\","
 		"\"params\":{"
 		"\"menu\":\"track\",\"context\":\"playlist\"},\"window\":{"
 		"\"isContextMenu\":1}}}}}",
-		m->power,lms_mode(s->state),
+		m->power,
+		lms_mode(s->state),
 		s->state == NP_PLAYING ? 1 : 0,
 		(double)pos / 1000.0,
 		s->duration_known ? (double)s->duration_ms / 1000.0 : 0.0,
 		(unsigned long long)s->playlist_revision,
 		strcmp(s->source, "demo") ? 1 : 0,
-		s->live && st[0] ? st : ti,m->volume,m->sequence,
+		s->live && st[0] ? st : ti,
+		m->volume,
+		m->sequence,
 		text,
 		identity,
 		ti,
@@ -771,10 +1052,31 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 		display_album,
 		s->duration_known ? (double)s->duration_ms / 1000.0 : 0.0,
 		aw);
-	if(length>=0&&(size_t)length<cap){
-	 char provider[NP_SOURCE_MAX*6];esc(provider,sizeof provider,s->source);
-	 int extra=snprintf(out+length-1,cap-(size_t)length+1,",\"playlist_provider\":\"%s\",\"provider_generation\":\"%llu\",\"remoteMeta\":{\"shuffle\":true,\"repeat\":true,\"buttons\":{\"fwd\":%d,\"rew\":%d,\"shuffle\":{\"jiveStyle\":\"shuffleDisabled\",\"command\":[\"jiveblankcommand\"]},\"repeat\":{\"jiveStyle\":\"repeatDisabled\",\"command\":[\"jiveblankcommand\"]}}},\"playlist_capabilities\":{\"select\":false,\"remove\":false,\"move\":false,\"clear\":false,\"next\":%s,\"previous\":%s}}",provider,(unsigned long long)s->generation,s->capabilities.next?1:0,s->capabilities.previous?1:0,s->capabilities.next?"true":"false",s->capabilities.previous?"true":"false");
-	 if(extra<0||(size_t)extra>=cap-(size_t)length+1)length=-1;else length+=extra-1;
+	if (length >= 0 && (size_t)length < cap) {
+		char provider[NP_SOURCE_MAX * 6];
+		esc(provider, sizeof provider, s->source);
+		int extra = snprintf(
+			out + length - 1,
+			cap - (size_t)length + 1,
+			",\"playlist_provider\":\"%s\",\"provider_generation\":"
+			"\"%llu\",\"remoteMeta\":{\"shuffle\":true,\"repeat\":"
+			"true,\"buttons\":{\"fwd\":%d,\"rew\":%d,\"shuffle\":{"
+			"\"jiveStyle\":\"shuffleDisabled\",\"command\":["
+			"\"jiveblankcommand\"]},\"repeat\":{\"jiveStyle\":"
+			"\"repeatDisabled\",\"command\":[\"jiveblankcommand\"]}"
+			"}},\"playlist_capabilities\":{\"select\":false,"
+			"\"remove\":false,\"move\":false,\"clear\":false,"
+			"\"next\":%s,\"previous\":%s}}",
+			provider,
+			(unsigned long long)s->generation,
+			s->capabilities.next ? 1 : 0,
+			s->capabilities.previous ? 1 : 0,
+			s->capabilities.next ? "true" : "false",
+			s->capabilities.previous ? "true" : "false");
+		if (extra < 0 || (size_t)extra >= cap - (size_t)length + 1)
+			length = -1;
+		else
+			length += extra - 1;
 	}
 	if (length < 0 || (size_t)length >= cap) {
 		snprintf(out,
@@ -787,16 +1089,18 @@ int np_playerstatus_json(np_manager *m, char *out, size_t cap)
 }
 
 /**
- * @brief Handle getstr.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @param obj Numeric value for obj.
- * @param k Input text for k.
- * @param o Mutable text buffer for o.
- * @param cap Size or count for cap.
- * @param required Numeric value for required.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads an optional or required string member of an object.
+ * @param j        JSON text the tokens refer to.
+ * @param t        Token array from parse_json().
+ * @param n        Number of valid tokens in t.
+ * @param obj      Index of the object token.
+ * @param k        Member name.
+ * @param o        Buffer receiving the decoded string; left unchanged when
+ *                 the member is absent.
+ * @param cap      Size of o in bytes.
+ * @param required Nonzero when an absent member is an error.
+ * @return 1 when the member was decoded as valid UTF-8, or is absent and
+ *         not required; 0 otherwise.
  */
 static int getstr(const char *j,
 		  jtok *t,
@@ -816,14 +1120,14 @@ static int getstr(const char *j,
 }
 
 /**
- * @brief Handle getbool.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @param obj Numeric value for obj.
- * @param k Input text for k.
- * @param d Object referenced by d.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads an optional boolean member of an object.
+ * @param j   JSON text the tokens refer to.
+ * @param t   Token array from parse_json().
+ * @param n   Number of valid tokens in t.
+ * @param obj Index of the object token.
+ * @param k   Member name.
+ * @param d   Receives 1/0; left unchanged when the member is absent.
+ * @return 1 when the member is absent or a valid boolean; 0 otherwise.
  */
 static int
 getbool(const char *j, jtok *t, int n, int obj, const char *k, int *d)
@@ -833,14 +1137,14 @@ getbool(const char *j, jtok *t, int n, int obj, const char *k, int *d)
 }
 
 /**
- * @brief Handle getnum.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @param obj Numeric value for obj.
- * @param k Input text for k.
- * @param d Object referenced by d.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads an optional unsigned integer member of an object.
+ * @param j   JSON text the tokens refer to.
+ * @param t   Token array from parse_json().
+ * @param n   Number of valid tokens in t.
+ * @param obj Index of the object token.
+ * @param k   Member name.
+ * @param d   Receives the value; left unchanged when the member is absent.
+ * @return 1 when the member is absent or a valid number; 0 otherwise.
  */
 static int
 getnum(const char *j, jtok *t, int n, int obj, const char *k, uint64_t *d)
@@ -850,20 +1154,33 @@ getnum(const char *j, jtok *t, int n, int obj, const char *k, uint64_t *d)
 }
 
 /**
- * @brief Check whether member.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @param obj Numeric value for obj.
- * @param k Input text for k.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Tests whether an object has a direct member with the given key.
+ * @param j   JSON text the tokens refer to.
+ * @param t   Token array from parse_json().
+ * @param n   Number of valid tokens in t.
+ * @param obj Index of the object token.
+ * @param k   Member name.
+ * @return Nonzero when the member exists; 0 otherwise.
  */
 static int has_member(const char *j, jtok *t, int n, int obj, const char *k)
 {
 	return member(j, t, n, obj, k) >= 0;
 }
 
-/** Read a bounded optional unsigned metadata value; zero means unknown. */
+/**
+ * @brief Reads a bounded optional unsigned metadata value.
+ *
+ * Zero means unknown. An absent member leaves *out unchanged.
+ *
+ * @param j       JSON text the tokens refer to.
+ * @param t       Token array from parse_json().
+ * @param n       Number of valid tokens in t.
+ * @param obj     Index of the object token.
+ * @param key     Member name.
+ * @param out     Receives the value when present.
+ * @param maximum Largest accepted value.
+ * @return 1 when absent or valid and within range; 0 otherwise.
+ */
 static int metadata_uint(const char *j,
 			 jtok *t,
 			 int n,
@@ -879,7 +1196,23 @@ static int metadata_uint(const char *j,
 	return 1;
 }
 
-/** Parse an optional audio object atomically; explicit null clears it. */
+/**
+ * @brief Parses an optional audio-quality object as an atomic snapshot.
+ *
+ * A supplied object replaces *audio entirely rather than merging, and an
+ * explicit null clears it. bitrate_mode must be "CBR", "VBR" or empty;
+ * lossless is stored as 2 (true) or 1 (false); replaygain_db must be within
+ * +/-100 dB and is stored in millidecibels.
+ *
+ * @param j      JSON text the tokens refer to.
+ * @param t      Token array from parse_json().
+ * @param n      Number of valid tokens in t.
+ * @param parent Index of the object containing the audio member.
+ * @param key    Member name ("audio" or "transport").
+ * @param audio  Receives the parsed values; untouched when the member is
+ *               absent, possibly partly filled on failure.
+ * @return 1 when absent, null, or valid; 0 on any invalid field.
+ */
 static int audio_read(const char *j,
 		      jtok *t,
 		      int n,
@@ -960,8 +1293,19 @@ static int audio_read(const char *j,
 	return 1;
 }
 
-/** Read station attributes separately from track attributes; each object is a
- * snapshot. */
+/**
+ * @brief Parses the optional top-level "station" object as a snapshot.
+ *
+ * Station attributes are read separately from track attributes. A supplied
+ * object replaces *station entirely; an explicit null clears it.
+ *
+ * @param j       JSON text the tokens refer to.
+ * @param t       Token array from parse_json().
+ * @param n       Number of valid tokens in t.
+ * @param station Receives the station fields; untouched when the member is
+ *                absent, possibly partly filled on failure.
+ * @return 1 when absent, null, or valid; 0 on any invalid field.
+ */
 static int station_read(const char *j, jtok *t, int n, np_station *station)
 {
 	int obj = member(j, t, n, 0, "station");
@@ -997,10 +1341,10 @@ static int station_read(const char *j, jtok *t, int n, np_station *station)
 }
 
 /**
- * @brief Handle track equal.
- * @param a Object referenced by a.
- * @param b Object referenced by b.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Compares two track records byte for byte.
+ * @param a First track.
+ * @param b Second track.
+ * @return Nonzero when the records are identical; 0 otherwise.
  */
 static int track_equal(const np_track *a, const np_track *b)
 {
@@ -1008,9 +1352,9 @@ static int track_equal(const np_track *a, const np_track *b)
 }
 
 /**
- * @brief Handle next revision.
- * @param value Value to process.
- * @return Value produced by the operation.
+ * @brief Increments a revision counter, skipping 0 on wrap-around.
+ * @param value Current revision.
+ * @return value + 1, or 1 when that would wrap to 0.
  */
 static uint64_t next_revision(uint64_t value)
 {
@@ -1019,12 +1363,13 @@ static uint64_t next_revision(uint64_t value)
 }
 
 /**
- * @brief Handle session ok.
- * @param m Object referenced by m.
- * @param j Input text for j.
- * @param t Object referenced by t.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks the request's session_id against the active owner's token.
+ * @param m Now Playing manager.
+ * @param j JSON request body.
+ * @param t Token array from parse_json().
+ * @param n Number of valid tokens in t.
+ * @return Nonzero when a source is active and session_id is present and
+ *         matches; 0 otherwise.
  */
 static int session_ok(np_manager *m, const char *j, jtok *t, int n)
 {
@@ -1034,11 +1379,11 @@ static int session_ok(np_manager *m, const char *j, jtok *t, int n)
 }
 
 /**
- * @brief Handle error json.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param code Status or response code.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Writes a {"success":false,"error":code} response.
+ * @param out  Buffer receiving the JSON; truncated to fit.
+ * @param cap  Size of out in bytes.
+ * @param code Error code string; inserted without JSON escaping.
+ * @return Always 0.
  */
 static int error_json(char *out, size_t cap, const char *code)
 {
@@ -1047,11 +1392,18 @@ static int error_json(char *out, size_t cap, const char *code)
 }
 
 /**
- * @brief Handle np queue command.
- * @param m Object referenced by m.
- * @param command Input text for command.
- * @param value Value to process.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Queues a control command for the active external source.
+ *
+ * Each command gets a new id and is tagged with the current generation.
+ * The owner fetches commands with GET /api/nowplaying/commands and removes
+ * them with /commands/ack.
+ *
+ * @param m       Now Playing manager; may be NULL.
+ * @param command Command name (e.g. "pause"); truncated to fit and not
+ *                escaped when serialized, so it must be a trusted literal.
+ * @param value   Numeric argument for the command (e.g. seek position).
+ * @return 1 when queued; 0 when m is NULL, no source is active, or the
+ *         queue is full.
  */
 int np_queue_command(np_manager *m, const char *command, int64_t value)
 {
@@ -1071,11 +1423,11 @@ int np_queue_command(np_manager *m, const char *command, int64_t value)
 }
 
 /**
- * @brief Handle commands json.
- * @param m Object referenced by m.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Serializes the pending command queue as a JSON response.
+ * @param m   Now Playing manager.
+ * @param out Buffer receiving the JSON; may be truncated when too small.
+ * @param cap Size of out in bytes.
+ * @return Always 200 (HTTP status).
  */
 static int commands_json(np_manager *m, char *out, size_t cap)
 {
@@ -1099,16 +1451,26 @@ static int commands_json(np_manager *m, char *out, size_t cap)
 }
 
 /**
- * @brief Handle np api.
- * @param m Object referenced by m.
- * @param method Input text for method.
- * @param path Filesystem path to process.
- * @param body Input text for body.
- * @param len Length of the supplied data.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param changed Object referenced by changed.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Handles one request to the Now Playing HTTP API.
+ *
+ * Routes: GET /api/nowplaying (public status), POST .../claim (take
+ * ownership, returns a session token), .../update (state and metadata),
+ * .../heartbeat (renew lease), .../release, GET .../commands?session_id=
+ * and POST .../commands/ack. Updates are validated into a candidate
+ * snapshot and only applied when every field is valid; revision counters
+ * are bumped per change category.
+ *
+ * @param m       Now Playing manager; must not be NULL.
+ * @param method  HTTP method, e.g. "GET" or "POST".
+ * @param path    Request path including any query string.
+ * @param body    Request body (JSON); need not be NUL-terminated.
+ * @param len     Length of body in bytes; more than 16384 is rejected.
+ * @param out     Buffer receiving the JSON response body.
+ * @param cap     Size of out in bytes.
+ * @param changed Optional; receives a mask of NP_CHANGE_* flags describing
+ *                what changed (0 when nothing changed). May be NULL.
+ * @return HTTP status code: 200, 201 (claim), 400, 404, 405, 409 (bad
+ *         session), 413 (body too large) or 503 (no entropy for a token).
  */
 int np_api(np_manager *m,
 	   const char *method,
@@ -1530,9 +1892,13 @@ int np_api(np_manager *m,
 }
 
 /**
- * @brief Handle np demo.
- * @param m Object referenced by m.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Activates the built-in demo source playing a fixed track.
+ *
+ * Replaces any current source with a new generation, source "demo" and the
+ * internal session id "internal-demo".
+ *
+ * @param m Now Playing manager; must not be NULL.
+ * @return Always 1.
  */
 int np_demo(np_manager *m)
 {
@@ -1557,9 +1923,12 @@ int np_demo(np_manager *m)
 }
 
 /**
- * @brief Handle np demo next.
- * @param m Object referenced by m.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Advances the demo source to its next track.
+ *
+ * Alternates between the two demo tracks and restarts the position.
+ *
+ * @param m Now Playing manager; may be NULL.
+ * @return 1 when advanced; 0 when m is NULL or the demo is not the source.
  */
 int np_demo_next(np_manager *m)
 {
@@ -1596,7 +1965,14 @@ typedef struct {
 	int numeric;
 } np_field;
 
-/** Append formatted JSON to writer w; retain failure once capacity is exceeded.
+/**
+ * @brief Appends printf-formatted text to a bounded writer.
+ *
+ * Once an append does not fit, the writer is marked failed and all further
+ * writes are ignored.
+ *
+ * @param w      Writer to append to.
+ * @param format printf-style format followed by its arguments.
  */
 static void write_json(np_writer *w, const char *format, ...)
 {
@@ -1613,7 +1989,16 @@ static void write_json(np_writer *w, const char *format, ...)
 		w->used += (size_t)length;
 }
 
-/** Append an already safe string span, leaving room for the terminating NUL. */
+/**
+ * @brief Appends a span of already safe bytes to a bounded writer.
+ *
+ * Leaves room for, and writes, a terminating NUL. Marks the writer failed
+ * when the span does not fit.
+ *
+ * @param w      Writer to append to.
+ * @param bytes  Bytes to copy.
+ * @param length Number of bytes in bytes.
+ */
 static void write_bytes(np_writer *w, const unsigned char *bytes, size_t length)
 {
 	if (w->failed)
@@ -1627,7 +2012,15 @@ static void write_bytes(np_writer *w, const unsigned char *bytes, size_t length)
 	w->out[w->used] = 0;
 }
 
-/** Escape string contents in spans, avoiding a printf call for every byte. */
+/**
+ * @brief Appends a string's JSON-escaped contents without quotes.
+ *
+ * Copies safe runs in spans, avoiding a printf call for every byte; '"' and
+ * '\\' are backslash-escaped and control characters become \u00XX.
+ *
+ * @param w     Writer to append to.
+ * @param value NUL-terminated UTF-8 string.
+ */
 static void write_string_content(np_writer *w, const char *value)
 {
 	const unsigned char *p = (const unsigned char *)value;
@@ -1646,7 +2039,11 @@ static void write_string_content(np_writer *w, const char *value)
 	}
 }
 
-/** Write one JSON UTF-8 string, including its opening and closing quotes. */
+/**
+ * @brief Appends one JSON string literal, including its quotes.
+ * @param w     Writer to append to.
+ * @param value NUL-terminated UTF-8 string.
+ */
 static void write_string(np_writer *w, const char *value)
 {
 	write_json(w, "\"");
@@ -1654,7 +2051,19 @@ static void write_string(np_writer *w, const char *value)
 	write_json(w, "\"");
 }
 
-/** Add a known string field, skipping empty/unknown metadata. */
+/**
+ * @brief Adds a string metadata field, skipping empty or unknown values.
+ *
+ * The field stores the pointers, so key, label and value must outlive f.
+ * The caller guarantees room in f.
+ *
+ * @param f     Field array to append to.
+ * @param count Number of fields in f; incremented when a field is added.
+ * @param key   JSON key for the field.
+ * @param label Human-readable label for info menus, or NULL to hide the
+ *              field from text menus.
+ * @param value Field value; NULL or empty skips the field.
+ */
 static void field_string(np_field *f,
 			 int *count,
 			 const char *key,
@@ -1670,7 +2079,18 @@ static void field_string(np_field *f,
 	(*count)++;
 }
 
-/** Add a normalized numeric field; decimal precision is selected by its caller.
+/**
+ * @brief Adds a numeric metadata field formatted with fixed decimals.
+ *
+ * The value is rendered into the field's own buffer; the caller selects
+ * the precision and guarantees room in f.
+ *
+ * @param f        Field array to append to.
+ * @param count    Number of fields in f; always incremented.
+ * @param key      JSON key for the field.
+ * @param label    Human-readable label for info menus, or NULL to hide it.
+ * @param value    Numeric value.
+ * @param decimals Digits after the decimal point.
  */
 static void field_number(np_field *f,
 			 int *count,
@@ -1688,7 +2108,19 @@ static void field_number(np_field *f,
 	(*count)++;
 }
 
-/** Select source metadata using Queries.pm's standard track tag map. */
+/**
+ * @brief Selects track metadata fields for an LMS tag string.
+ *
+ * Uses the standard Queries.pm track tag map. Always emits "id" (-1) and
+ * "title" first; repeated tags are ignored, unknown tags and empty values
+ * are skipped, and station values fill in when track values are missing.
+ *
+ * @param s    Status snapshot to read.
+ * @param tags LMS tag letters, e.g. "gald".
+ * @param f    Field array receiving the fields; must have room for every
+ *             supported tag (callers pass 40 entries).
+ * @return Number of fields written to f.
+ */
 static int collect_fields(const np_status *s, const char *tags, np_field *f)
 {
 	const np_track *t = &s->track;
@@ -1813,7 +2245,13 @@ static int collect_fields(const np_status *s, const char *tags, np_field *f)
 	return count;
 }
 
-/** Emit one track/songinfo metadata field, preserving JSON numeric value types.
+/**
+ * @brief Writes one metadata field as a "key":value pair.
+ *
+ * Numeric fields are written unquoted so JSON value types are preserved.
+ *
+ * @param w     Writer to append to.
+ * @param field Field to write.
  */
 static void write_field(np_writer *w, const np_field *field)
 {
@@ -1825,7 +2263,15 @@ static void write_field(np_writer *w, const np_field *field)
 		write_string(w, field->value);
 }
 
-/** Append optional normalized audio to the internal status response. */
+/**
+ * @brief Appends an optional ,"key":{...} audio-quality object.
+ *
+ * Nothing is written when every audio attribute is unknown.
+ *
+ * @param w   Writer to append to.
+ * @param key JSON key for the object (e.g. "audio" or "transport").
+ * @param a   Audio attributes to serialize.
+ */
 static void write_audio(np_writer *w, const char *key, const np_audio *a)
 {
 	int separator = 0;
@@ -1863,9 +2309,20 @@ static void write_audio(np_writer *w, const char *key, const np_audio *a)
 	write_json(w, "}");
 }
 
-/** Extend the existing internal status without exposing owner credentials.
- * s is the current snapshot; out/cap contain the legacy response of length.
- * Returns its completed length, or -1 with a JSON error on capacity failure.
+/**
+ * @brief Extends the public status JSON with extended track and station data.
+ *
+ * Reopens the document produced by np_public_json() by overwriting its
+ * final "}}" and appends audio, extended track fields and a station object.
+ * Owner credentials are never included.
+ *
+ * @param s      Current status snapshot.
+ * @param out    Buffer holding the base document; receives the result.
+ * @param cap    Size of out in bytes.
+ * @param length Length of the base document (snprintf result, may be
+ *               larger than cap when it was truncated).
+ * @return Completed length; -1 when it does not fit, in which case out
+ *         holds a JSON error object.
  */
 static int
 public_metadata_json(const np_status *s, char *out, size_t cap, int length)
@@ -1918,10 +2375,21 @@ overflow:
 	return -1;
 }
 
-/** Decode a bounded LMS request for other sbbase protocol modules.
- * json/len delimit one Comet message; player/capacity receive its player id;
- * arguments/maximum receive decoded command tokens. Returns token count or -1
- * for malformed input, nested arguments or capacity exhaustion.
+/**
+ * @brief Decodes the command array of one bounded LMS Comet request.
+ *
+ * Expects data.request to be [player, [args...]]. String arguments are
+ * decoded, numeric primitives are copied verbatim, and true/false is
+ * accepted only as the third argument of a "power" command.
+ *
+ * @param json      One Comet message; need not be NUL-terminated.
+ * @param len       Length of json; more than 16384 bytes is rejected.
+ * @param player    Buffer receiving the player id.
+ * @param capacity  Size of player in bytes.
+ * @param arguments Array receiving the decoded command tokens.
+ * @param maximum   Number of entries in arguments; must be at least 1.
+ * @return Number of arguments decoded; -1 for malformed input, nested or
+ *         unsupported argument types, or capacity exhaustion.
  */
 int np_lms_arguments(const char *json,
 		     size_t len,
@@ -1939,13 +2407,15 @@ int np_lms_arguments(const char *json,
 		return -1;
 	data = member(json, tokens, n, 0, "data");
 	request = member(json, tokens, n, data, "request");
-	if (request < 0 || tokens[request].type != J_ARRAY || tokens[request].size != 2)
+	if (request < 0 || tokens[request].type != J_ARRAY ||
+	    tokens[request].size != 2)
 		return -1;
 	i = request + 1;
 	if (i >= n || !string_value(json, &tokens[i], player, capacity))
 		return -1;
 	args = subtree(tokens, n, i);
-	if (args >= n || tokens[args].type != J_ARRAY || tokens[args].parent != request)
+	if (args >= n || tokens[args].type != J_ARRAY ||
+	    tokens[args].parent != request)
 		return -1;
 	for (i = args + 1; i < n && tokens[i].start < tokens[args].end; i++) {
 		if (count == maximum)
@@ -1954,15 +2424,22 @@ int np_lms_arguments(const char *json,
 			if (!string_value(
 				    json, &tokens[i], arguments[count], 512))
 				return -1;
-		} else if (tokens[i].type == J_PRIMITIVE &&
-			   count==2 && !strcmp(arguments[0],"power") &&
-			   ((tokens[i].end-tokens[i].start==5&&!memcmp(json+tokens[i].start,"false",5))||
-			    (tokens[i].end-tokens[i].start==4&&!memcmp(json+tokens[i].start,"true",4)))) {
-			size_t length=(size_t)(tokens[i].end-tokens[i].start);
-			memcpy(arguments[count],json+tokens[i].start,length);arguments[count][length]=0;
+		} else if (tokens[i].type == J_PRIMITIVE && count == 2 &&
+			   !strcmp(arguments[0], "power") &&
+			   ((tokens[i].end - tokens[i].start == 5 &&
+			     !memcmp(json + tokens[i].start, "false", 5)) ||
+			    (tokens[i].end - tokens[i].start == 4 &&
+			     !memcmp(json + tokens[i].start, "true", 4)))) {
+			size_t length =
+				(size_t)(tokens[i].end - tokens[i].start);
+			memcpy(arguments[count],
+			       json + tokens[i].start,
+			       length);
+			arguments[count][length] = 0;
 		} else if (tokens[i].type == J_PRIMITIVE &&
 			   tokens[i].end - tokens[i].start < 512 &&
-			   (json[tokens[i].start] == '-' || isdigit((unsigned char)json[tokens[i].start]))) {
+			   (json[tokens[i].start] == '-' ||
+			    isdigit((unsigned char)json[tokens[i].start]))) {
 			size_t length =
 				(size_t)(tokens[i].end - tokens[i].start);
 			memcpy(arguments[count],
@@ -1976,9 +2453,23 @@ int np_lms_arguments(const char *json,
 	return count;
 }
 
-/** Parse current-track LMS queries from one Comet message.
- * m owns the snapshot; json/len delimit the request; out/cap receive JSON.
- * Returns zero for unrelated commands, one for handled queries/errors.
+/**
+ * @brief Answers LMS status, songinfo, trackinfo and contextmenu queries.
+ *
+ * Serves the current Now Playing track as a single-item LMS playlist.
+ * Recognizes tags:, menu:, track_id:, url: and playlist_index: parameters
+ * plus positional start/quantity. A "status" query with menu: is answered
+ * via np_playerstatus_json(); songinfo requires a track_id: or url:
+ * selector.
+ *
+ * @param m    Now Playing manager owning the snapshot; must not be NULL.
+ * @param json One Comet message; need not be NUL-terminated.
+ * @param len  Length of json; more than 16384 bytes is not handled.
+ * @param out  Buffer receiving the JSON response.
+ * @param cap  Size of out in bytes; 0 is not handled.
+ * @return 0 when the message is not one of these queries (out untouched);
+ *         1 when handled, with out holding either the response or an
+ *         "invalid_or_oversized_metadata_query" error object.
  */
 int np_lms_query_json(
 	np_manager *m, const char *json, size_t len, char *out, size_t cap)
@@ -2147,12 +2638,16 @@ int np_lms_query_json(
 			   "\"mode\":\"%s\",\"time\":%.3f,\"duration\":%.3f,"
 			   "\"playlist_tracks\":%d,"
 			   "\"playlist_cur_index\":0,\"count\":%d,\"offset\":0,"
-			   "\"remote\":1,\"mixer volume\":%d,\"seq_no\":%u,\"current_title\":",
-			   m->power,lms_mode(s->state),
+			   "\"remote\":1,\"mixer "
+			   "volume\":%d,\"seq_no\":%u,\"current_title\":",
+			   m->power,
+			   lms_mode(s->state),
 			   np_position(m) / 1000.0,
 			   s->duration_known ? s->duration_ms / 1000.0 : 0,
 			   count ? 1 : 0,
-			   count ? 1 : 0,m->volume,m->sequence);
+			   count ? 1 : 0,
+			   m->volume,
+			   m->sequence);
 		write_string(&w,
 			     s->station.name[0]		      ? s->station.name
 			     : s->live && s->track.station[0] ? s->track.station
@@ -2195,11 +2690,31 @@ invalid:
 	return 1;
 }
 
+/**
+ * @brief Escapes text for a JSON string literal (public wrapper for esc()).
+ * @param out      Output buffer; always NUL-terminated when capacity > 0.
+ * @param capacity Size of out in bytes.
+ * @param text     NUL-terminated input string.
+ * @return Number of bytes written, excluding the terminator.
+ */
 size_t np_json_escape(char *out, size_t capacity, const char *text)
 {
 	return esc(out, capacity, text);
 }
 
+/**
+ * @brief Extracts the Bayeux envelope fields from one Comet message.
+ *
+ * Reads channel (required), clientId, id, data.response and
+ * data.unsubscribe. The id is stored as raw JSON (string ids keep their
+ * quotes) so it can be echoed back verbatim.
+ *
+ * @param json   One Comet message object; need not be NUL-terminated.
+ * @param length Length of json; more than 16384 bytes is rejected.
+ * @param out    Receives the envelope; written only on success.
+ * @return 1 on success; 0 on NULL arguments, parse failure, missing
+ *         channel, or any field that is invalid or too long.
+ */
 int np_lms_envelope_read(const char *json, size_t length, np_lms_envelope *out)
 {
 	if (!json || !out || length > 16384)

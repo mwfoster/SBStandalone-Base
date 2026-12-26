@@ -1,3 +1,4 @@
+/* Host test for the sbwebserver music stream pump: pause, resume, expiry. */
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
@@ -13,13 +14,24 @@
 #include <time.h>
 #include <sys/stat.h>
 
+/**
+ * @brief Sleeps for one millisecond between polling attempts.
+ */
 static void rest(void)
 {
 	struct timespec t = {0, 1000000};
 	nanosleep(&t, NULL);
 }
 
-/* Drive the pump until the send buffer holds a full HTTP response head. */
+/**
+ * @brief Drives the pump until the send buffer holds the wanted text.
+ *
+ * Used to wait for a full HTTP response head; asserts after about 2000
+ * polls.
+ *
+ * @param c Fake Mongoose connection being served.
+ * @param want Text expected in c->send, such as "200 OK".
+ */
 static void until_head(struct mg_connection *c, const char *want)
 {
 	for (unsigned n = 0; n < 2000; n++) {
@@ -33,6 +45,16 @@ static void until_head(struct mg_connection *c, const char *want)
 	assert(!"response head deadline");
 }
 
+/**
+ * @brief Verifies a paused decoder does not kill a stream before its TTL.
+ *
+ * Registers a 2 MiB resource, opens a GET stream and drains it until real
+ * body bytes arrive. Then freezes the send buffer past the old 15 s stall
+ * tripwire and checks the stream stays open (WP4a.6 F1), resumes, and
+ * finally checks that passing the resource TTL closes the stream.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	int pair[2];

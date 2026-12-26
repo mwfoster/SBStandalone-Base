@@ -1,19 +1,40 @@
+/* SlimProto frame parsing and building, plus the transport and physical
+ * playback ownership state machines used by sbbase. Pure logic: no I/O,
+ * allocation or threads. */
 #include "slim_controller.h"
 #include "sbbase.h"
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Reads a big-endian 16-bit value.
+ *
+ * @param p Two readable bytes, most significant first; not NULL.
+ * @return The decoded value.
+ */
 static uint16_t be16(const unsigned char *p)
 {
 	return (uint16_t)((p[0] << 8) | p[1]);
 }
 
+/**
+ * @brief Reads a big-endian 32-bit value.
+ *
+ * @param p Four readable bytes, most significant first; not NULL.
+ * @return The decoded value.
+ */
 static uint32_t be32(const unsigned char *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | p[3];
 }
 
+/**
+ * @brief Writes a 32-bit value in big-endian byte order.
+ *
+ * @param p Four writable bytes that receive the value; not NULL.
+ * @param n Value to store.
+ */
 static void put32(unsigned char *p, uint32_t n)
 {
 	p[0] = (unsigned char)(n >> 24);
@@ -22,6 +43,20 @@ static void put32(unsigned char *p, uint32_t n)
 	p[3] = (unsigned char)n;
 }
 
+/**
+ * @brief Copies one HELO capability value into a fixed string field.
+ *
+ * A capability may appear more than once only with an identical value: if
+ * out already holds a string, the new value must match it exactly.
+ *
+ * @param out NUL-terminated destination; empty on first use. Overwritten
+ *            only on success.
+ * @param cap Size of out in bytes, including the terminator.
+ * @param p Value bytes (not NUL-terminated).
+ * @param n Length of the value in bytes.
+ * @return 1 when stored, 0 when the value is empty, does not fit, or
+ *         conflicts with an earlier value.
+ */
 static int field(char *out, size_t cap, const char *p, size_t n)
 {
 	if (!n || n >= cap ||
@@ -32,6 +67,20 @@ static int field(char *out, size_t cap, const char *p, size_t n)
 	return 1;
 }
 
+/**
+ * @brief Parses and validates a SlimProto HELO payload.
+ *
+ * Accepts the 20-byte legacy header or the 36-byte header with a UUID,
+ * followed by an optional comma-separated printable capability list. The
+ * device ID must be non-zero, the MAC must be a non-zero unicast address and
+ * the locale two uppercase letters. mp3, flc and ogg set codec bits; Model=
+ * and Firmware= fill their string fields. h must be zeroed by the caller.
+ *
+ * @param p Payload bytes; not NULL.
+ * @param n Payload length in bytes.
+ * @param h Output hello record; partially written even when parsing fails.
+ * @return 1 when the payload is valid, 0 otherwise.
+ */
 static int hello(const unsigned char *p, size_t n, sb_slim_hello *h)
 {
 	size_t fixed = n == 20 ? 20 : 36, offset = fixed == 20 ? 8 : 24;
@@ -90,6 +139,20 @@ static int hello(const unsigned char *p, size_t n, sb_slim_hello *h)
 	return 1;
 }
 
+/**
+ * @brief Decodes one client-to-server SlimProto frame into an event.
+ *
+ * Handles HELO, STAT (51, 53 or 57 bytes, fullness must not exceed size),
+ * RESP (a single strict HTTP/1.x status line plus headers ending in one
+ * CRLF CRLF) and DSCO (reason 0..4). out is written only on success.
+ *
+ * @param op Four-byte opcode, not NUL-terminated; not NULL.
+ * @param p Payload bytes; may be NULL only when n is 0.
+ * @param n Payload length in bytes.
+ * @param out Receives the decoded event on success; not NULL.
+ * @return 1 for a valid frame, 0 for an unsupported opcode, -1 for invalid
+ *         arguments or a malformed payload.
+ */
 int sb_slim_parse(const char op[4],
 		  const unsigned char *p,
 		  size_t n,
@@ -161,6 +224,24 @@ int sb_slim_parse(const char op[4],
 	return 1;
 }
 
+/**
+ * @brief Builds a server-to-client strm frame.
+ *
+ * For 's' (start) the frame always points the player at
+ * GET /music/stream/<token> on 127.0.0.1:port; the token must be exactly 64
+ * lowercase hex digits and no caller-supplied host or header is accepted.
+ * Other commands take no start record and carry arg in the replay-gain /
+ * interval field; 'q' and 'f' require arg to be 0.
+ *
+ * @param cmd Command: one of s, p, u, q, f or t.
+ * @param arg Interval or timestamp for p, u and t; must be 0 for q and f.
+ * @param s Start parameters for 's' (codec m, f or o; port 1..65535;
+ *          thresholds 0..255); must be NULL for every other command.
+ * @param out Buffer that receives the framed message; not NULL.
+ * @param cap Size of out in bytes.
+ * @return Frame length in bytes, or 0 when an argument is invalid or out
+ *         is too small.
+ */
 size_t sb_slim_strm(char cmd,
 		    uint32_t arg,
 		    const sb_slim_start *s,
@@ -209,6 +290,20 @@ size_t sb_slim_strm(char cmd,
 	return sb_server_frame("strm", p, n, out, cap);
 }
 
+/**
+ * @brief Builds a server-to-client audg (volume gain) frame.
+ *
+ * Writes the legacy 8.8 gains (value >> 9) followed by the 16.16 gains and
+ * a sequence number; the digital-volume and preamp bytes stay zero.
+ *
+ * @param l Left channel gain in 16.16 fixed point, 0..65536.
+ * @param r Right channel gain in 16.16 fixed point, 0..65536.
+ * @param seq Sequence number echoed by the player.
+ * @param out Buffer that receives the framed message; not NULL.
+ * @param cap Size of out in bytes.
+ * @return Frame length in bytes, or 0 when a gain is out of range, out is
+ *         NULL or out is too small.
+ */
 size_t sb_slim_audg(
 	uint32_t l, uint32_t r, uint32_t seq, unsigned char *out, size_t cap)
 {
@@ -223,6 +318,17 @@ size_t sb_slim_audg(
 	return sb_server_frame("audg", p, sizeof p, out, cap);
 }
 
+/**
+ * @brief Builds a server-to-client aude frame enabling or disabling outputs.
+ *
+ * Both the S/PDIF and DAC enable bytes are set to the same value.
+ *
+ * @param enabled 1 to enable audio outputs, 0 to disable them.
+ * @param out Buffer that receives the framed message; not NULL.
+ * @param cap Size of out in bytes.
+ * @return Frame length in bytes, or 0 when enabled is not 0 or 1, out is
+ *         NULL or out is too small.
+ */
 size_t sb_slim_aude(unsigned enabled, unsigned char *out, size_t cap)
 {
 	unsigned char p[2];
@@ -232,21 +338,49 @@ size_t sb_slim_aude(unsigned enabled, unsigned char *out, size_t cap)
 	return sb_server_frame("aude", p, 2, out, cap);
 }
 
+/**
+ * @brief Builds a server-to-client cont frame with an all-zero payload.
+ *
+ * No ICY metadata interval, loop flag or GUID is ever sent.
+ *
+ * @param out Buffer that receives the framed message; may be NULL.
+ * @param cap Size of out in bytes.
+ * @return Frame length in bytes, or 0 when out is NULL or too small.
+ */
 size_t sb_slim_cont(unsigned char *out, size_t cap)
 {
 	const unsigned char p[7] = {0};
 	return out ? sb_server_frame("cont", p, 7, out, cap) : 0;
 }
 
+/**
+ * @brief Compares two stream identities for exact equality.
+ *
+ * @param a First identity; may be NULL.
+ * @param b Second identity; may be NULL.
+ * @return Nonzero when both are non-NULL, a has a non-zero epoch and every
+ *         generation and the track match; otherwise 0.
+ */
 static int id_equal(const sb_music_stream_id *a, const sb_music_stream_id *b)
 {
 	return a && b && a->epoch && a->epoch == b->epoch &&
 	       a->owner_generation == b->owner_generation &&
 	       a->connection_generation == b->connection_generation &&
 	       a->media_generation == b->media_generation &&
-	       sb_music_track_equal(&a->track,&b->track);
+	       sb_music_track_equal(&a->track, &b->track);
 }
 
+/**
+ * @brief Moves the transport into a terminal state for its current stream.
+ *
+ * Records event on the stream guard (counting a terminal notification when
+ * it is accepted), sets SB_T_ERROR for a non-zero error or SB_T_STOPPED
+ * otherwise, clears any pending command and deadline and bumps the revision.
+ *
+ * @param t Transport to update; not NULL.
+ * @param error Terminal error, or SB_T_OK for a clean stop or drain.
+ * @param event Terminal music event recorded on the stream guard.
+ */
 static void
 terminal(sb_transport *t, sb_transport_error error, sb_music_event event)
 {
@@ -259,6 +393,13 @@ terminal(sb_transport *t, sb_transport_error error, sb_music_event event)
 	t->revision++;
 }
 
+/**
+ * @brief Initialises a SlimProto transport state machine.
+ *
+ * @param t Transport to clear and initialise; may be NULL.
+ * @param enabled Nonzero to enable the transport; when 0 nothing is done.
+ * @return 1 when initialised, 0 when t is NULL or enabled is 0.
+ */
 int sb_transport_init(sb_transport *t, int enabled)
 {
 	if (!t || !enabled)
@@ -269,6 +410,17 @@ int sb_transport_init(sb_transport *t, int enabled)
 	return 1;
 }
 
+/**
+ * @brief Attaches a newly connected player to the transport.
+ *
+ * Copies the HELO record, resets all per-connection and per-stream state and
+ * enters SB_T_CONNECTED. Connection IDs must strictly increase.
+ *
+ * @param t Enabled, detached transport.
+ * @param c Connection generation; non-zero and greater than any earlier one.
+ * @param h Parsed HELO from the player; copied.
+ * @return 1 when attached, 0 when refused.
+ */
 int sb_transport_attach(sb_transport *t, uint64_t c, const sb_slim_hello *h)
 {
 	if (!t || !t->enabled || !h || !c || c <= t->last_connection ||
@@ -289,6 +441,15 @@ int sb_transport_attach(sb_transport *t, uint64_t c, const sb_slim_hello *h)
 	return 1;
 }
 
+/**
+ * @brief Detaches the player connection from the transport.
+ *
+ * An active stream without a terminal event is failed with
+ * SB_T_CONNECTION_LOST first. Ignored when c is not the attached connection.
+ *
+ * @param t Transport; may be NULL.
+ * @param c Connection generation being torn down.
+ */
 void sb_transport_detach(sb_transport *t, uint64_t c)
 {
 	if (!t || !t->enabled || !t->attached || c != t->connection)
@@ -301,6 +462,18 @@ void sb_transport_detach(sb_transport *t, uint64_t c)
 	t->revision++;
 }
 
+/**
+ * @brief Records that the attached player is confirmed idle for an owner.
+ *
+ * Binds the connection to owner and enters SB_T_IDLE, which is required
+ * before a stream can be prepared. Refused once the connection has carried a
+ * stream until sb_transport_release_stream() frees it.
+ *
+ * @param t Attached transport.
+ * @param c Connection generation; must match the attached connection.
+ * @param owner Non-zero owner generation that will issue the stream.
+ * @return 1 when recorded, 0 when refused.
+ */
 int sb_transport_quiescent(sb_transport *t, uint64_t c, uint64_t owner)
 {
 	if (!t || !t->enabled || !t->attached || c != t->connection || !owner ||
@@ -313,6 +486,20 @@ int sb_transport_quiescent(sb_transport *t, uint64_t c, uint64_t owner)
 	return 1;
 }
 
+/**
+ * @brief Starts a new stream on a quiescent connection.
+ *
+ * The identity must name the attached connection and owner, carry a fresh
+ * epoch and a valid track, and the codec must be advertised in the player's
+ * HELO. On success the stream guard is reset, the connection is marked used,
+ * the state becomes SB_T_PREPARING and a 10 s deadline is armed.
+ *
+ * @param t Attached, quiescent transport.
+ * @param id Identity of the new stream; copied.
+ * @param codec SlimProto codec: 'm' (MP3), 'f' (FLAC) or 'o' (Vorbis).
+ * @param now Current monotonic time in milliseconds.
+ * @return 1 when the stream is prepared, 0 when refused.
+ */
 int sb_transport_prepare(sb_transport *t,
 			 const sb_music_stream_id *id,
 			 char codec,
@@ -345,6 +532,19 @@ int sb_transport_prepare(sb_transport *t,
 	return 1;
 }
 
+/**
+ * @brief Records a strm command sent for the current stream.
+ *
+ * 's' moves PREPARING to CONNECTING_STREAM; 'p' and 'u' set a pending pause
+ * or resume from PLAYING or PAUSED; 'q' and 'f' enter STOPPING. Each accepted
+ * command arms a 10 s confirmation deadline.
+ *
+ * @param t Attached transport.
+ * @param id Identity of the current stream; must match exactly.
+ * @param cmd strm command character.
+ * @param now Current monotonic time in milliseconds.
+ * @return 1 when the command is valid in the current state, 0 otherwise.
+ */
 int sb_transport_command(sb_transport *t,
 			 const sb_music_stream_id *id,
 			 char cmd,
@@ -369,6 +569,25 @@ int sb_transport_command(sb_transport *t,
 	return 1;
 }
 
+/**
+ * @brief Applies a player STAT, RESP or DSCO event to the current stream.
+ *
+ * Runs sb_transport_tick() first, so an expired deadline wins over the event.
+ * STAT events must carry a known STMx code and advancing jiffies; duplicate
+ * input-progress codes (c, e, h, l) are ignored. The handler drives the
+ * buffering, playing, paused, draining and terminal transitions, including
+ * bounded rebuffer windows after a mid-play flush and a sliding drain window
+ * while the decoder keeps reporting time. A non-200 RESP, a non-zero DSCO
+ * reason, STMn and invalid flushes end the stream with an error.
+ *
+ * @param t Attached transport.
+ * @param c Connection generation the event arrived on.
+ * @param id Identity of the current stream; must match exactly.
+ * @param e Parsed event; not NULL.
+ * @param now Current monotonic time in milliseconds.
+ * @return 1 when the event changed transport state (revision bumped), 0 when
+ *         it was stale, duplicate, out of order or rejected.
+ */
 int sb_transport_event(sb_transport *t,
 		       uint64_t c,
 		       const sb_music_stream_id *id,
@@ -530,9 +749,8 @@ int sb_transport_event(sb_transport *t,
 			 * slide the drain window. Silent elsewhere: PLAYING
 			 * and PAUSED carry no deadline, and an already
 			 * expired window must still time out via the tick. */
-			if (t->state == SB_T_DRAINING &&
-			    t->deadline_ms && now < t->deadline_ms &&
-			    now <= UINT64_MAX - 10000)
+			if (t->state == SB_T_DRAINING && t->deadline_ms &&
+			    now < t->deadline_ms && now <= UINT64_MAX - 10000)
 				t->deadline_ms = now + 10000;
 			break;
 		default:
@@ -567,6 +785,14 @@ int sb_transport_event(sb_transport *t,
 	return 1;
 }
 
+/**
+ * @brief Completes a stop once the decoder is confirmed quiescent.
+ *
+ * @param t Transport in SB_T_STOPPING.
+ * @param id Identity of the current stream; must match exactly.
+ * @param confirmed Nonzero when quiescence has been independently confirmed.
+ * @return 1 when the stream ended with SB_EVENT_STOPPED, 0 when refused.
+ */
 int sb_transport_stopped(sb_transport *t,
 			 const sb_music_stream_id *id,
 			 int confirmed)
@@ -579,20 +805,27 @@ int sb_transport_stopped(sb_transport *t,
 	return 1;
 }
 
-/* A terminal stream frees its SlimProto connection for a later stream.
- * The next stream re-proves quiescence, mints a fresh epoch and
- * re-activates its own resource; nothing here starts audio. The
- * terminal guard (id, state, terminal_seen) is preserved verbatim: late
- * firmware events must keep rejecting against the retired stream, and
- * the playback owner-change fence keys clean releases off it. Only the
- * connection pin and per-stream progress bits are retired. Jiffy
- * ordering survives: firmware jiffies are uptime-monotonic, so a new
- * stream never legitimately rewinds them. */
+/**
+ * @brief Frees the SlimProto connection after a stream has ended.
+ *
+ * A terminal stream frees its connection for a later stream. The next
+ * stream re-proves quiescence, mints a fresh epoch and re-activates its own
+ * resource; nothing here starts audio. The terminal guard (id, state,
+ * terminal_seen) is preserved verbatim: late firmware events must keep
+ * rejecting against the retired stream, and the playback owner-change fence
+ * keys clean releases off it. Only the connection pin, quiescence, owner
+ * binding and per-stream progress bits are retired. Jiffy ordering survives:
+ * firmware jiffies are uptime-monotonic, so a new stream never legitimately
+ * rewinds them.
+ *
+ * @param t Attached transport whose stream is STOPPED or ERROR.
+ * @return 1 when the connection was released, 0 when refused.
+ */
 int sb_transport_release_stream(sb_transport *t)
 {
 	if (!t || !t->enabled || !t->attached || !t->used_connection ||
-	    !t->stream.terminal_seen || (t->state != SB_T_STOPPED &&
-					 t->state != SB_T_ERROR))
+	    !t->stream.terminal_seen ||
+	    (t->state != SB_T_STOPPED && t->state != SB_T_ERROR))
 		return 0;
 	t->used_connection = 0;
 	t->quiescent = 0;
@@ -602,6 +835,13 @@ int sb_transport_release_stream(sb_transport *t)
 	return 1;
 }
 
+/**
+ * @brief Fails the current stream when its deadline has passed.
+ *
+ * @param t Transport; may be NULL.
+ * @param now Current monotonic time in milliseconds.
+ * @return 1 when the stream timed out (SB_T_TIMEOUT), 0 otherwise.
+ */
 int sb_transport_tick(sb_transport *t, uint64_t now)
 {
 	if (!t || !t->enabled || !t->attached || !t->deadline_ms ||
@@ -611,11 +851,24 @@ int sb_transport_tick(sb_transport *t, uint64_t now)
 	return 1;
 }
 
+/**
+ * @brief Checks that an owner value names a real playback owner.
+ *
+ * @param o Owner value to test.
+ * @return Nonzero for owners in (SB_OWNER_NONE, SB_OWNER_MUSIC], else 0.
+ */
 static int owner_valid(sb_music_owner o)
 {
 	return o > SB_OWNER_NONE && o <= SB_OWNER_MUSIC;
 }
 
+/**
+ * @brief Increments the ownership generation and the revision.
+ *
+ * @param o Ownership state; not NULL.
+ * @return 1 on success, 0 when the generation is exhausted (nothing
+ *         changes).
+ */
 static int advance(sb_physical_owner *o)
 {
 	if (o->value.generation == UINT64_MAX)
@@ -625,6 +878,13 @@ static int advance(sb_physical_owner *o)
 	return 1;
 }
 
+/**
+ * @brief Initialises the physical playback ownership arbiter.
+ *
+ * @param o Arbiter to clear and initialise; may be NULL.
+ * @param enabled Nonzero to enable arbitration; when 0 nothing is done.
+ * @return 1 when initialised, 0 when o is NULL or enabled is 0.
+ */
 int sb_owner_init(sb_physical_owner *o, int enabled)
 {
 	if (!o || !enabled)
@@ -636,6 +896,17 @@ int sb_owner_init(sb_physical_owner *o, int enabled)
 	return 1;
 }
 
+/**
+ * @brief Registers an adapter incarnation for an owner.
+ *
+ * Refused while the owner already has a registration, or while it is the
+ * current owner and its yield has not been revoked.
+ *
+ * @param o Enabled arbiter.
+ * @param who Owner to register.
+ * @param adapter Non-zero adapter incarnation ID.
+ * @return 1 when registered, 0 when refused.
+ */
 int sb_owner_register(sb_physical_owner *o,
 		      sb_music_owner who,
 		      uint64_t adapter)
@@ -649,6 +920,17 @@ int sb_owner_register(sb_physical_owner *o,
 	return 1;
 }
 
+/**
+ * @brief Records a new player connection in the arbiter.
+ *
+ * Advances the generation, clears any requested owner, revokes the yield
+ * and remembers whether the player started confirmed idle with no owner.
+ *
+ * @param o Enabled, disconnected arbiter.
+ * @param c Connection generation; greater than any earlier one.
+ * @param idle Nonzero when the player is confirmed idle.
+ * @return 1 when recorded, 0 when refused or the generation is exhausted.
+ */
 int sb_owner_connect(sb_physical_owner *o, uint64_t c, int idle)
 {
 	if (!o || !o->enabled || !c || c <= o->value.connection_generation ||
@@ -663,6 +945,15 @@ int sb_owner_connect(sb_physical_owner *o, uint64_t c, int idle)
 	return 1;
 }
 
+/**
+ * @brief Records loss of the player connection in the arbiter.
+ *
+ * Clears the idle baseline and requested owner, revokes the yield and
+ * advances the generation. Ignored when c is not the current connection.
+ *
+ * @param o Arbiter; may be NULL.
+ * @param c Connection generation being torn down.
+ */
 void sb_owner_disconnect(sb_physical_owner *o, uint64_t c)
 {
 	if (!o || !o->enabled || !o->connected ||
@@ -675,6 +966,22 @@ void sb_owner_disconnect(sb_physical_owner *o, uint64_t c)
 	(void)advance(o);
 }
 
+/**
+ * @brief Asks for physical playback ownership to move to who.
+ *
+ * With no current owner the change commits immediately, but only from a
+ * confirmed-idle baseline. Otherwise a yield is requested from the current
+ * owner's adapter and must be acknowledged with sb_owner_ack() before
+ * timeout expires. Request IDs must strictly increase.
+ *
+ * @param o Connected, unsuspended arbiter.
+ * @param who Registered owner that wants playback.
+ * @param req Non-zero request ID, greater than any earlier one.
+ * @param now Current monotonic time in milliseconds.
+ * @param timeout Yield deadline in milliseconds, 1..10000.
+ * @return 1 when committed, 2 when a yield is pending, 0 when refused,
+ *         stale or busy.
+ */
 int sb_owner_request(sb_physical_owner *o,
 		     sb_music_owner who,
 		     uint64_t req,
@@ -710,6 +1017,28 @@ int sb_owner_request(sb_physical_owner *o,
 	return 2;
 }
 
+/**
+ * @brief Applies the current owner's answer to a pending yield request.
+ *
+ * The yield counts as accepted only when the adapter accepted it and also
+ * reports the producer stopped, hooks released and decoder quiescent. An
+ * accepted yield commits the requested owner and advances the generation; a
+ * refusal clears the request. An expired request is timed out first.
+ *
+ * @param o Connected arbiter.
+ * @param prev Current owner answering the request.
+ * @param adapter Adapter incarnation registered for prev.
+ * @param req Request ID being answered.
+ * @param gen Ownership generation the answer refers to.
+ * @param conn Connection generation the answer refers to.
+ * @param now Current monotonic time in milliseconds.
+ * @param accepted Nonzero when the adapter agrees to yield.
+ * @param producer Nonzero when the audio producer has stopped.
+ * @param hooks Nonzero when the adapter released its hooks.
+ * @param decoder Nonzero when the decoder is quiescent.
+ * @return 1 when the answer was applied, 0 when stale, timed out or not
+ *         committable.
+ */
 int sb_owner_ack(sb_physical_owner *o,
 		 sb_music_owner prev,
 		 uint64_t adapter,
@@ -746,6 +1075,23 @@ int sb_owner_ack(sb_physical_owner *o,
 	return advance(o);
 }
 
+/**
+ * @brief Voluntarily releases playback ownership.
+ *
+ * Requires the producer stopped, hooks released and decoder quiescent.
+ * Leaves no owner and an idle baseline so the next request can commit
+ * directly, and advances the generation.
+ *
+ * @param o Connected arbiter.
+ * @param who Current owner releasing playback.
+ * @param adapter Adapter incarnation registered for who.
+ * @param gen Current ownership generation.
+ * @param conn Current connection generation.
+ * @param producer Nonzero when the audio producer has stopped.
+ * @param hooks Nonzero when the adapter released its hooks.
+ * @param decoder Nonzero when the decoder is quiescent.
+ * @return 1 when released, 0 when refused.
+ */
 int sb_owner_release(sb_physical_owner *o,
 		     sb_music_owner who,
 		     uint64_t adapter,
@@ -768,6 +1114,19 @@ int sb_owner_release(sb_physical_owner *o,
 	return 1;
 }
 
+/**
+ * @brief Removes the registration of an adapter that has died.
+ *
+ * If the adapter was the current owner its yield is revoked and the
+ * generation advances, so nothing can start until the player is proven idle
+ * again; if it was the requested owner the pending yield is refused.
+ *
+ * @param o Enabled arbiter.
+ * @param who Owner whose adapter crashed.
+ * @param adapter Adapter incarnation that crashed; must match the
+ *                registration.
+ * @return 1 when the registration was removed, 0 when it did not match.
+ */
 int sb_owner_crashed(sb_physical_owner *o, sb_music_owner who, uint64_t adapter)
 {
 	if (!o || !o->enabled || !owner_valid(who) || !adapter ||
@@ -788,6 +1147,13 @@ int sb_owner_crashed(sb_physical_owner *o, sb_music_owner who, uint64_t adapter)
 	return 1;
 }
 
+/**
+ * @brief Times out a pending yield request whose deadline has passed.
+ *
+ * @param o Arbiter; may be NULL.
+ * @param now Current monotonic time in milliseconds.
+ * @return 1 when a request timed out, 0 otherwise.
+ */
 int sb_owner_tick(sb_physical_owner *o, uint64_t now)
 {
 	if (!o || !o->enabled || o->value.yield != SB_YIELD_REQUESTED ||
@@ -800,6 +1166,16 @@ int sb_owner_tick(sb_physical_owner *o, uint64_t now)
 	return 1;
 }
 
+/**
+ * @brief Sets or clears the alarm/sleep admission hold.
+ *
+ * While held, new requests are refused and a pending yield is refused. The
+ * service loop re-applies the hold every tick, so the revision advances only
+ * on an actual state change.
+ *
+ * @param o Arbiter; may be NULL.
+ * @param hold Nonzero to hold admission, 0 to release it.
+ */
 void sb_owner_suspend(sb_physical_owner *o, int hold)
 {
 	if (!o || !o->enabled)
@@ -818,6 +1194,16 @@ void sb_owner_suspend(sb_physical_owner *o, int hold)
 		o->revision++;
 }
 
+/**
+ * @brief Checks whether who currently owns playback at gen and conn.
+ *
+ * @param o Arbiter; may be NULL.
+ * @param who Owner to test.
+ * @param gen Expected ownership generation.
+ * @param conn Expected connection generation.
+ * @return Nonzero when who is the registered, settled current owner at
+ *         exactly that generation and connection; otherwise 0.
+ */
 int sb_owner_controls(const sb_physical_owner *o,
 		      sb_music_owner who,
 		      uint64_t gen,
@@ -830,6 +1216,21 @@ int sb_owner_controls(const sb_physical_owner *o,
 	       o->value.yield == SB_YIELD_IDLE;
 }
 
+/**
+ * @brief Prepares a stream only when Music owns playback for its identity.
+ *
+ * Music entry point; does not bypass arbitration. Connection quiescence must
+ * still be confirmed separately with sb_transport_quiescent().
+ *
+ * @param t Transport.
+ * @param o Ownership arbiter.
+ * @param id Stream identity; its owner and connection generations are
+ *           checked against o.
+ * @param codec SlimProto codec: 'm', 'f' or 'o'.
+ * @param now Current monotonic time in milliseconds.
+ * @return Result of sb_transport_prepare(), or 0 when Music does not own
+ *         playback.
+ */
 int sb_transport_owned_prepare(sb_transport *t,
 			       const sb_physical_owner *o,
 			       const sb_music_stream_id *id,
@@ -844,6 +1245,20 @@ int sb_transport_owned_prepare(sb_transport *t,
 	return sb_transport_prepare(t, id, codec, now);
 }
 
+/**
+ * @brief Records a strm command only when Music is allowed to issue it.
+ *
+ * Music must own playback for the stream identity. During a pending yield
+ * away from Music, 'q' and 'f' are still allowed so yield cleanup can stop
+ * the previous Music decoder, but nothing can start it.
+ *
+ * @param t Transport.
+ * @param o Ownership arbiter; may be NULL.
+ * @param id Stream identity; may be NULL.
+ * @param cmd strm command character.
+ * @param now Current monotonic time in milliseconds.
+ * @return Result of sb_transport_command(), or 0 when not permitted.
+ */
 int sb_transport_owned_command(sb_transport *t,
 			       const sb_physical_owner *o,
 			       const sb_music_stream_id *id,

@@ -1,3 +1,4 @@
+/* Bounded PNG/JPEG resizing to PNG for svgpngrenderer (see raster.c). */
 #ifndef SB_RASTER_H
 #define SB_RASTER_H
 /* Consumes fd. The caller has already checked its type and compressed size. */

@@ -777,51 +777,134 @@ done:
 }
 
 /**
- * @brief Handle an authenticated system-log API request.
- * @param connection Mongoose connection handling the request.
- * @param request HTTP request to process.
- * @return Nonzero when the request belongs to the log API.
+ * @brief Serves the crash-report list or one crash report download.
+ *
+ * /api/logs/crashlogs returns JSON {"files":[{name,size,modified}],
+ * "truncated"} for up to 256 valid archive entries.
+ * /api/logs/crashlogs/download?file=NAME streams one report as an attachment
+ * after checking the name and that it is a regular, single-link file owned by
+ * the effective user and at most 64 MiB. The verified inode is pinned via
+ * /proc/self/fd so a user-supplied path is never reopened; Mongoose streams
+ * from its own duplicate rather than a whole-file buffer.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed GET request.
  */
-static void serve_crash_archive(struct mg_connection *c,struct mg_http_message *m)
+static void serve_crash_archive(struct mg_connection *c,
+				struct mg_http_message *m)
 {
-    int directory=sb_crash_archive_open(0);
-    if(equal(m->uri,"/api/logs/crashlogs/download")){
-        char name[192],pinned[64],headers[384];struct stat st;
-        int n=mg_http_get_var(&m->query,"file",name,sizeof name);
-        if(n<=0||(size_t)n!=strlen(name)||!sb_crash_archive_name(name)){
-            if(directory>=0)close(directory);
-            mg_http_reply(c,400,"Content-Type: application/json\r\nCache-Control: no-store\r\n","{\"error\":\"Invalid crash report name\"}");return;
-        }
-        int fd=directory>=0?openat(directory,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC):-1;
-        if(directory>=0)close(directory);
-        if(fd<0||fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||st.st_nlink!=1||st.st_size>64*1024*1024){
-            if(fd>=0)close(fd);
-            mg_http_reply(c,404,"Content-Type: application/json\r\nCache-Control: no-store\r\n","{\"error\":\"Crash report unavailable\"}");return;
-        }
-        /* Pin the already verified inode; never reopen a user-supplied path.
-         * Mongoose streams from its own duplicate, not a whole-file buffer. */
-        snprintf(pinned,sizeof pinned,"/proc/self/fd/%d",fd);
-        snprintf(headers,sizeof headers,"Content-Disposition: attachment; filename=\"%s\"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",name);
-        struct mg_http_serve_opts options={0};options.extra_headers=headers;
-        mg_http_serve_file(c,m,pinned,&options);close(fd);return;
-    }
-    char *buffer=malloc(65536);if(!buffer){if(directory>=0)close(directory);mg_http_reply(c,503,"","{}");return;}
-    Json json={buffer,0,65536,0};json_add(&json,"{\"files\":[");unsigned count=0;int truncated=0;
-    DIR *entries=directory>=0?fdopendir(directory):NULL;
-    if(!entries&&directory>=0)close(directory);
-    if(entries){struct dirent *entry;struct stat st;
-        while((entry=readdir(entries))){
-            if(!sb_crash_archive_name(entry->d_name)||fstatat(dirfd(entries),entry->d_name,&st,AT_SYMLINK_NOFOLLOW)||
-                !S_ISREG(st.st_mode)||st.st_uid!=geteuid()||st.st_nlink!=1)continue;
-            if(count>=256){truncated=1;break;}
-            if(count++)json_add(&json,",");
-            json_add(&json,"{\"name\":");json_string(&json,entry->d_name);
-            json_add(&json,",\"size\":%lld,\"modified\":%lld}",(long long)st.st_size,(long long)st.st_mtime);
-        }closedir(entries);
-    }
-    json_add(&json,"],\"truncated\":%s}",truncated?"true":"false");send_json(c,&json);free(buffer);
+	int directory = sb_crash_archive_open(0);
+	if (equal(m->uri, "/api/logs/crashlogs/download")) {
+		char name[192], pinned[64], headers[384];
+		struct stat st;
+		int n = mg_http_get_var(&m->query, "file", name, sizeof name);
+		if (n <= 0 || (size_t)n != strlen(name) ||
+		    !sb_crash_archive_name(name)) {
+			if (directory >= 0)
+				close(directory);
+			mg_http_reply(
+				c,
+				400,
+				"Content-Type: "
+				"application/json\r\nCache-Control: "
+				"no-store\r\n",
+				"{\"error\":\"Invalid crash report name\"}");
+			return;
+		}
+		int fd = directory >= 0 ? openat(directory,
+						 name,
+						 O_RDONLY | O_NOFOLLOW |
+							 O_NONBLOCK | O_CLOEXEC)
+					: -1;
+		if (directory >= 0)
+			close(directory);
+		if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+		    st.st_uid != geteuid() || st.st_nlink != 1 ||
+		    st.st_size > 64 * 1024 * 1024) {
+			if (fd >= 0)
+				close(fd);
+			mg_http_reply(
+				c,
+				404,
+				"Content-Type: "
+				"application/json\r\nCache-Control: "
+				"no-store\r\n",
+				"{\"error\":\"Crash report unavailable\"}");
+			return;
+		}
+		/* Pin the already verified inode; never reopen a user-supplied
+		 * path. Mongoose streams from its own duplicate, not a
+		 * whole-file buffer. */
+		snprintf(pinned, sizeof pinned, "/proc/self/fd/%d", fd);
+		snprintf(headers,
+			 sizeof headers,
+			 "Content-Disposition: attachment; "
+			 "filename=\"%s\"\r\nCache-Control: "
+			 "no-store\r\nX-Content-Type-Options: nosniff\r\n",
+			 name);
+		struct mg_http_serve_opts options = {0};
+		options.extra_headers = headers;
+		mg_http_serve_file(c, m, pinned, &options);
+		close(fd);
+		return;
+	}
+	char *buffer = malloc(65536);
+	if (!buffer) {
+		if (directory >= 0)
+			close(directory);
+		mg_http_reply(c, 503, "", "{}");
+		return;
+	}
+	Json json = {buffer, 0, 65536, 0};
+	json_add(&json, "{\"files\":[");
+	unsigned count = 0;
+	int truncated = 0;
+	DIR *entries = directory >= 0 ? fdopendir(directory) : NULL;
+	if (!entries && directory >= 0)
+		close(directory);
+	if (entries) {
+		struct dirent *entry;
+		struct stat st;
+		while ((entry = readdir(entries))) {
+			if (!sb_crash_archive_name(entry->d_name) ||
+			    fstatat(dirfd(entries),
+				    entry->d_name,
+				    &st,
+				    AT_SYMLINK_NOFOLLOW) ||
+			    !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+			    st.st_nlink != 1)
+				continue;
+			if (count >= 256) {
+				truncated = 1;
+				break;
+			}
+			if (count++)
+				json_add(&json, ",");
+			json_add(&json, "{\"name\":");
+			json_string(&json, entry->d_name);
+			json_add(&json,
+				 ",\"size\":%lld,\"modified\":%lld}",
+				 (long long)st.st_size,
+				 (long long)st.st_mtime);
+		}
+		closedir(entries);
+	}
+	json_add(&json, "],\"truncated\":%s}", truncated ? "true" : "false");
+	send_json(c, &json);
+	free(buffer);
 }
 
+/**
+ * @brief Dispatches a system-log API request and sends the reply.
+ *
+ * Only GET is allowed (405 otherwise). Routes /api/logs/messages,
+ * /api/logs/dmesg and the crash-log endpoints; unknown sources get 404.
+ *
+ * @param connection Connection to reply on.
+ * @param request Parsed HTTP request.
+ * @return 1 when the URI belongs to the log API and was answered, 0 when it
+ *         is not a log endpoint.
+ */
 int logs_handle(struct mg_connection *connection,
 		struct mg_http_message *request)
 {
@@ -837,8 +920,10 @@ int logs_handle(struct mg_connection *connection,
 			      "{\"error\":\"Method not allowed\"}");
 		return 1;
 	}
-	if(equal(request->uri,"/api/logs/crashlogs")||equal(request->uri,"/api/logs/crashlogs/download")){
-		serve_crash_archive(connection,request);return 1;
+	if (equal(request->uri, "/api/logs/crashlogs") ||
+	    equal(request->uri, "/api/logs/crashlogs/download")) {
+		serve_crash_archive(connection, request);
+		return 1;
 	}
 	boot_id(current_boot, sizeof current_boot);
 	if (equal(request->uri, "/api/logs/messages"))

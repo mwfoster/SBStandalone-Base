@@ -4,6 +4,16 @@
 #include <assert.h>
 #include <stdio.h>
 
+/**
+ * @brief Verifies sb_public_ipv4() rejects non-public IPv4 ranges.
+ *
+ * Checks that unspecified, private, loopback, CGNAT, link-local,
+ * documentation, benchmarking, 6to4 relay, multicast and broadcast addresses
+ * are rejected, and that ordinary public addresses (including 172.32.1.1 just
+ * outside 172.16/12) are accepted.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	const unsigned char unsafe[][4] = {{0, 0, 0, 0},

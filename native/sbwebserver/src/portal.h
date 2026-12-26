@@ -1,3 +1,4 @@
+/* HTTPS secure portal: device identity, listener and status endpoints. */
 #ifndef SB_PORTAL_H
 #define SB_PORTAL_H
 #include "mongoose.h"

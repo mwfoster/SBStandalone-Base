@@ -1,3 +1,6 @@
+/* sb-terminal-helper: short-lived privileged helper started by sbwebserver
+ * for one web terminal session. It authenticates the user, starts a login
+ * shell on a PTY and relays SBT2 packets over the inherited IPC fd 3. */
 #include "account.h"
 static int sbt_report_fd = -1;
 #include "protocol.h"
@@ -18,12 +21,28 @@ static int sbt_report_fd = -1;
 static volatile sig_atomic_t stopping;
 static sbt_failure failure = {SBT_E_UNKNOWN, 0};
 
+/**
+ * @brief Records a failure in the global failure record and passes a result.
+ *
+ * @param reason Failure reason.
+ * @param error errno value or 0.
+ * @param result Value to return.
+ * @return result, unchanged.
+ */
 static int fail_result(sbt_reason reason, unsigned error, int result)
 {
 	sbt_fail(&failure, reason, error);
 	return result;
 }
 
+/**
+ * @brief Sends an SBT_DENIED packet carrying the global failure record.
+ *
+ * The payload is the reason and error as two big-endian 32-bit values.
+ * Sending is best effort and never blocks.
+ *
+ * @param fd IPC socket.
+ */
 static void send_denied(int fd)
 {
 	unsigned char packet[16], detail[8];
@@ -33,12 +52,22 @@ static void send_denied(int fd)
 	(void)send(fd, packet, n, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+/**
+ * @brief Signal handler for SIGTERM, SIGINT and SIGHUP; requests shutdown.
+ *
+ * @param sig Signal number (unused).
+ */
 static void stop(int sig)
 {
 	(void)sig;
 	stopping = 1;
 }
 
+/**
+ * @brief Returns the CLOCK_MONOTONIC time in milliseconds.
+ *
+ * @return Monotonic milliseconds since an unspecified start point.
+ */
 static uint64_t now_ms(void)
 {
 	struct timespec t;
@@ -46,12 +75,30 @@ static uint64_t now_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Signals a process group unless it is init's or the helper's own.
+ *
+ * @param pg Process group ID; values of 1 or less are ignored.
+ * @param sig Signal to send.
+ */
 static void group_signal(pid_t pg, int sig)
 {
 	if (pg > 1 && pg != getpgrp())
 		kill(-pg, sig);
 }
 
+/**
+ * @brief Reports a pre-exec failure from the shell child and exits.
+ *
+ * Writes the reason and error (big-endian 32-bit each) to the proof pipe so
+ * the parent can tell a failed setup from a successful exec, which closes
+ * the close-on-exec pipe without data.
+ *
+ * @param fd Write end of the proof pipe.
+ * @param reason Failure reason.
+ * @param error errno value or 0.
+ * @param code Exit status for _exit().
+ */
 static void child_fail(int fd, sbt_reason reason, unsigned error, int code)
 {
 	unsigned char detail[8];
@@ -61,6 +108,27 @@ static void child_fail(int fd, sbt_reason reason, unsigned error, int code)
 	_exit(code);
 }
 
+/**
+ * @brief Runs one complete terminal session over the IPC socket.
+ *
+ * Requires root and an AF_UNIX SOCK_SEQPACKET socket, scrubs inherited
+ * descriptors, disables core dumps, ties its life to the parent with
+ * PR_SET_PDEATHSIG, then authenticates the user. It opens a PTY owned by
+ * the user (root also needs a /etc/securetty entry when that file exists),
+ * forks the shell child and waits up to 5 s for proof that exec succeeded.
+ * It then sends SBT_READY with the shell PID, reports the PID through
+ * sbt_report_fd, and relays SBT_INPUT/RESIZE/CLOSE from the client and
+ * SBT_OUTPUT/GROUP to it until either side closes. Finally it sends
+ * SBT_EXIT when the shell status is known, signals only the session's
+ * process groups (HUP, TERM, then KILL) and reaps children.
+ *
+ * @param fd IPC socket (fd 3); closed only when the session reached the
+ *           relay loop.
+ * @return 0 for a normal session end; 40 authentication failed; 41
+ *         cancelled; 77-80 environment errors; 81-82 PTY setup errors; 85
+ *         shell start failed; 86-94 relay errors. The global failure record
+ *         describes early failures.
+ */
 int sbt_session_run(int fd)
 {
 	if (getuid() != 0 || geteuid() != 0)
@@ -180,7 +248,9 @@ int sbt_session_run(int fd)
 	unsigned char detail[8];
 	ssize_t evidence =
 		confirmed > 0 ? read(proof[0], detail, sizeof detail) : -1;
-	unsigned proof_error = confirmed==0 ? 0 : evidence < 0 ? (unsigned)errno : 0;
+	unsigned proof_error = confirmed == 0 ? 0
+			       : evidence < 0 ? (unsigned)errno
+					      : 0;
 	close(proof[0]);
 	if (evidence != 0) {
 		if (evidence == 8)
@@ -399,9 +469,25 @@ int sbt_session_run(int fd)
 	return result;
 }
 
-/* A per-session guardian owns only this helper tree. It never reaps webserver
- * firmware/image/music workers. Legacy kernels may lack subreaping; normal
- * children remain explicitly waited, orphan fallback belongs to system init. */
+/**
+ * @brief Entry point of the terminal helper: forks a worker and guards it.
+ *
+ * Must be invoked as "--ipc-fd 3" by root. A per-session guardian owns only
+ * this helper tree; it never reaps webserver firmware/image/music workers.
+ * The worker runs sbt_session_run() and sends SBT_DENIED on failure. The
+ * guardian learns the shell PID through a pipe, forwards stop requests to
+ * the worker, and if the worker dies abnormally kills the shell session.
+ * Legacy kernels may lack subreaping; normal children remain explicitly
+ * waited and orphan fallback belongs to system init. In
+ * SB_TERMINAL_TESTING builds it chroots into $SB_TERMINAL_TEST_ROOT.
+ *
+ * @param argc Argument count; must be 3.
+ * @param argv Must be {prog, "--ipc-fd", "3"}.
+ * @return The worker's exit status (128 + signal when killed); 77 for bad
+ *         arguments or privileges; 78 when descriptors cannot be scrubbed;
+ *         79 when the parent-death signal fails; 80 when the pipe or fork
+ *         fails.
+ */
 int main(int argc, char **argv)
 {
 	if (argc != 3 || strcmp(argv[1], "--ipc-fd") || strcmp(argv[2], "3") ||

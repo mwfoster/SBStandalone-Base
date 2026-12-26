@@ -1,3 +1,4 @@
+/* Host tests for the sbmusic resource IPC rendezvous socket and fd passing. */
 #define _POSIX_C_SOURCE 200809L
 #include "music_resource_ipc.h"
 #include <assert.h>
@@ -10,12 +11,24 @@
 #include <time.h>
 #include <unistd.h>
 
+/**
+ * @brief Sleeps for the given number of milliseconds.
+ *
+ * @param ms Delay in milliseconds; must be below 1000.
+ */
 static void pause_ms(unsigned ms)
 {
 	struct timespec t = {0, (long)ms * 1000000L};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Verifies a full rendezvous: connect, pass a socket, exchange a RESET.
+ *
+ * A forked child connects, pushes one end of a resource socketpair and sends
+ * RESET with sequence 7; the parent listens, accepts, takes and adopts the
+ * descriptor, receives the RESET and replies with an ACK the child checks.
+ */
 static void happy_path(void)
 {
 	pid_t child = fork();
@@ -73,17 +86,22 @@ static void happy_path(void)
 	       !WEXITSTATUS(status));
 }
 
+/**
+ * @brief Verifies a second listener is refused with EADDRINUSE.
+ */
 static void duplicate_refused(void)
 {
 	int first = sb_resource_rendezvous_listen();
 	assert(first >= 0);
 	errno = 0;
-	assert(sb_resource_rendezvous_listen() < 0 &&
-	       errno == EADDRINUSE);
+	assert(sb_resource_rendezvous_listen() < 0 && errno == EADDRINUSE);
 	close(first);
 	sb_resource_rendezvous_cleanup();
 }
 
+/**
+ * @brief Verifies a stale socket left by a dead listener is replaced.
+ */
 static void stale_replaced(void)
 {
 	int first = sb_resource_rendezvous_listen();
@@ -95,6 +113,13 @@ static void stale_replaced(void)
 	sb_resource_rendezvous_cleanup();
 }
 
+/**
+ * @brief Verifies connect, accept and descriptor-take time out as bounded.
+ *
+ * Connect with no listener fails after at least 300 ms (and well under 5 s),
+ * accept with no client fails after 200 ms, and taking a descriptor from a
+ * peer that sends none fails after 200 ms.
+ */
 static void timeouts(void)
 {
 	uint64_t start = 0;
@@ -120,6 +145,11 @@ static void timeouts(void)
 	sb_resource_rendezvous_cleanup();
 }
 
+/**
+ * @brief Verifies listening is refused when the IPC directory is mode 0755.
+ *
+ * Restores mode 0700 afterwards.
+ */
 static void loose_directory_refused(void)
 {
 	char path[256];
@@ -132,6 +162,11 @@ static void loose_directory_refused(void)
 	assert(chmod(getenv("SB_MUSIC_IPC_DIR"), 0700) == 0);
 }
 
+/**
+ * @brief Runs all rendezvous scenarios in a private SB_MUSIC_IPC_DIR.
+ *
+ * @return 0 when every scenario passes; aborts otherwise.
+ */
 int main(void)
 {
 	char template[] = "/tmp/sb-ipc-test-XXXXXX";
@@ -150,6 +185,7 @@ int main(void)
 	unlink(path);
 	rmdir(dir);
 	rmdir(template);
-	puts("resource rendezvous listen/accept/connect/fd-passing/refusal tests passed");
+	puts("resource rendezvous listen/accept/connect/fd-passing/refusal "
+	     "tests passed");
 	return 0;
 }

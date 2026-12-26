@@ -42,7 +42,16 @@ typedef struct {
 	int failed;
 } writer;
 
-/** Append formatted JSON; overflow is an error, never a truncated response. */
+/**
+ * @brief Appends printf-formatted JSON text to a bounded writer.
+ *
+ * Overflow is an error, never a truncated response: once output would not fit,
+ * w->failed is set and every later call becomes a no-op.
+ *
+ * @param w Writer whose buffer, capacity, fill level and failure flag are
+ *          updated in place.
+ * @param format printf format string, followed by its arguments.
+ */
 static void emit(writer *w, const char *format, ...)
 {
 	if (w->failed || w->used >= w->capacity)
@@ -57,7 +66,17 @@ static void emit(writer *w, const char *format, ...)
 		w->used += (size_t)n;
 }
 
-/** Parse a strict decimal protocol/configuration value within inclusive bounds.
+/**
+ * @brief Parses a strict decimal protocol or configuration value in a range.
+ *
+ * Rejects NULL, empty strings, a leading '+', leading blanks, trailing
+ * characters and values outside [low, high]. *value is untouched on failure.
+ *
+ * @param s Text to parse; may be NULL.
+ * @param low Smallest accepted value (inclusive).
+ * @param high Largest accepted value (inclusive).
+ * @param value Receives the parsed number on success.
+ * @return 1 on success, 0 if the text is not a valid in-range number.
  */
 static int number(const char *s, long low, long high, long *value)
 {
@@ -72,7 +91,17 @@ static int number(const char *s, long low, long high, long *value)
 	return 1;
 }
 
-/** Find one tagged LMS argument; command arrays are decoded by nowplaying.c. */
+/**
+ * @brief Finds the value of a tagged "key:value" LMS command argument.
+ *
+ * Command arrays are decoded by np_lms_arguments() in nowplaying.c; args[0]
+ * is the command name and is skipped. The first matching tag wins.
+ *
+ * @param args Decoded command arguments, each NUL-terminated.
+ * @param count Number of valid entries in args.
+ * @param key Tag name without the trailing colon.
+ * @return Pointer into args just after "key:", or NULL if the tag is absent.
+ */
 static const char *tag(char args[][512], int count, const char *key)
 {
 	size_t length = strlen(key);
@@ -82,7 +111,45 @@ static const char *tag(char args[][512], int count, const char *key)
 	return NULL;
 }
 
-/** Only explicit local source identifiers can enter persistence or JSON output.
+/**
+ * @brief Reads an optional numeric "key:value" tag of an alarm command.
+ *
+ * @param args Decoded command arguments, each NUL-terminated.
+ * @param count Number of valid entries in args.
+ * @param key Tag name without the trailing colon.
+ * @param low Smallest accepted value.
+ * @param high Largest accepted value.
+ * @param value Receives the parsed number when the tag is valid.
+ * @param valid Set to 0 when the tag is present but malformed or out of
+ *              range; left unchanged otherwise.
+ * @return 1 when the tag is present and valid, otherwise 0.
+ */
+static int number_tag(char args[][512],
+		      int count,
+		      const char *key,
+		      long low,
+		      long high,
+		      long *value,
+		      int *valid)
+{
+	const char *parameter = tag(args, count, key);
+	if (!parameter)
+		return 0;
+	if (number(parameter, low, high, value))
+		return 1;
+	*valid = 0;
+	return 0;
+}
+
+/**
+ * @brief Checks that an alarm sound source is one of the allowed identifiers.
+ *
+ * Only explicit local sources may enter persistence or JSON output:
+ * "CURRENT_PLAYLIST", "sb-tone://default" or "sbpreset://1" to
+ * "sbpreset://6". This also keeps the value safe to embed in JSON unescaped.
+ *
+ * @param source NUL-terminated source identifier.
+ * @return 1 if the source is allowed, 0 otherwise.
  */
 static int valid_source(const char *source)
 {
@@ -92,7 +159,13 @@ static int valid_source(const char *source)
 		source[11] >= '1' && source[11] <= '6');
 }
 
-/** Locate a configured alarm by its stable per-device numeric identity. */
+/**
+ * @brief Looks up a configured alarm by its stable per-device numeric ID.
+ *
+ * @param a Alarm manager to search.
+ * @param id Alarm ID; 0 never matches because it marks an empty slot.
+ * @return Pointer to the entry inside a, or NULL if no alarm has that ID.
+ */
 static alarm_entry *find_alarm(sb_alarms *a, unsigned id)
 {
 	for (unsigned i = 0; i < SB_ALARM_MAX; i++)
@@ -101,8 +174,18 @@ static alarm_entry *find_alarm(sb_alarms *a, unsigned id)
 	return NULL;
 }
 
-/** Atomic same-directory configuration/state save; no extended storage
- * required. */
+/**
+ * @brief Saves the configuration and alarm state to disk atomically.
+ *
+ * Writes "<path>.tmp.XXXXXX" in the same directory, fsyncs it and renames it
+ * over the configuration file, so no extended storage is required. The
+ * temporary file is removed on every failure path.
+ *
+ * @param a Alarm manager to save.
+ * @return 1 on success or when no path is configured (memory-only manager),
+ *         0 if the manager is blocked by an unreadable or corrupt file, or if
+ *         any write, sync or rename step failed.
+ */
 static int persist(sb_alarms *a)
 {
 	char temporary[550];
@@ -159,7 +242,20 @@ static int persist(sb_alarms *a)
 	return 0;
 }
 
-/** Compute a wall-clock occurrence in libc's configured local timezone/DST. */
+/**
+ * @brief Computes the next time an alarm fires after a given instant.
+ *
+ * Values of e->when below 86400 are seconds after local midnight and are
+ * resolved with libc's configured time zone and DST rules over the next eight
+ * days, honouring the weekday mask and skipping the date that already fired
+ * (last_date), so a repeated DST hour cannot fire twice. Values of 86400 or
+ * more are absolute Unix times for one-shot alarms.
+ *
+ * @param e Alarm entry to evaluate.
+ * @param after Instant (Unix time) that the occurrence must be later than.
+ * @return Unix time of the next occurrence, or 0 if the entry is empty,
+ *         disabled or has no matching day.
+ */
 static time_t occurrence(const alarm_entry *e, time_t after)
 {
 	if (!e->id || !e->enabled)
@@ -186,8 +282,16 @@ static time_t occurrence(const alarm_entry *e, time_t after)
 	return 0;
 }
 
-/** Recompute the earliest occurrence only after edits, transitions or clock
- * jumps. */
+/**
+ * @brief Recomputes the earliest upcoming alarm and clears the dirty flag.
+ *
+ * Called only after edits, transitions or clock jumps, not on every tick.
+ * Leaves no alarm planned while alarms are globally disabled or the wall
+ * clock is before 2020-01-01 (no plausible time yet after boot).
+ *
+ * @param a Alarm manager; next, next_slot and dirty are updated.
+ * @param now Current wall-clock time.
+ */
 static void plan(sb_alarms *a, time_t now)
 {
 	a->next = 0;
@@ -204,8 +308,20 @@ static void plan(sb_alarms *a, time_t now)
 	}
 }
 
-/** Load a bounded, versioned file. Corrupt files remain untouched and
- * read-only. */
+/**
+ * @brief Creates an alarm manager and loads its bounded, versioned file.
+ *
+ * A missing file yields default settings. A file that cannot be opened for
+ * any other reason, is not a regular file, exceeds 8 KiB or fails any
+ * validation leaves the manager with alarms disabled and marked blocked:
+ * the original file is kept untouched and is never overwritten by persist().
+ * Symlinks are refused (O_NOFOLLOW).
+ *
+ * @param path Configuration file path, or NULL/empty for a memory-only
+ *             manager that never writes to disk.
+ * @return Newly allocated manager to release with sb_alarms_close(), or
+ *         NULL if allocation fails or path is too long.
+ */
 sb_alarms *sb_alarms_open(const char *path)
 {
 	sb_alarms *a = calloc(1, sizeof *a);
@@ -330,20 +446,43 @@ sb_alarms *sb_alarms_open(const char *path)
 	return a;
 }
 
-/** Free in-memory scheduler state; the configuration file is retained. */
+/**
+ * @brief Frees the in-memory alarm manager.
+ *
+ * The configuration file is retained and not written.
+ *
+ * @param a Manager returned by sb_alarms_open(); may be NULL.
+ */
 void sb_alarms_close(sb_alarms *a)
 {
 	free(a);
 }
 
-/** Return whether an alarm is sounding or snoozing, for sleep-timer
- * arbitration. */
+/**
+ * @brief Reports whether an alarm is currently sounding or snoozed.
+ *
+ * Used by the sleep timer for arbitration.
+ *
+ * @param a Alarm manager; may be NULL.
+ * @return Nonzero if an alarm is active or snoozed, 0 otherwise or if a is
+ *         NULL.
+ */
 int sb_alarms_active(const sb_alarms *a)
 {
 	return a && a->phase;
 }
 
-/** Validate a staged backup and remove all live alarm authorization/state. */
+/**
+ * @brief Validates a staged alarm backup and clears its live state.
+ *
+ * Loads the file, disables all alarms globally, drops any active or snoozed
+ * alarm and transition serial, forgets every last-fired date, and rewrites
+ * the file in place so a restored backup cannot start sounding on its own.
+ *
+ * @param path Path of the staged alarm configuration file.
+ * @return 1 if the file was valid and rewritten, 0 if it could not be
+ *         loaded, failed validation or could not be saved.
+ */
 int sb_alarms_prepare_restore(const char *path)
 {
 	sb_alarms *a = sb_alarms_open(path);
@@ -364,8 +503,19 @@ int sb_alarms_prepare_restore(const char *path)
 	return ok;
 }
 
-/** Record one audio transition for the Jive bridge. Serial avoids duplicate
- * starts. */
+/**
+ * @brief Records one alarm audio transition for the Jive bridge.
+ *
+ * Sets the phase, end time and event name and increments the nonzero
+ * transition serial so AlarmPlayback.lua never acts on a start twice.
+ * Does not persist; callers save the state afterwards.
+ *
+ * @param a Alarm manager to update.
+ * @param event Event name published as sb_alarm_event ("start", "snooze",
+ *              "stop" or "dismiss").
+ * @param phase New phase: 0 idle, 1 active, 2 snoozed.
+ * @param end Wall-clock time at which the phase expires, or 0 when idle.
+ */
 static void
 transition(sb_alarms *a, const char *event, unsigned phase, time_t end)
 {
@@ -391,8 +541,25 @@ transition(sb_alarms *a, const char *event, unsigned phase, time_t end)
 	snprintf(a->event, sizeof a->event, "%s", event);
 }
 
-/** Advance without replaying old missed alarms or double-firing a repeated DST
- * hour. */
+/**
+ * @brief Advances the alarm scheduler by one event-loop tick.
+ *
+ * Detects wall-clock jumps against the monotonic clock and replans, keeping
+ * the remaining active or snooze time based on the monotonic deadline.
+ * Expires active alarms (stop) and snoozes (start again when connected,
+ * otherwise stop). Fires the planned alarm only if the player is connected,
+ * no alarm is active and it is at most 90 seconds late, so old missed alarms
+ * are never replayed. One-shot alarms are disabled once their time passes.
+ * Persists only on occurrences and transitions, never on idle ticks.
+ *
+ * @param a Alarm manager; may be NULL.
+ * @param wall Current wall-clock time.
+ * @param mono Current monotonic time in milliseconds.
+ * @param connected Nonzero when the local player is connected and can play
+ *                  the alarm.
+ * @return 1 if the scheduler state changed and status should be republished,
+ *         0 otherwise or if a is NULL.
+ */
 int sb_alarms_tick(sb_alarms *a, time_t wall, uint64_t mono, int connected)
 {
 	int changed = 0;
@@ -463,7 +630,18 @@ int sb_alarms_tick(sb_alarms *a, time_t wall, uint64_t mono, int connected)
 	return changed;
 }
 
-/** Build the ordinary server-owned Settings entry without patching stock Jive.
+/**
+ * @brief Builds the server-owned Settings menu entries for alarm and sleep.
+ *
+ * Produces the "Alarm Clock" item plus SB_SLEEP_MENU without patching stock
+ * Jive. Output is silently truncated by snprintf if capacity is too small.
+ *
+ * @param out Buffer that receives the JSON text.
+ * @param capacity Size of out in bytes.
+ * @param player Player ID inserted into the menustatus notification; must
+ *               not need JSON escaping.
+ * @param notification Nonzero for a ["menustatus",[...],"add",player]
+ *                     notification, 0 for a plain menu response object.
  */
 void sb_alarms_menu(char *out,
 		    size_t capacity,
@@ -487,7 +665,20 @@ void sb_alarms_menu(char *out,
 			 item);
 }
 
-/** Append stock v2 alarm metadata plus a private, bounded local playback event.
+/**
+ * @brief Appends alarm fields to a playerstatus JSON object.
+ *
+ * Adds the stock version 2 alarm metadata (alarm_state, alarm_next, ...)
+ * plus the private sb_alarm_* playback event fields consumed by
+ * AlarmPlayback.lua, inserted before the closing brace of json. Replans
+ * first if the schedule is dirty. json is left unchanged on failure.
+ *
+ * @param a Alarm manager; may be NULL.
+ * @param json NUL-terminated JSON object ending in '}'; extended in place.
+ * @param capacity Total size of the json buffer in bytes.
+ * @param now Current wall-clock time, used when replanning.
+ * @return 1 if the fields were appended, 0 if a is NULL, json does not end
+ *         in '}' or the result would not fit.
  */
 int sb_alarms_status(sb_alarms *a, char *json, size_t capacity, time_t now)
 {
@@ -539,7 +730,17 @@ int sb_alarms_status(sb_alarms *a, char *json, size_t capacity, time_t now)
 	return 1;
 }
 
-/** Emit a time-entry item using the stock SlimBrowser time input widget. */
+/**
+ * @brief Emits a menu item that uses the stock SlimBrowser time input.
+ *
+ * With id 0 the item adds a new enabled alarm and refreshes the window;
+ * otherwise it updates the time of that alarm and returns to the parent.
+ *
+ * @param w Writer that receives the JSON item.
+ * @param text Item label and input title; must not need JSON escaping.
+ * @param id Alarm ID to update, or 0 to add a new alarm.
+ * @param seconds Initial time of day in seconds after midnight.
+ */
 static void time_item(writer *w, const char *text, unsigned id, long seconds)
 {
 	emit(w,
@@ -557,7 +758,18 @@ static void time_item(writer *w, const char *text, unsigned id, long seconds)
 	     id ? "parent" : "refresh");
 }
 
-/** Generate one toggle using LMS action dictionaries and native checkbox style.
+/**
+ * @brief Emits a checkbox menu item with LMS on/off action dictionaries.
+ *
+ * When command is "alarm" the actions use the "alarm update" subcommand.
+ *
+ * @param w Writer that receives the JSON item.
+ * @param text Item label; must not need JSON escaping.
+ * @param command LMS command issued by both actions (e.g. "alarm",
+ *                "jivealarm").
+ * @param key Parameter set to 1 by the on action and 0 by the off action.
+ * @param id Alarm ID passed as the id parameter (0 for global settings).
+ * @param value Current checkbox state, 0 or 1.
  */
 static void toggle(writer *w,
 		   const char *text,
@@ -585,7 +797,20 @@ static void toggle(writer *w,
 	     key);
 }
 
-/** Build settings/edit/day/sound menus with the same LMS command vocabulary. */
+/**
+ * @brief Emits one alarm SlimBrowser menu as a JSON item_loop response.
+ *
+ * Supports the alarm settings root ("alarmsettings"), the default volume
+ * slider ("jivealarmvolume"), the weekday checklist ("jiveupdatealarmdays"),
+ * the sound source chooser ("playlists") and, for any other command with an
+ * alarm, the per-alarm edit menu. An unknown command without an alarm emits
+ * an empty item_loop.
+ *
+ * @param a Alarm manager providing global settings and the alarm list.
+ * @param command Menu to build.
+ * @param e Alarm being edited; may be NULL for the global menus.
+ * @param w Writer that receives the JSON response.
+ */
 static void menu(sb_alarms *a, const char *command, alarm_entry *e, writer *w)
 {
 	unsigned count = 0;
@@ -753,8 +978,27 @@ static void menu(sb_alarms *a, const char *command, alarm_entry *e, writer *w)
 	emit(w, "],\"count\":%u}", count);
 }
 
-/** Handle bounded LMS alarm queries/edits. Mutations roll back on write
- * failure. */
+/**
+ * @brief Handles an LMS alarm query or edit command.
+ *
+ * Recognises "alarm", "alarms", "alarmsettings", "jiveupdatealarm",
+ * "jiveupdatealarmdays", "jivealarmvolume" and "jivealarm". Queries return
+ * alarm lists or SlimBrowser menus; edits are validated, persisted and
+ * rolled back completely if validation or saving fails. Invalid requests,
+ * a mismatched player or output overflow produce an LMS error object.
+ *
+ * @param a Alarm manager owned by the event loop; may be NULL (treated as an
+ *          invalid request for alarm commands).
+ * @param json JSON-RPC request body; need not be NUL-terminated.
+ * @param length Length of json in bytes.
+ * @param player ID of the local player; requests naming another player are
+ *               rejected.
+ * @param out Buffer that receives the JSON result.
+ * @param capacity Size of out in bytes.
+ * @param now Current wall-clock time for snooze deadlines and replanning.
+ * @return 1 if the request was an alarm command and out was written, 0 if it
+ *         is not an alarm command (out untouched).
+ */
 int sb_alarms_request(sb_alarms *a,
 		      const char *json,
 		      size_t length,
@@ -928,48 +1172,75 @@ int sb_alarms_request(sb_alarms *a,
 			if (!e)
 				valid = 0;
 			if (valid) {
-#define SET_NUMBER(key, low, high, assignment)                                 \
-	if ((parameter = tag(args, count, key))) {                             \
-		if (!number(parameter, low, high, &value))                     \
-			valid = 0;                                             \
-		else {                                                         \
-			assignment;                                            \
-		}                                                              \
-	}
-				SET_NUMBER("time",
-					   0,
-					   INT_MAX,
-					   e->when = value < 86400
-							     ? value / 60 * 60
-							     : value;
-					   e->last_date = 0)
-				SET_NUMBER("enabled",
-					   0,
-					   1,
-					   e->enabled = (unsigned)value)
-				SET_NUMBER("repeat",
-					   0,
-					   1,
-					   e->repeat = (unsigned)value)
-				SET_NUMBER("volume",
-					   0,
-					   100,
-					   e->volume = (int)value)
-				SET_NUMBER("usedefaultvolume",
-					   0,
-					   1,
-					   if (value) e->volume = -1)
-				SET_NUMBER("shufflemode",
-					   0,
-					   2,
-					   e->shuffle = (unsigned)value)
-				SET_NUMBER(
-					"dowAdd", 0, 6, e->days |= 1u << value)
-				SET_NUMBER("dowDel",
-					   0,
-					   6,
-					   e->days &= ~(1u << value))
-#undef SET_NUMBER
+				if (number_tag(args,
+					       count,
+					       "time",
+					       0,
+					       INT_MAX,
+					       &value,
+					       &valid)) {
+					e->when = value < 86400
+							  ? value / 60 * 60
+							  : value;
+					e->last_date = 0;
+				}
+				if (number_tag(args,
+					       count,
+					       "enabled",
+					       0,
+					       1,
+					       &value,
+					       &valid))
+					e->enabled = (unsigned)value;
+				if (number_tag(args,
+					       count,
+					       "repeat",
+					       0,
+					       1,
+					       &value,
+					       &valid))
+					e->repeat = (unsigned)value;
+				if (number_tag(args,
+					       count,
+					       "volume",
+					       0,
+					       100,
+					       &value,
+					       &valid))
+					e->volume = (int)value;
+				if (number_tag(args,
+					       count,
+					       "usedefaultvolume",
+					       0,
+					       1,
+					       &value,
+					       &valid) &&
+				    value)
+					e->volume = -1;
+				if (number_tag(args,
+					       count,
+					       "shufflemode",
+					       0,
+					       2,
+					       &value,
+					       &valid))
+					e->shuffle = (unsigned)value;
+				if (number_tag(args,
+					       count,
+					       "dowAdd",
+					       0,
+					       6,
+					       &value,
+					       &valid))
+					e->days |= 1u << value;
+				if (number_tag(args,
+					       count,
+					       "dowDel",
+					       0,
+					       6,
+					       &value,
+					       &valid))
+					e->days &= ~(1u << value);
 				if ((parameter = tag(args, count, "dow"))) {
 					e->days = 0;
 					while (*parameter) {

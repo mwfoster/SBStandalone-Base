@@ -1,3 +1,5 @@
+/* Now Playing manager for sbbase: source leases, playback state, player
+ * power/volume, the Now Playing HTTP API and shared LMS JSON helpers. */
 #ifndef NOWPLAYING_H
 #define NOWPLAYING_H
 
@@ -88,8 +90,8 @@ const np_status *np_current(np_manager *m);
 int np_player_power(np_manager *m);
 int np_player_volume(np_manager *m);
 uint32_t np_player_sequence(np_manager *m);
-int np_set_player_power(np_manager *m,int on,uint32_t sequence);
-int np_set_player_volume(np_manager *m,int volume,uint32_t sequence);
+int np_set_player_power(np_manager *m, int on, uint32_t sequence);
+int np_set_player_volume(np_manager *m, int volume, uint32_t sequence);
 uint64_t np_position(np_manager *m);
 int np_expire(np_manager *m);
 int np_demo(np_manager *m);
@@ -109,14 +111,20 @@ int np_lms_arguments(const char *json,
 		     size_t capacity,
 		     char arguments[][512],
 		     int maximum);
+
 /* Reuse the same bounded tokenizer/escaping for native protocol adapters. */
-typedef struct { char channel[64], client[32], response[160], unsubscribe[160], id[96]; } np_lms_envelope;
-int np_lms_envelope_read(const char *,size_t,np_lms_envelope *);
-size_t np_json_escape(char *,size_t,const char *);
+typedef struct {
+	char channel[64], client[32], response[160], unsubscribe[160], id[96];
+} np_lms_envelope;
+
+int np_lms_envelope_read(const char *, size_t, np_lms_envelope *);
+size_t np_json_escape(char *, size_t, const char *);
 /* Bounded decoder for one trusted provider metadata projection. */
-int np_json_first_item_field(const char *,size_t,const char *,char *,size_t);
-int np_json_item_field(const char *,size_t,unsigned,const char *,char *,size_t);
-int np_json_root_field(const char *,size_t,const char *,char *,size_t);
+int np_json_first_item_field(
+	const char *, size_t, const char *, char *, size_t);
+int np_json_item_field(
+	const char *, size_t, unsigned, const char *, char *, size_t);
+int np_json_root_field(const char *, size_t, const char *, char *, size_t);
 
 /* Returns an HTTP status code and writes a JSON response. changed is set when
  * SqueezePlay-visible state changed. */

@@ -34,11 +34,23 @@
  * but redirect hops may not reach loopback, link-local, multicast or (when the
  * origin was public) private addresses, and never the device's own service
  * ports (SB-007). */
-static curl_socket_t legacy_socket(void *data,
-				   curlsocktype purpose,
-				   struct curl_sockaddr *address);
+static curl_socket_t
+legacy_socket(void *data, curlsocktype purpose, struct curl_sockaddr *address);
 
-/** Enforce opt-in public destinations on actual sockets, including redirects.
+/**
+ * @brief libcurl open-socket callback that only allows public web servers.
+ *
+ * Used for opt-in public fetches (artwork, plain HTTP, HLS and requests with
+ * X-SB-Public-Fetch). It runs for the real socket of every hop, redirects
+ * included, so DNS answers cannot bypass the policy. Only IPv4 addresses that
+ * sb_public_ipv4() accepts, on port 80 or 443, are allowed. In
+ * SB_PROXY_TESTING builds, the two loopback ports listed in
+ * SB_PROXY_TEST_PORTS are also allowed; shipped binaries never contain this.
+ *
+ * @param data CURLOPT_OPENSOCKETDATA; unused.
+ * @param purpose Socket purpose; unused.
+ * @param address Resolved destination address.
+ * @return A new socket, or CURL_SOCKET_BAD to refuse the destination.
  */
 static curl_socket_t public_image_socket(void *data,
 					 curlsocktype purpose,
@@ -93,7 +105,7 @@ typedef struct {
 	int fd;
 	int started;
 	int status;
-    sb_http_trace trace;
+	sb_http_trace trace;
 
 	char headers[MAX_HEADERS + 1];
 
@@ -118,8 +130,9 @@ static const char *ca_bundle = NULL;
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle log line.
- * @param format Input text for format.
+ * @brief Writes one "[sbproxy] "-prefixed, newline-terminated line to stderr.
+ *
+ * @param format printf-style format string, followed by its arguments.
  */
 static void log_line(const char *format, ...)
 {
@@ -139,11 +152,15 @@ static void log_line(const char *format, ...)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Send all.
- * @param fd Open file descriptor.
- * @param data Data supplied to the operation.
- * @param length Size or count for length.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Sends a whole buffer on a socket, retrying after EINTR.
+ *
+ * Uses MSG_NOSIGNAL, so a closed peer does not raise SIGPIPE. Blocks until
+ * everything is sent or the send fails.
+ *
+ * @param fd Connected socket.
+ * @param data Bytes to send.
+ * @param length Number of bytes in data.
+ * @return 0 when everything was sent, -1 on error or when send() returns 0.
  */
 static int send_all(int fd, const void *data, size_t length)
 {
@@ -168,10 +185,13 @@ static int send_all(int fd, const void *data, size_t length)
 }
 
 /**
- * @brief Send error.
- * @param fd Open file descriptor.
- * @param code Status or response code.
- * @param reason Input text for reason.
+ * @brief Sends an empty-body HTTP error response with Connection: close.
+ *
+ * Send errors are ignored; fd is not closed.
+ *
+ * @param fd Connected client socket.
+ * @param code HTTP status code.
+ * @param reason Reason phrase for the status line.
  */
 static void send_error(int fd, int code, const char *reason)
 {
@@ -198,9 +218,14 @@ static void send_error(int fd, int code, const char *reason)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Check whether static hop header.
- * @param name Name of the item to process.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Tells whether a header name is a fixed hop-by-hop header.
+ *
+ * Covers the RFC 7230 hop-by-hop headers, compared case-insensitively.
+ * Headers nominated by a Connection field are checked separately by
+ * connection_contains().
+ *
+ * @param name NUL-terminated header name.
+ * @return 1 when the header must not be forwarded, 0 otherwise.
  */
 static int is_static_hop_header(const char *name)
 {
@@ -214,11 +239,13 @@ static int is_static_hop_header(const char *name)
 }
 
 /**
- * @brief Get header name.
- * @param line Input text for line.
- * @param name Name of the item to process.
- * @param capacity Size or count for capacity.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Copies the name part (before the colon) of a header line.
+ *
+ * @param line Header line.
+ * @param name Receives the NUL-terminated name on success.
+ * @param capacity Size of name in bytes, including the terminator.
+ * @return 1 on success, 0 when the line has no colon, starts with one or the
+ *         name does not fit.
  */
 static int get_header_name(const char *line, char *name, size_t capacity)
 {
@@ -242,10 +269,14 @@ static int get_header_name(const char *line, char *name, size_t capacity)
 }
 
 /**
- * @brief Handle token contains.
- * @param tokens Input text for tokens.
- * @param name Name of the item to process.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tells whether a comma-separated header value lists a token.
+ *
+ * Matching is case-insensitive and ignores surrounding spaces and tabs. The
+ * scan stops at the end of the header line (CR or LF).
+ *
+ * @param tokens Header value, possibly followed by further header lines.
+ * @param name Token to look for.
+ * @return 1 when the token is listed, 0 otherwise.
  */
 static int token_contains(const char *tokens, const char *name)
 {
@@ -275,7 +306,8 @@ static int token_contains(const char *tokens, const char *name)
 		}
 
 		/* Connection tokens end at this header's line boundary. */
-		if (*delimiter != ',') break;
+		if (*delimiter != ',')
+			break;
 		tokens = delimiter + 1;
 	}
 
@@ -283,9 +315,14 @@ static int token_contains(const char *tokens, const char *name)
 }
 
 /**
- * @brief Match nominations from every Connection header field.
- * @param headers Input text for headers.
- * @return Nonzero when a Connection field nominates the header.
+ * @brief Tells whether any Connection header field nominates a header name.
+ *
+ * Checks every "Connection:" line, so the nominated headers are treated as
+ * hop-by-hop and are not forwarded.
+ *
+ * @param headers CRLF-separated header block.
+ * @param name Header name to look for.
+ * @return 1 when a Connection field lists name, 0 otherwise.
  */
 static int connection_contains(const char *headers, const char *name)
 {
@@ -309,11 +346,12 @@ static int connection_contains(const char *headers, const char *name)
 	return 0;
 }
 
-
 /**
- * @brief Handle reason phrase.
- * @param status Numeric value for status.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the reason phrase sent for an upstream status code.
+ *
+ * @param status HTTP status code.
+ * @return Static phrase for 200, 206, 304, 400, 404 and 416, and
+ *         "Upstream Response" for all others; never NULL.
  */
 static const char *reason_phrase(int status)
 {
@@ -346,9 +384,14 @@ static const char *reason_phrase(int status)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle emit headers.
- * @param ctx Operation context.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Sends the status line and filtered upstream headers to the client.
+ *
+ * Forwards every collected header except hop-by-hop headers and those named
+ * in a Connection field, then ends with "Connection: close". Sets
+ * ctx->started on success, so later errors are not answered with a 502.
+ *
+ * @param ctx Transfer context holding the status and collected headers.
+ * @return 0 on success, -1 when a header line is too long or a send fails.
  */
 static int emit_headers(transfer_ctx *ctx)
 {
@@ -410,12 +453,21 @@ static int emit_headers(transfer_ctx *ctx)
 }
 
 /**
- * @brief Handle the header callback.
- * @param data Data supplied to the operation.
- * @param size Size of the supplied buffer or object.
- * @param count Size or count for count.
- * @param opaque Object referenced by opaque.
- * @return Number of bytes or items produced by the operation.
+ * @brief libcurl header callback that collects and relays response headers.
+ *
+ * Each status line (also of redirects and 1xx responses) resets the
+ * collected headers. At the blank line ending the headers, 1xx responses and
+ * redirects that libcurl follows are skipped. A 200 SVG response for an
+ * artwork request is answered with a 302 to the sbwebserver
+ * /api/image/render endpoint (the body is then dropped); all other final
+ * responses are passed to emit_headers().
+ *
+ * @param data Header line bytes; not NUL-terminated.
+ * @param size Item size in bytes.
+ * @param count Number of items.
+ * @param opaque The transfer_ctx of the request.
+ * @return size * count to continue, or 0 to abort when the headers exceed
+ *         MAX_HEADERS, the redirect does not fit or a send fails.
  */
 static size_t header_cb(char *data, size_t size, size_t count, void *opaque)
 {
@@ -431,7 +483,7 @@ static size_t header_cb(char *data, size_t size, size_t count, void *opaque)
 		const char *space = memchr(data, ' ', length);
 
 		ctx->status = space ? atoi(space + 1) : 0;
-        sb_trace_header(&ctx->trace,ctx->status,data,length);
+		sb_trace_header(&ctx->trace, ctx->status, data, length);
 		ctx->length = 0;
 		ctx->headers[0] = '\0';
 		ctx->svg = 0;
@@ -445,12 +497,13 @@ static size_t header_cb(char *data, size_t size, size_t count, void *opaque)
 	 * Do not forward informational or redirect headers because
 	 * libcurl handles redirects internally.
 	 */
-    sb_trace_header(&ctx->trace,0,data,length);
+	sb_trace_header(&ctx->trace, 0, data, length);
 	if ((length == 2 && data[0] == '\r' && data[1] == '\n') ||
 	    (length == 1 && data[0] == '\n')) {
 
 		if ((ctx->status >= 100 && ctx->status < 200) ||
-		    (!ctx->repository_fetch && ctx->status >= 300 && ctx->status < 400)) {
+		    (!ctx->repository_fetch && ctx->status >= 300 &&
+		     ctx->status < 400)) {
 			return length;
 		}
 
@@ -520,12 +573,16 @@ static size_t header_cb(char *data, size_t size, size_t count, void *opaque)
 }
 
 /**
- * @brief Handle the body callback.
- * @param data Data supplied to the operation.
- * @param size Size of the supplied buffer or object.
- * @param count Size or count for count.
- * @param opaque Object referenced by opaque.
- * @return Number of bytes or items produced by the operation.
+ * @brief libcurl write callback that streams the response body to the client.
+ *
+ * Bodies of redirects are discarded. Before the headers have been sent, and
+ * after an SVG redirect, the transfer is aborted.
+ *
+ * @param data Body bytes.
+ * @param size Item size in bytes.
+ * @param count Number of items.
+ * @param opaque The transfer_ctx of the request; ctx->bytes is updated.
+ * @return size * count to continue, or 0 to abort the transfer.
  */
 static size_t body_cb(char *data, size_t size, size_t count, void *opaque)
 {
@@ -561,12 +618,18 @@ static size_t body_cb(char *data, size_t size, size_t count, void *opaque)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle receive request.
- * @param fd Open file descriptor.
- * @param request Mutable text buffer for request.
- * @param capacity Size or count for capacity.
- * @param length_out Object referenced by length out.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads from the client until the end of the HTTP request headers.
+ *
+ * The buffer is kept NUL-terminated. Bytes after the blank line may also be
+ * read. The socket's receive timeout set by main() bounds the wait.
+ *
+ * @param fd Connected client socket.
+ * @param request Buffer that receives the request.
+ * @param capacity Size of request in bytes; at most capacity - 1 bytes are
+ *                 read.
+ * @param length_out Receives the number of bytes read on success.
+ * @return 0 when a complete header block was read, 1 when the buffer filled
+ *         first, -1 on error, timeout or EOF.
  */
 static int
 receive_request(int fd, char *request, size_t capacity, size_t *length_out)
@@ -600,14 +663,22 @@ receive_request(int fd, char *request, size_t capacity, size_t *length_out)
 }
 
 /**
- * @brief Build request headers.
- * @param request Mutable text buffer for request.
- * @param public_only Restrict public fetches to non-credential image headers.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Builds the list of client request headers to forward upstream.
+ *
+ * Skips the request line, Host, the internal X-SB-Public-Fetch and
+ * X-SB-Trace-Id headers, hop-by-hop headers and those named in a Connection
+ * field. For public fetches only Range, If-Range, Accept, Accept-Encoding,
+ * User-Agent, If-None-Match and If-Modified-Since are forwarded, so no
+ * credentials or cookies leave the device.
+ *
+ * @param request Copy of the request; modified by strtok_r.
+ * @param original Unmodified request, used to read Connection fields.
+ * @param public_only Non-zero to forward only the allowlisted headers.
+ * @return Header list to be freed with curl_slist_free_all(), or NULL when
+ *         no header is forwarded or memory runs out.
  */
-static struct curl_slist *build_request_headers(char *request,
-                                               const char *original,
-                                               int public_only)
+static struct curl_slist *
+build_request_headers(char *request, const char *original, int public_only)
 {
 	struct curl_slist *result = NULL;
 	char *save = NULL;
@@ -633,7 +704,7 @@ static struct curl_slist *build_request_headers(char *request,
 		     !strcasecmp(name, "If-Modified-Since")) &&
 		    strcasecmp(name, "host") &&
 		    strcasecmp(name, "x-sb-public-fetch") &&
-            strcasecmp(name, "x-sb-trace-id") &&
+		    strcasecmp(name, "x-sb-trace-id") &&
 		    !is_static_hop_header(name) &&
 		    !connection_contains(original, name)) {
 
@@ -657,10 +728,15 @@ static struct curl_slist *build_request_headers(char *request,
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Send health response.
- * @param fd Open file descriptor.
- * @param head Numeric value for head.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Answers the local /health endpoint.
+ *
+ * The body lists the sbproxy, libcurl and TLS versions. Response headers
+ * advertise the supported features (public, repository and firmware fetches
+ * and AAC/MP3/TS HLS). For HEAD, Content-Length is sent as 0.
+ *
+ * @param fd Connected client socket.
+ * @param head Non-zero for a HEAD request: the body is not sent.
+ * @return 0 on success, -1 when a send fails.
  */
 static int send_health_response(int fd, int head)
 {
@@ -712,7 +788,7 @@ static int send_health_response(int fd, int head)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle release worker.
+ * @brief Decrements the active worker count under the worker mutex.
  */
 static void release_worker(void)
 {
@@ -728,13 +804,23 @@ static void release_worker(void)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle configure curl.
- * @param curl Object referenced by curl.
- * @param url URL to process.
- * @param headers Object referenced by headers.
- * @param transfer Object referenced by transfer.
- * @param is_head Flag controlling whether the indicated behavior is enabled.
- * @param error_buffer Mutable text buffer for error buffer.
+ * @brief Applies the common transfer options to a curl handle.
+ *
+ * Sets the URL, headers, GET or HEAD, redirects (up to 8), a 15 s connect
+ * timeout, IPv4 only, the shared TLS 1.2 cipher list (legacy RSA only with
+ * AES-GCM; TLS versions unchanged) and the header and body callbacks.
+ * Certificate and hostname verification are deliberately disabled for
+ * compatibility with chains this wolfSSL build rejects: the stream is
+ * encrypted but the server is not authenticated. The caller adds the
+ * destination policy afterwards.
+ *
+ * @param curl Easy handle to configure.
+ * @param url Absolute upstream URL; must outlive the transfer.
+ * @param headers Request headers to send, or NULL; must outlive the transfer.
+ * @param transfer Context passed to the header and body callbacks.
+ * @param is_head Non-zero to send HEAD instead of GET.
+ * @param error_buffer Buffer of at least CURL_ERROR_SIZE bytes that receives
+ *                     libcurl's detailed error text.
  */
 static void configure_curl(CURL *curl,
 			   const char *url,
@@ -760,7 +846,8 @@ static void configure_curl(CURL *curl,
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
 	/* Legacy RSA is permitted only with authenticated AES-GCM encryption;
-	 * modern defaults remain preferred. This does not change TLS versions. */
+	 * modern defaults remain preferred. This does not change TLS versions.
+	 */
 	curl_easy_setopt(curl, CURLOPT_SSL_CIPHER_LIST, SBPROXY_TLS12_CIPHERS);
 
 	curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -794,9 +881,24 @@ static void configure_curl(CURL *curl,
 	}
 }
 
-static curl_socket_t legacy_socket(void *data,
-				   curlsocktype purpose,
-				   struct curl_sockaddr *address)
+/**
+ * @brief libcurl open-socket callback for legacy compatibility-proxy streams.
+ *
+ * The first destination is the caller's choice, but loopback service ports
+ * 3483, 8765 and 9000 are always refused (SB-007). Redirect hops may not
+ * reach loopback, "this network", link-local or multicast addresses, nor any
+ * private address when the first hop was public. IPv6 is refused. In
+ * SB_PROXY_TESTING builds the loopback ports in SB_PROXY_TEST_PORTS are
+ * allowed.
+ *
+ * @param data The transfer_ctx; its hop counter and initial_public are
+ *             updated.
+ * @param purpose Socket purpose; unused.
+ * @param address Resolved destination address.
+ * @return A new socket, or CURL_SOCKET_BAD to refuse the destination.
+ */
+static curl_socket_t
+legacy_socket(void *data, curlsocktype purpose, struct curl_sockaddr *address)
 {
 	transfer_ctx *ctx = data;
 	(void)purpose;
@@ -811,7 +913,8 @@ static curl_socket_t legacy_socket(void *data,
 	unsigned one = 0, two = 0;
 	if (ports && sscanf(ports, "%u,%u", &one, &two) == 2 && ip[0] == 127 &&
 	    (port == one || port == two))
-		return socket(address->family, address->socktype, address->protocol);
+		return socket(
+			address->family, address->socktype, address->protocol);
 #endif
 	if (ip[0] == 127 && (port == 3483 || port == 8765 || port == 9000))
 		return CURL_SOCKET_BAD;
@@ -826,7 +929,20 @@ static curl_socket_t legacy_socket(void *data,
 	return socket(address->family, address->socktype, address->protocol);
 }
 
-/** Abort transfers whose client has gone away, at most once a second. */
+/**
+ * @brief libcurl transfer-info callback that aborts when the client is gone.
+ *
+ * Peeks at the client socket at most once per second (SB-015). Unlike the
+ * HLS relay, unread client input does not count as a disconnect.
+ *
+ * @param data The transfer_ctx of the request.
+ * @param dltotal Expected download size; unused.
+ * @param dlnow Bytes downloaded so far; unused.
+ * @param ultotal Expected upload size; unused.
+ * @param ulnow Bytes uploaded so far; unused.
+ * @return Non-zero to abort when the client closed the connection or the
+ *         socket failed, 0 otherwise.
+ */
 static int client_alive_cb(void *data,
 			   curl_off_t dltotal,
 			   curl_off_t dlnow,
@@ -853,10 +969,11 @@ static int client_alive_cb(void *data,
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle elapsed ms.
- * @param start Object referenced by start.
- * @param end Object referenced by end.
- * @return Value produced by the operation.
+ * @brief Computes the time between two timespec values in milliseconds.
+ *
+ * @param start Earlier time.
+ * @param end Later time.
+ * @return end - start in milliseconds; negative if end is earlier.
  */
 static long elapsed_ms(const struct timespec *start, const struct timespec *end)
 {
@@ -865,9 +982,14 @@ static long elapsed_ms(const struct timespec *start, const struct timespec *end)
 }
 
 /**
- * @brief Handle log request.
- * @param method Input text for method.
- * @param target Input text for target.
+ * @brief Logs the method and proxied path of a request, without its query.
+ *
+ * Skips the first seven characters of target (the "/https/" prefix), shows
+ * at most 512 characters of the path and replaces any query with
+ * "[query redacted]", because queries may contain tokens.
+ *
+ * @param method Request method.
+ * @param target Request target; must be at least seven characters long.
  */
 static void log_request(const char *method, const char *target)
 {
@@ -892,12 +1014,16 @@ static void log_request(const char *method, const char *target)
 }
 
 /**
- * @brief Handle log transfer result.
- * @param result Input value for result.
- * @param error_buffer Input text for error buffer.
- * @param transfer Object referenced by transfer.
- * @param start Object referenced by start.
- * @param end Object referenced by end.
+ * @brief Logs the outcome of a proxied transfer.
+ *
+ * Adds a curl error line with libcurl's detailed error text when the
+ * transfer failed, then a summary line with status, bytes and duration.
+ *
+ * @param result libcurl result code.
+ * @param error_buffer libcurl error buffer; may be empty.
+ * @param transfer Transfer context with status and byte count.
+ * @param start Monotonic time when the transfer started.
+ * @param end Monotonic time when the transfer ended.
  */
 static void log_transfer_result(CURLcode result,
 				const char *error_buffer,
@@ -925,9 +1051,19 @@ static void log_transfer_result(CURLcode result,
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Handle worker main.
- * @param opaque Object referenced by opaque.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Handles one client connection from request to response.
+ *
+ * Runs on a detached worker thread. Accepts GET and HEAD only and dispatches
+ * /hls-meta/ metadata, /health, /hls/ relays, /artwork/W/H/PORT/ fetches and
+ * plain /http/ or /https/ proxy targets. Opt-in public fetches use
+ * public_image_socket() with short timeouts and size limits; legacy streams
+ * use legacy_socket() plus stall and disconnect detection. A failure before
+ * any response was sent is answered with 502. Always cleans up curl and the
+ * headers, closes the client socket and releases the worker slot.
+ *
+ * @param opaque Heap-allocated worker_arg holding the client socket; freed
+ *               here.
+ * @return Always NULL.
  */
 static void *worker_main(void *opaque)
 {
@@ -999,7 +1135,8 @@ static void *worker_main(void *opaque)
 	}
 
 	is_head = !strcasecmp(method, "HEAD");
-	if (hls_metadata_http(fd, target, is_head)) goto done;
+	if (hls_metadata_http(fd, target, is_head))
+		goto done;
 
 	/*
 	 * Local health endpoint.
@@ -1075,8 +1212,8 @@ static void *worker_main(void *opaque)
 	 */
 	memcpy(request_copy, request, request_length + 1);
 
-	headers = build_request_headers(request_copy, request,
-					artwork || plain_http || hls);
+	headers = build_request_headers(
+		request_copy, request, artwork || plain_http || hls);
 
 	/*
 	 * Create the upstream libcurl connection.
@@ -1090,13 +1227,14 @@ static void *worker_main(void *opaque)
 	}
 
 	memset(&transfer, 0, sizeof(transfer));
-	transfer.repository_fetch = strstr(request, "\r\nX-SB-Public-Fetch: 1\r\n") &&
+	transfer.repository_fetch =
+		strstr(request, "\r\nX-SB-Public-Fetch: 1\r\n") &&
 		strstr(request, "\r\nX-SB-Repository-Fetch: 1\r\n");
 
 	transfer.fd = fd;
-    char parent_trace[80];
-    sb_trace_parent(request,parent_trace,sizeof parent_trace);
-    sb_trace_begin(&transfer.trace,"proxy",method,url,parent_trace);
+	char parent_trace[80];
+	sb_trace_parent(request, parent_trace, sizeof parent_trace);
+	sb_trace_begin(&transfer.trace, "proxy", method, url, parent_trace);
 	if (artwork) {
 		transfer.artwork_source = url;
 		transfer.width = width;
@@ -1105,7 +1243,7 @@ static void *worker_main(void *opaque)
 	}
 
 	configure_curl(curl, url, headers, &transfer, is_head, curl_error);
-    sb_tls_configure(curl,&tls_diagnostic,&transfer.trace);
+	sb_tls_configure(curl, &tls_diagnostic, &transfer.trace);
 	/* Opt-in only: ordinary compatibility-proxy requests retain their
 	 * policy. */
 	if (artwork || plain_http || hls ||
@@ -1127,34 +1265,50 @@ static void *worker_main(void *opaque)
 #endif
 		curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
 		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
-		int firmware_fetch = strstr(request,
-			"\r\nX-SB-Firmware-Fetch: 1\r\n") != NULL;
-		int repository_package = transfer.repository_fetch &&
+		int firmware_fetch =
+			strstr(request, "\r\nX-SB-Firmware-Fetch: 1\r\n") !=
+			NULL;
+		int repository_package =
+			transfer.repository_fetch &&
 			strstr(request, "\r\nX-SB-Repository-Package: 1\r\n");
-		/* Repository redirects are followed by the bounded webserver client,
-		 * preserving the effective URL used to resolve relative ZIP references.
-		 * Socket-level public-address enforcement still applies to every hop. */
-		if (transfer.repository_fetch) curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, firmware_fetch ? 300L : repository_package ? 60L : 8L);
+		/* Repository redirects are followed by the bounded webserver
+		 * client, preserving the effective URL used to resolve relative
+		 * ZIP references. Socket-level public-address enforcement still
+		 * applies to every hop. */
+		if (transfer.repository_fetch)
+			curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+		curl_easy_setopt(curl,
+				 CURLOPT_TIMEOUT,
+				 firmware_fetch	      ? 300L
+				 : repository_package ? 60L
+						      : 8L);
 		if (!artwork && !plain_http && !hls)
-			curl_easy_setopt(curl,
-					 CURLOPT_MAXFILESIZE_LARGE,
-					 (curl_off_t)(firmware_fetch ? 24u * 1024u * 1024u :
-					 repository_package ? 16u * 1024u * 1024u : 1024u * 1024u));
+			curl_easy_setopt(
+				curl,
+				CURLOPT_MAXFILESIZE_LARGE,
+				(curl_off_t)(firmware_fetch
+						     ? 24u * 1024u * 1024u
+					     : repository_package
+						     ? 16u * 1024u * 1024u
+						     : 1024u * 1024u));
 	} else {
 		/* Legacy streams: restrict redirect destinations and protocols
 		 * (SB-007) and detect stalled upstreams or departed clients so
 		 * workers are released (SB-015). */
-		curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, legacy_socket);
+		curl_easy_setopt(
+			curl, CURLOPT_OPENSOCKETFUNCTION, legacy_socket);
 		curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &transfer);
 		curl_easy_setopt(curl, CURLOPT_PROXY, "");
 #if LIBCURL_VERSION_NUM >= 0x075500
 		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+		curl_easy_setopt(
+			curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 #else
-		curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+		curl_easy_setopt(curl,
+				 CURLOPT_PROTOCOLS,
 				 (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
+		curl_easy_setopt(curl,
+				 CURLOPT_REDIR_PROTOCOLS,
 				 (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #endif
 		curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -1162,7 +1316,8 @@ static void *worker_main(void *opaque)
 		curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
 		curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
 		curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
-		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, client_alive_cb);
+		curl_easy_setopt(
+			curl, CURLOPT_XFERINFOFUNCTION, client_alive_cb);
 		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
 		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 	}
@@ -1205,8 +1360,14 @@ static void *worker_main(void *opaque)
 			}
 			line = end;
 		}
-		hls_relay(curl, fd, url, is_head, is_head ? 0 : expected_codec, transfer.trace.id);
-        sb_trace_log("event=session_end id=%s source=hls",transfer.trace.id);
+		hls_relay(curl,
+			  fd,
+			  url,
+			  is_head,
+			  is_head ? 0 : expected_codec,
+			  transfer.trace.id);
+		sb_trace_log("event=session_end id=%s source=hls",
+			     transfer.trace.id);
 		goto done;
 	}
 	log_request(method, target);
@@ -1231,9 +1392,13 @@ static void *worker_main(void *opaque)
 	}
 
 	log_transfer_result(result, curl_error, &transfer, &start, &end);
-    sb_tls_finish(curl,&tls_diagnostic,result,curl_error);
-    sb_trace_end(&transfer.trace,transfer.status,(unsigned long long)transfer.bytes,
-                 result==CURLE_OK ? NULL : curl_error[0] ? curl_error : curl_easy_strerror(result));
+	sb_tls_finish(curl, &tls_diagnostic, result, curl_error);
+	sb_trace_end(&transfer.trace,
+		     transfer.status,
+		     (unsigned long long)transfer.bytes,
+		     result == CURLE_OK ? NULL
+		     : curl_error[0]	? curl_error
+					: curl_easy_strerror(result));
 
 done:
 	if (curl) {
@@ -1253,9 +1418,10 @@ done:
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Parse port.
- * @param address Input text for address.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Extracts the port from a "127.0.0.1:PORT" listen address.
+ *
+ * @param address Listen address; any other host is rejected.
+ * @return Port number 1-65535, or -1 when the address is invalid.
  */
 static int parse_port(const char *address)
 {
@@ -1278,11 +1444,17 @@ static int parse_port(const char *address)
 }
 
 /**
- * @brief Parse arguments.
+ * @brief Parses the command-line options.
+ *
+ * Supports --help, --version, --listen ADDRESS and --ca-bundle PATH; the
+ * CA bundle path is stored in the global ca_bundle.
+ *
  * @param argc Number of command-line arguments.
  * @param argv Command-line argument vector.
- * @param listen_address Input text for listen address.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @param listen_address Receives the --listen value when given; otherwise
+ *                       left unchanged.
+ * @return 0 to continue, 1 when --help or --version was handled, -1 on an
+ *         unknown or incomplete option.
  */
 static int parse_arguments(int argc, char **argv, const char **listen_address)
 {
@@ -1332,10 +1504,19 @@ static int parse_arguments(int argc, char **argv, const char **listen_address)
  * ------------------------------------------------------------------------- */
 
 /**
- * @brief Run the program entry point.
+ * @brief Runs the sbproxy loopback server.
+ *
+ * Listens only on 127.0.0.1 (default port 8765), ignores SIGPIPE and hands
+ * each accepted connection to a detached worker thread with a 256 KiB stack.
+ * At most MAX_WORKERS connections are served at once; extra ones get 503.
+ * Each client socket gets a 10 s receive timeout so silent clients cannot
+ * hold a worker (SB-015); there is no send timeout because a paused player
+ * may stop reading. The accept loop never returns.
+ *
  * @param argc Number of command-line arguments.
  * @param argv Command-line argument vector.
- * @return Process exit status.
+ * @return 0 after --help or --version, 2 on invalid options or listen
+ *         address, 1 when initialization fails.
  */
 int main(int argc, char **argv)
 {
@@ -1445,12 +1626,13 @@ int main(int argc, char **argv)
 			perror("accept");
 			continue;
 		}
-		/* A client that never sends its request must not hold one of the
-		 * few workers forever (SB-015). No send timeout: a paused player
-		 * may legitimately stop reading its stream. */
+		/* A client that never sends its request must not hold one of
+		 * the few workers forever (SB-015). No send timeout: a paused
+		 * player may legitimately stop reading its stream. */
 		{
 			struct timeval rcv = {10, 0};
-			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
+			setsockopt(
+				fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
 		}
 
 		/*

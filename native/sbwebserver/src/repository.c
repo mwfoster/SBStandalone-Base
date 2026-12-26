@@ -35,10 +35,11 @@
 #define INTERNAL_RESERVE (1024u * 1024u)
 
 /**
- * @brief Handle err.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param s Input text for s.
+ * @brief Copies an error message into an optional caller buffer.
+ *
+ * @param out Error buffer; may be NULL.
+ * @param cap Size of out in bytes; nothing is written when 0.
+ * @param s Message to copy; truncated to fit.
  */
 static void err(char *out, size_t cap, const char *s)
 {
@@ -47,8 +48,10 @@ static void err(char *out, size_t cap, const char *s)
 }
 
 /**
- * @brief Handle config dir.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the directory that holds config.json and the catalog lock.
+ *
+ * @return SBWEBSERVER_CONFIG_DIR when set and non-empty, otherwise
+ *         "/mnt/storage/standalonebase"; never NULL.
  */
 static const char *config_dir(void)
 {
@@ -57,8 +60,11 @@ static const char *config_dir(void)
 }
 
 /**
- * @brief Handle repo config path.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the path of the applet catalog file (config.json).
+ *
+ * @return SB_CATALOG_CONFIG when set and non-empty, otherwise a pointer to a
+ *         static buffer holding <config_dir>/config.json that is overwritten by
+ *         the next call; never NULL.
  */
 const char *repo_config_path(void)
 {
@@ -73,9 +79,11 @@ const char *repo_config_path(void)
 static int mounted_sbdata(void);
 
 /**
- * @brief Check whether dir.
- * @param p Input text for p.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks whether a path names an existing directory (following
+ * symlinks).
+ *
+ * @param p Path to check.
+ * @return 1 when p is a directory, otherwise 0.
  */
 static int is_dir(const char *p)
 {
@@ -84,8 +92,15 @@ static int is_dir(const char *p)
 }
 
 /**
- * @brief Handle repo root.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the directory that holds uploaded packages and temporary
+ * files.
+ *
+ * Uses SB_REPOSITORY_ROOT or SB_REPOSITORY_INTERNAL_ROOT when set; otherwise
+ * prefers an existing repository on Extended Storage, then one on internal
+ * storage, then Extended Storage when it is mounted, else internal storage. The
+ * directory may not exist yet.
+ *
+ * @return Pointer to an environment value or string literal; never NULL.
  */
 const char *repo_root(void)
 {
@@ -105,10 +120,11 @@ const char *repo_root(void)
 }
 
 /**
- * @brief Handle mkdir one.
- * @param p Input text for p.
- * @param m Input value for m.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Creates one directory, treating an existing one as success.
+ *
+ * @param p Directory path.
+ * @param m Permission bits for a new directory.
+ * @return 0 on success or when it already exists, -1 on any other error.
  */
 static int mkdir_one(const char *p, mode_t m)
 {
@@ -116,9 +132,11 @@ static int mkdir_one(const char *p, mode_t m)
 }
 
 /**
- * @brief Check whether name is safe.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a valid applet name.
+ *
+ * @param s Candidate name; may be NULL.
+ * @return 1 when s starts with a letter and has at most 63 letters, digits, '_'
+ *         or '-'; otherwise 0.
  */
 static int safe_name(const char *s)
 {
@@ -133,9 +151,11 @@ static int safe_name(const char *s)
 }
 
 /**
- * @brief Check whether version is safe.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a valid applet version.
+ *
+ * @param s Candidate version; may be NULL.
+ * @return 1 when s has 1 to 31 letters, digits, '.', '_', '+' or '-'; otherwise
+ *         0.
  */
 static int safe_version(const char *s)
 {
@@ -150,9 +170,11 @@ static int safe_version(const char *s)
 }
 
 /**
- * @brief Check whether sha is valid.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a 40-character hexadecimal SHA-1 (any letter
+ * case).
+ *
+ * @param s Candidate digest; may be NULL.
+ * @return 1 when valid, otherwise 0.
  */
 static int sha_valid(const char *s)
 {
@@ -166,9 +188,11 @@ static int sha_valid(const char *s)
 }
 
 /**
- * @brief Check whether repo is local url.
- * @param u Input text for u.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether a catalog URL points at a locally hosted package.
+ *
+ * @param u Package URL; may be NULL.
+ * @return 1 when u starts with the local package prefix
+ *         http://127.0.0.1:80/applets/packages/, otherwise 0.
  */
 int repo_is_local_url(const char *u)
 {
@@ -176,8 +200,12 @@ int repo_is_local_url(const char *u)
 }
 
 /**
- * @brief Handle mounted sbdata.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether Extended Storage is mounted at /mnt/sbdata.
+ *
+ * Looks in /proc/mounts for a UBIFS mount of ubi0:sbdata or /dev/ubi0_5. Always
+ * reports true when SB_REPOSITORY_ROOT is set.
+ *
+ * @return 1 when mounted or overridden, otherwise 0.
  */
 static int mounted_sbdata(void)
 {
@@ -193,7 +221,8 @@ static int mounted_sbdata(void)
 		if (sscanf(line, "%127s %255s %31s", dev, mnt, type) == 3 &&
 		    !strcmp(mnt, "/mnt/sbdata") &&
 		    (!strcmp(type, "sbubifs") || !strcmp(type, "ubifs")) &&
-		    (!strcmp(dev, "ubi0:sbdata") || !strcmp(dev, "/dev/ubi0_5"))) {
+		    (!strcmp(dev, "ubi0:sbdata") ||
+		     !strcmp(dev, "/dev/ubi0_5"))) {
 			fclose(f);
 			return 1;
 		}
@@ -202,8 +231,13 @@ static int mounted_sbdata(void)
 }
 
 /**
- * @brief Handle repo upload limit.
- * @return Number of bytes or items produced by the operation.
+ * @brief Computes the largest package upload the repository storage can accept.
+ *
+ * Uses the free space of the repository root (or of its storage volume when the
+ * root does not exist yet), keeps a 1 MiB reserve and caps the result at
+ * REPO_MAX_UPLOAD. Always REPO_MAX_UPLOAD on Windows builds.
+ *
+ * @return Upload limit in bytes, or 0 when storage is unavailable or full.
  */
 size_t repo_upload_limit(void)
 {
@@ -228,10 +262,15 @@ size_t repo_upload_limit(void)
 }
 
 /**
- * @brief Handle repo storage ready.
- * @param reason Mutable text buffer for reason.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Creates the repository directories and checks that storage has room.
+ *
+ * Creates the repository root with its packages and tmp subdirectories (mode
+ * 0700), and the internal storage parent when needed.
+ *
+ * @param reason Buffer that receives the failure reason; may be NULL.
+ * @param n Size of reason in bytes.
+ * @return 1 when the repository can accept uploads, 0 with reason set
+ *         otherwise.
  */
 int repo_storage_ready(char *reason, size_t n)
 {
@@ -266,10 +305,12 @@ int repo_storage_ready(char *reason, size_t n)
 }
 
 /**
- * @brief Read file.
- * @param p Input text for p.
- * @param len Length of the supplied data.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Reads a catalog file into a NUL-terminated heap buffer.
+ *
+ * @param p File path.
+ * @param len Receives the file length on success.
+ * @return malloc()ed contents owned by the caller, or NULL when the file is
+ *         missing, shorter than 2 bytes, larger than 256 KiB or unreadable.
  */
 static char *read_file(const char *p, size_t *len)
 {
@@ -300,10 +341,14 @@ static char *read_file(const char *p, size_t *len)
 }
 
 /**
- * @brief Handle array bounds.
- * @param json Mutable text buffer for json.
- * @param end Mutable text buffer for end.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds the array that follows the first "applets" key in catalog text.
+ *
+ * A simple scan that matches brackets while skipping strings; it does not
+ * validate the rest of the document.
+ *
+ * @param json NUL-terminated catalog text.
+ * @param end Receives a pointer to the matching ']'.
+ * @return Pointer to the opening '[', or NULL when not found or unbalanced.
  */
 static const char *array_bounds(char *json, char **end)
 {
@@ -333,11 +378,13 @@ static const char *array_bounds(char *json, char **end)
 }
 
 /**
- * @brief Copy json.
- * @param obj Input value for obj.
- * @param key Input text for key.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
+ * @brief Copies a JSON string member into a fixed buffer, truncating silently.
+ *
+ * @param obj JSON object to read from.
+ * @param key Member name without the "$." prefix.
+ * @param out Buffer that receives the value; set to "" when the member is
+ *            missing or not a string.
+ * @param cap Size of out in bytes.
  */
 static void copy_json(struct mg_str obj, const char *key, char *out, size_t cap)
 {
@@ -352,11 +399,17 @@ static void copy_json(struct mg_str obj, const char *key, char *out, size_t cap)
 }
 
 /**
- * @brief Parse items.
- * @param json Mutable text buffer for json.
- * @param items Object referenced by items.
- * @param count Object referenced by count.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Parses the applets array of a catalog into fixed-size records.
+ *
+ * Reads the release fields plus max_target_version and source_kind; other
+ * members (such as repository_id and source_label) are not read. Every entry
+ * needs a name.
+ *
+ * @param json NUL-terminated catalog text.
+ * @param items Array of at least REPO_MAX_APPLETS records.
+ * @param count Receives the number of parsed entries.
+ * @return 0 on success, -1 when the array is missing or malformed, an entry
+ *         lacks a name or there are more than REPO_MAX_APPLETS entries.
  */
 static int parse_items(char *json, RepoApplet *items, int *count)
 {
@@ -410,8 +463,14 @@ static int parse_items(char *json, RepoApplet *items, int *count)
 		copy_json(o, "changes", i->changes, sizeof i->changes);
 		copy_json(o, "creator", i->creator, sizeof i->creator);
 		copy_json(o, "email", i->email, sizeof i->email);
-		copy_json(o,"max_target_version",i->max_target_version,sizeof i->max_target_version);
-		copy_json(o,"source_kind",i->source_kind,sizeof i->source_kind);
+		copy_json(o,
+			  "max_target_version",
+			  i->max_target_version,
+			  sizeof i->max_target_version);
+		copy_json(o,
+			  "source_kind",
+			  i->source_kind,
+			  sizeof i->source_kind);
 		if (!i->name[0])
 			return -1;
 		c++;
@@ -422,9 +481,13 @@ static int parse_items(char *json, RepoApplet *items, int *count)
 }
 
 /**
- * @brief Handle js.
- * @param f Open stream to process.
- * @param s Input text for s.
+ * @brief Writes a string to a stream as a quoted JSON string literal.
+ *
+ * Escapes quotes, backslashes, LF, CR and tab, and drops other control
+ * characters.
+ *
+ * @param f Output stream.
+ * @param s String to write; NULL writes "".
  */
 static void js(FILE *f, const char *s)
 {
@@ -447,9 +510,13 @@ static void js(FILE *f, const char *s)
 }
 
 /**
- * @brief Write item.
- * @param f Open stream to process.
- * @param i Object referenced by i.
+ * @brief Writes one catalog entry as a JSON object.
+ *
+ * Writes all fifteen string fields followed by the conflict and blocked flags.
+ * No trailing comma or newline is written.
+ *
+ * @param f Output stream.
+ * @param i Entry to write.
  */
 static void write_item(FILE *f, const RepoApplet *i)
 {
@@ -463,7 +530,11 @@ static void write_item(FILE *f, const RepoApplet *i)
 			   "desc",
 			   "changes",
 			   "creator",
-			   "email", "max_target_version", "repository_id", "source_label", "source_kind"};
+			   "email",
+			   "max_target_version",
+			   "repository_id",
+			   "source_label",
+			   "source_kind"};
 	const char *v[] = {i->name,
 			   i->title,
 			   i->version,
@@ -474,19 +545,30 @@ static void write_item(FILE *f, const RepoApplet *i)
 			   i->desc,
 			   i->changes,
 			   i->creator,
-			   i->email, i->max_target_version, i->repository_id, i->source_label, i->source_kind};
+			   i->email,
+			   i->max_target_version,
+			   i->repository_id,
+			   i->source_label,
+			   i->source_kind};
 	fputs("    {\n", f);
 	for (int x = 0; x < 15; x++) {
 		fprintf(f, "      \"%s\": ", k[x]);
 		js(f, v[x]);
 		fprintf(f, "%s\n", x == 14 ? "" : ",");
 	}
-	fprintf(f,",\"conflict\":%s,\"blocked\":%s}",i->conflict?"true":"false",i->blocked?"true":"false");
+	fprintf(f,
+		",\"conflict\":%s,\"blocked\":%s}",
+		i->conflict ? "true" : "false",
+		i->blocked ? "true" : "false");
 }
 
 /**
- * @brief Handle lock config.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Takes the exclusive catalog lock (<config_dir>/.catalog.lock).
+ *
+ * Blocks until the flock() is granted. Shared with catalog sync and repository
+ * sources so catalog rewrites are serialized.
+ *
+ * @return Lock descriptor to pass to unlock_config(), or -1 on failure.
  */
 static int lock_config(void)
 {
@@ -506,8 +588,9 @@ static int lock_config(void)
 }
 
 /**
- * @brief Handle unlock config.
- * @param fd Open file descriptor.
+ * @brief Releases the catalog lock and closes its descriptor.
+ *
+ * @param fd Descriptor returned by lock_config().
  */
 static void unlock_config(int fd)
 {
@@ -524,21 +607,43 @@ typedef struct {
 	int pinned;
 } CatalogEntry;
 
-static const char *release_fields[] = {
-	"name", "title", "version", "target", "min_target_version", "url",
-	"sha", "desc", "changes", "creator", "email"
-};
+static const char *release_fields[] = {"name",
+				       "title",
+				       "version",
+				       "target",
+				       "min_target_version",
+				       "url",
+				       "sha",
+				       "desc",
+				       "changes",
+				       "creator",
+				       "email"};
 
-/** Return a release field index, or -1 for a local-only extension field. */
+/**
+ * @brief Looks up a catalog member name among the fields owned by upstream
+ * releases.
+ *
+ * @param name Member name.
+ * @return Index into release_fields, or -1 for local-only fields.
+ */
 static int release_field(const char *name)
 {
-	for (unsigned i = 0; i < sizeof release_fields / sizeof *release_fields; i++)
+	for (unsigned i = 0; i < sizeof release_fields / sizeof *release_fields;
+	     i++)
 		if (!strcmp(name, release_fields[i]))
 			return (int)i;
 	return -1;
 }
 
-/** Disallow embedded NULs in metadata decoded into bounded C strings. */
+/**
+ * @brief Checks whether a raw JSON string contains an escaped NUL character.
+ *
+ * Rejecting "\u0000" keeps decoded values from being silently cut short in
+ * fixed C buffers.
+ *
+ * @param value Raw JSON string token, including quotes.
+ * @return 1 when a \u0000 escape is present, otherwise 0.
+ */
 static int catalog_string_nul(struct mg_str value)
 {
 	for (size_t i = 0; i < value.len; i++) {
@@ -552,7 +657,17 @@ static int catalog_string_nul(struct mg_str value)
 	return 0;
 }
 
-/** Validate a complete object and select its unique top-level applets array. */
+/**
+ * @brief Validates a catalog document and locates its top-level applets array.
+ *
+ * Requires a single JSON object with only whitespace after it, no NUL bytes, no
+ * raw control characters in strings, no trailing commas (which Mongoose would
+ * tolerate) and exactly one top-level "applets" member that is an array.
+ *
+ * @param json Catalog text; need not be NUL-terminated.
+ * @param array Receives the raw array token.
+ * @return 0 on success, -1 when the document is not acceptable.
+ */
 static int catalog_array(struct mg_str json, struct mg_str *array)
 {
 	int length = 0, offset = mg_json_get(json, "$", &length), found = 0;
@@ -606,9 +721,28 @@ static int catalog_array(struct mg_str json, struct mg_str *array)
 	return found == 1 ? 0 : -1;
 }
 
-/** Parse bounded entries; remote fields must be known, untruncated strings. */
-static int catalog_entries(struct mg_str array, CatalogEntry *entries,
-			   int *count, int remote)
+/**
+ * @brief Parses and validates the entries of a catalog applets array.
+ *
+ * Release fields must be unique, untruncated strings without NUL escapes. Each
+ * entry needs a safe name, a target and a safe version, and (name, target)
+ * pairs must be unique. Remote entries may contain only release fields, must
+ * pass external metadata validation, must not use a local package URL, and
+ * their URL may contain no spaces, controls or user info. An entry is pinned
+ * when it sets catalog_pin or uses a local package URL.
+ *
+ * @param array Raw applets array token.
+ * @param entries Array of at least REPO_MAX_APPLETS entries to fill; each keeps
+ *                a reference into the array text.
+ * @param count Receives the number of entries.
+ * @param remote Nonzero to apply the stricter rules for remote catalogs.
+ * @return 0 on success, -1 on any invalid entry or more than REPO_MAX_APPLETS
+ *         entries.
+ */
+static int catalog_entries(struct mg_str array,
+			   CatalogEntry *entries,
+			   int *count,
+			   int remote)
 {
 	struct mg_str object, key, value;
 	size_t position = 0;
@@ -616,20 +750,36 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 
 	while ((position = mg_json_next(array, position, NULL, &object))) {
 		RepoApplet item = {0};
-		char *fields[] = {item.name, item.title, item.version, item.target,
-			item.min_target_version, item.url, item.sha, item.desc,
-			item.changes, item.creator, item.email};
-		size_t sizes[] = {sizeof item.name, sizeof item.title,
-			sizeof item.version, sizeof item.target,
-			sizeof item.min_target_version, sizeof item.url,
-			sizeof item.sha, sizeof item.desc, sizeof item.changes,
-			sizeof item.creator, sizeof item.email};
+		char *fields[] = {item.name,
+				  item.title,
+				  item.version,
+				  item.target,
+				  item.min_target_version,
+				  item.url,
+				  item.sha,
+				  item.desc,
+				  item.changes,
+				  item.creator,
+				  item.email};
+		size_t sizes[] = {sizeof item.name,
+				  sizeof item.title,
+				  sizeof item.version,
+				  sizeof item.target,
+				  sizeof item.min_target_version,
+				  sizeof item.url,
+				  sizeof item.sha,
+				  sizeof item.desc,
+				  sizeof item.changes,
+				  sizeof item.creator,
+				  sizeof item.email};
 		unsigned seen = 0;
 		size_t field_position = 0;
 
-		if (total == REPO_MAX_APPLETS || !object.len || object.buf[0] != '{')
+		if (total == REPO_MAX_APPLETS || !object.len ||
+		    object.buf[0] != '{')
 			return -1;
-		while ((field_position = mg_json_next(object, field_position, &key, &value))) {
+		while ((field_position = mg_json_next(
+				object, field_position, &key, &value))) {
 			char *name = mg_json_get_str(key, "$");
 			int field = name ? release_field(name) : -1;
 			free(name);
@@ -639,7 +789,8 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 				continue;
 			}
 			char *text = mg_json_get_str(value, "$");
-			if (!text || catalog_string_nul(value) || strlen(text) >= sizes[field] ||
+			if (!text || catalog_string_nul(value) ||
+			    strlen(text) >= sizes[field] ||
 			    (seen & (1u << field))) {
 				free(text);
 				return -1;
@@ -648,18 +799,23 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 			strcpy(fields[field], text);
 			free(text);
 		}
-		if (!safe_name(item.name) || !item.target[0] || !safe_version(item.version) ||
+		if (!safe_name(item.name) || !item.target[0] ||
+		    !safe_version(item.version) ||
 		    (remote && (repo_validate_metadata(&item, 1, NULL, 0) ||
-				 repo_is_local_url(item.url))))
+				repo_is_local_url(item.url))))
 			return -1;
 		if (remote) {
-			for (const unsigned char *p = (unsigned char *)item.url; *p; p++)
+			for (const unsigned char *p = (unsigned char *)item.url;
+			     *p;
+			     p++)
 				if (*p <= 32 || *p == 127)
 					return -1;
 			const char *authority = strstr(item.url, "://") + 3;
 			if (!*authority || strchr("/?#", *authority))
 				return -1;
-			for (const char *p = authority; *p && !strchr("/?#", *p); p++)
+			for (const char *p = authority;
+			     *p && !strchr("/?#", *p);
+			     p++)
 				if (*p == '@')
 					return -1;
 		}
@@ -681,7 +837,18 @@ static int catalog_entries(struct mg_str array, CatalogEntry *entries,
 	return 0;
 }
 
-/** Compare dotted numeric releases without integer overflow; -2 means custom. */
+/**
+ * @brief Compares two dotted numeric release versions such as "1.10.2".
+ *
+ * Leading zeros are ignored and components are compared by length then digits,
+ * so no integer overflow is possible. Missing components count as lower ("1.2"
+ * < "1.2.0").
+ *
+ * @param a First version.
+ * @param b Second version.
+ * @return 1 when a is newer, -1 when older, 0 when equal, -2 when either
+ *         version is not purely numeric (a custom build).
+ */
 static int release_compare(const char *a, const char *b)
 {
 	if (!isdigit((unsigned char)*a) || !isdigit((unsigned char)*b))
@@ -696,10 +863,14 @@ static int release_compare(const char *a, const char *b)
 			return -2;
 	while (*a || *b) {
 		const char *ae = a, *be = b;
-		while (isdigit((unsigned char)*ae)) ae++;
-		while (isdigit((unsigned char)*be)) be++;
-		while (a < ae && *a == '0') a++;
-		while (b < be && *b == '0') b++;
+		while (isdigit((unsigned char)*ae))
+			ae++;
+		while (isdigit((unsigned char)*be))
+			be++;
+		while (a < ae && *a == '0')
+			a++;
+		while (b < be && *b == '0')
+			b++;
 		if (ae - a != be - b)
 			return ae - a > be - b ? 1 : -1;
 		int order = memcmp(a, b, (size_t)(ae - a));
@@ -711,7 +882,14 @@ static int release_compare(const char *a, const char *b)
 	return 0;
 }
 
-/** Append raw JSON into the native service's bounded catalog envelope. */
+/**
+ * @brief Appends raw text to the 64 KiB catalog output buffer.
+ *
+ * @param out Output buffer of 65536 bytes; kept NUL-terminated.
+ * @param used Current length; advanced on success.
+ * @param text Text to append.
+ * @return 0 on success, -1 when the result would exceed 65535 bytes.
+ */
 static int catalog_append(char *out, size_t *used, struct mg_str text)
 {
 	if (text.len > 65535u - *used)
@@ -722,9 +900,23 @@ static int catalog_append(char *out, size_t *used, struct mg_str text)
 	return 0;
 }
 
-/** Replace release fields while retaining unknown local per-applet settings. */
-static int catalog_replace(char *out, size_t *used,
-			   struct mg_str local, struct mg_str remote)
+/**
+ * @brief Writes an upstream entry merged with a local entry's local-only
+ * fields.
+ *
+ * Emits the remote object without its closing brace, then every local member
+ * that is not a release field (settings, pins, labels), then "}".
+ *
+ * @param out Output buffer of 65536 bytes.
+ * @param used Current length; advanced on success.
+ * @param local Local entry object.
+ * @param remote Remote entry object.
+ * @return 0 on success, -1 when the buffer is full.
+ */
+static int catalog_replace(char *out,
+			   size_t *used,
+			   struct mg_str local,
+			   struct mg_str remote)
 {
 	struct mg_str key, value;
 	size_t position = 0;
@@ -745,7 +937,17 @@ static int catalog_replace(char *out, size_t *used,
 	return catalog_append(out, used, mg_str("}"));
 }
 
-/** Atomically commit a changed catalog, preserving mode and closing on errors. */
+/**
+ * @brief Atomically replaces config.json with new catalog text.
+ *
+ * Writes a mkstemp() file beside it with the old file's mode, fsyncs it,
+ * renames it into place and fsyncs the directory. The temporary file is removed
+ * and the descriptor closed on every failure path.
+ *
+ * @param data Catalog text.
+ * @param length Length of data in bytes.
+ * @return 0 on success, -1 on failure (the old catalog stays intact).
+ */
 static int catalog_commit(const char *data, size_t length)
 {
 	char path[600];
@@ -762,7 +964,8 @@ static int catalog_commit(const char *data, size_t length)
 		unlink(path);
 		return -1;
 	}
-	if (fwrite(data, 1, length, stream) != length || fflush(stream) || fsync(fd))
+	if (fwrite(data, 1, length, stream) != length || fflush(stream) ||
+	    fsync(fd))
 		failed = 1;
 	if (fclose(stream))
 		failed = 1;
@@ -778,20 +981,35 @@ static int catalog_commit(const char *data, size_t length)
 	return 0;
 }
 
-/** Merge upstream releases only; retain settings, pins and newer/custom builds.
- * @param json Remote UTF-8 catalog bytes, not necessarily NUL terminated.
- * @param length Remote byte count (at most 16 KiB).
- * @param changed Receives number of added or upgraded entries.
- * @param error Receives a generic error, if supplied.
- * @param error_size Capacity of error.
- * @return Zero on success (including no change); -1 leaves the catalog intact.
+/**
+ * @brief Merges a remote release catalog into the local catalog.
+ *
+ * Under the catalog lock, upgrades local entries that match a remote entry by
+ * name and target when the remote version is numerically newer and the local
+ * entry is not pinned, keeping its local-only fields; then appends remote
+ * entries that are not present. Custom (non-numeric) or newer local versions
+ * are kept. The applets array must stay within 15000 bytes for sbbase's 16 KiB
+ * installer response and at most REPO_MAX_APPLETS entries. Rewrites the file
+ * and signals sbbase only when something changed.
+ *
+ * @param json Remote UTF-8 catalog bytes; need not be NUL-terminated.
+ * @param length Number of bytes in json (at most 16 KiB).
+ * @param changed Receives the number of added or upgraded entries.
+ * @param error Receives a generic error message on failure; may be NULL.
+ * @param error_size Size of error in bytes.
+ * @return 0 on success (including no change), -1 on failure with the catalog
+ *         left intact.
  */
-int repo_merge_catalog(const char *json, size_t length, int *changed,
-		       char *error, size_t error_size)
+int repo_merge_catalog(const char *json,
+		       size_t length,
+		       int *changed,
+		       char *error,
+		       size_t error_size)
 {
 	struct mg_str remote_array, local_array;
 	CatalogEntry *entries = calloc(REPO_MAX_APPLETS * 2, sizeof *entries);
-	CatalogEntry *upstream = entries, *local = entries ? entries + REPO_MAX_APPLETS : NULL;
+	CatalogEntry *upstream = entries,
+		     *local = entries ? entries + REPO_MAX_APPLETS : NULL;
 	char *original = NULL, *out = NULL;
 	size_t original_size, used = 0, array_start;
 	int remote_count, local_count, changes = 0, lock = -1, rc = -1;
@@ -800,7 +1018,8 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 	*changed = 0;
 	if (!entries || !json || length > 16384 ||
 	    catalog_array(mg_str_n(json, length), &remote_array) ||
-	    catalog_entries(remote_array, upstream, &remote_count, 1) || !remote_count)
+	    catalog_entries(remote_array, upstream, &remote_count, 1) ||
+	    !remote_count)
 		goto done;
 	lock = lock_config();
 	if (lock < 0)
@@ -811,7 +1030,10 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 	    catalog_entries(local_array, local, &local_count, 0) ||
 	    !(out = malloc(65536)))
 		goto done;
-	if (catalog_append(out, &used, mg_str_n(original, (size_t)(local_array.buf - original))) ||
+	if (catalog_append(
+		    out,
+		    &used,
+		    mg_str_n(original, (size_t)(local_array.buf - original))) ||
 	    catalog_append(out, &used, mg_str("[")))
 		goto done;
 	array_start = used;
@@ -826,8 +1048,12 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 		if (match >= 0)
 			consumed |= 1u << match;
 		if (match >= 0 && !local[i].pinned &&
-		    release_compare(upstream[match].version, local[i].version) == 1) {
-			if (catalog_replace(out, &used, local[i].object, upstream[match].object))
+		    release_compare(upstream[match].version,
+				    local[i].version) == 1) {
+			if (catalog_replace(out,
+					    &used,
+					    local[i].object,
+					    upstream[match].object))
 				goto done;
 			changes++;
 		} else if (catalog_append(out, &used, local[i].object))
@@ -846,15 +1072,21 @@ int repo_merge_catalog(const char *json, size_t length, int *changed,
 	/* sbbase's installer response is bounded at 16 KiB. */
 	if (used - array_start > 15000 ||
 	    catalog_append(out, &used, mg_str("]")) ||
-	    catalog_append(out, &used, mg_str_n(local_array.buf + local_array.len,
-		original_size - (size_t)(local_array.buf + local_array.len - original))) ||
+	    catalog_append(out,
+			   &used,
+			   mg_str_n(local_array.buf + local_array.len,
+				    original_size - (size_t)(local_array.buf +
+							     local_array.len -
+							     original))) ||
 	    (changes && catalog_commit(out, used)))
 		goto done;
 	*changed = changes;
 	rc = 0;
 done:
 	if (rc)
-		err(error, error_size, "Catalog validation, capacity or storage failure");
+		err(error,
+		    error_size,
+		    "Catalog validation, capacity or storage failure");
 	if (lock >= 0)
 		unlock_config(lock);
 	free(entries);
@@ -866,11 +1098,18 @@ done:
 }
 
 /**
- * @brief Save all.
- * @param original Mutable text buffer for original.
- * @param items Object referenced by items.
- * @param count Numeric count.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Rewrites config.json with a new applets array, keeping the rest of the
+ * file.
+ *
+ * Copies the text before and after the original applets array verbatim, writes
+ * the entries with write_item(), fsyncs a temporary file, keeps the old file
+ * mode, renames it into place and fsyncs the directory. Entry fields not read
+ * by parse_items() are written empty. The caller must hold the catalog lock.
+ *
+ * @param original NUL-terminated current catalog text.
+ * @param items Entries to write.
+ * @param count Number of entries.
+ * @return 0 on success, -1 when the array cannot be found or the write fails.
  */
 static int save_all(char *original, RepoApplet *items, int count)
 {
@@ -901,7 +1140,7 @@ static int save_all(char *original, RepoApplet *items, int count)
 #ifndef _WIN32
 		  || fsync(fileno(f))
 #endif
-		  ;
+		;
 	if (fclose(f) || bad) {
 		unlink(tmp);
 		return -1;
@@ -925,7 +1164,10 @@ static int save_all(char *original, RepoApplet *items, int count)
 }
 
 /**
- * @brief Handle mark local catalog.
+ * @brief Writes the .catalog-local marker showing that the web UI manages the
+ * catalog.
+ *
+ * Failures are ignored.
  */
 static void mark_local_catalog(void)
 {
@@ -940,12 +1182,17 @@ static void mark_local_catalog(void)
 }
 
 /**
- * @brief Handle repo validate metadata.
- * @param i Object referenced by i.
- * @param external Numeric value for external.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Validates the metadata of a catalog entry before saving it.
+ *
+ * Requires a safe name and version and a non-empty title, target and minimum
+ * target version. External entries also need an http(s) URL and a 40-digit hex
+ * SHA-1.
+ *
+ * @param i Entry to validate.
+ * @param external Nonzero for externally hosted packages.
+ * @param e Buffer that receives the failure reason; may be NULL.
+ * @param n Size of e in bytes.
+ * @return 0 when valid, -1 with e set otherwise.
  */
 int repo_validate_metadata(const RepoApplet *i, int external, char *e, size_t n)
 {
@@ -976,10 +1223,12 @@ int repo_validate_metadata(const RepoApplet *i, int external, char *e, size_t n)
 }
 
 /**
- * @brief Handle repo get.
- * @param name Name of the item to process.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Looks up a catalog entry by applet name.
+ *
+ * @param name Applet name.
+ * @param out Receives a copy of the entry when found.
+ * @return 0 when found, 1 when no entry has that name, -1 when the catalog
+ *         cannot be read or parsed.
  */
 int repo_get(const char *name, RepoApplet *out)
 {
@@ -1002,12 +1251,16 @@ int repo_get(const char *name, RepoApplet *out)
 }
 
 /**
- * @brief Handle out text.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param u Object referenced by u.
- * @param s Input text for s.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Appends JSON-escaped text to a bounded buffer.
+ *
+ * Escapes quotes, backslashes and LF; drops other control characters.
+ *
+ * @param out Output buffer; kept NUL-terminated.
+ * @param cap Size of out in bytes.
+ * @param u Current length; advanced as text is written.
+ * @param s Text to append.
+ * @return 0 on success, -1 when the buffer is nearly full (out is still
+ *         terminated).
  */
 static int out_text(char *out, size_t cap, size_t *u, const char *s)
 {
@@ -1029,14 +1282,15 @@ static int out_text(char *out, size_t cap, size_t *u, const char *s)
 }
 
 /**
- * @brief Handle out key.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param u Object referenced by u.
- * @param k Input text for k.
- * @param v Input text for v.
- * @param comma Numeric value for comma.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Appends a "key":"value" JSON member to a bounded buffer.
+ *
+ * @param out Output buffer; kept NUL-terminated.
+ * @param cap Size of out in bytes.
+ * @param u Current length; advanced as text is written.
+ * @param k Member name; written without escaping.
+ * @param v Member value; JSON-escaped.
+ * @param comma Nonzero to write a leading comma.
+ * @return 0 on success, -1 when the buffer is too small.
  */
 static int out_key(char *out,
 		   size_t cap,
@@ -1060,10 +1314,15 @@ static int out_key(char *out,
 }
 
 /**
- * @brief Handle repo list json.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Writes the catalog for the management UI as JSON.
+ *
+ * Produces {"applets":[...],"upload_limit":N,"storage_active":bool} with each
+ * entry's release fields and a source of "local" or "external".
+ *
+ * @param out Buffer that receives the NUL-terminated JSON.
+ * @param cap Size of out in bytes; must be nonzero.
+ * @return 0 on success, -1 when the catalog cannot be read or out is too small
+ *         (out then holds a truncated, terminated prefix).
  */
 int repo_list_json(char *out, size_t cap)
 {
@@ -1128,12 +1387,17 @@ overflow:
 }
 
 /**
- * @brief Handle repo save applet.
- * @param i Object referenced by i.
- * @param existing Numeric value for existing.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Adds or replaces a catalog entry under the catalog lock.
+ *
+ * When updating an entry that uses a local package, its URL and SHA-1 are kept
+ * because they are derived from the immutable ZIP bytes. Marks the catalog as
+ * locally managed and signals sbbase after a successful save.
+ *
+ * @param i Entry to store, matched by name.
+ * @param existing Nonzero to require that an entry with this name exists.
+ * @param e Buffer that receives the failure reason; may be NULL.
+ * @param n Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 int repo_save_applet(const RepoApplet *i, int existing, char *e, size_t n)
 {
@@ -1186,9 +1450,11 @@ done:
 }
 
 /**
- * @brief Handle local id.
- * @param u Input text for u.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Extracts the package file name from a local package URL.
+ *
+ * @param u Package URL; may be NULL.
+ * @return Pointer into u just after the local prefix, or NULL when u is not a
+ *         local package URL.
  */
 static const char *local_id(const char *u)
 {
@@ -1196,11 +1462,15 @@ static const char *local_id(const char *u)
 }
 
 /**
- * @brief Handle repo package path.
- * @param id Identifier of the requested item.
- * @param p Mutable text buffer for p.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Builds the path of a stored package file after validating its name.
+ *
+ * The name must be 5 to 120 characters from letters, digits, '.', '_', '+' and
+ * '-', end in ".zip" and contain no ".." or path separators.
+ *
+ * @param id Package file name, such as "MyApplet-1.0.zip".
+ * @param p Buffer that receives <repo_root>/packages/<id>.
+ * @param n Size of p in bytes.
+ * @return 0 on success, -1 when the name is not acceptable.
  */
 int repo_package_path(const char *id, char *p, size_t n)
 {
@@ -1216,12 +1486,16 @@ int repo_package_path(const char *id, char *p, size_t n)
 }
 
 /**
- * @brief Handle repo remove applet.
- * @param name Name of the item to process.
- * @param cleanup Numeric value for cleanup.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Removes a catalog entry and optionally deletes its local package file.
+ *
+ * Runs under the catalog lock and signals sbbase on success. The package file
+ * is deleted only after the catalog was saved.
+ *
+ * @param name Applet name.
+ * @param cleanup Nonzero to delete the entry's local ZIP package.
+ * @param e Buffer that receives the failure reason; may be NULL.
+ * @param n Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 int repo_remove_applet(const char *name, int cleanup, char *e, size_t n)
 {
@@ -1273,10 +1547,11 @@ typedef struct {
 } RepositorySHA1;
 
 /**
- * @brief Handle rol.
- * @param x Input value for x.
- * @param n Capacity or item count associated with the operation.
- * @return Value produced by the operation.
+ * @brief Rotates a 32-bit value left.
+ *
+ * @param x Value to rotate.
+ * @param n Rotation count; must be 1-31.
+ * @return The rotated value.
  */
 static uint32_t rol(uint32_t x, unsigned n)
 {
@@ -1284,9 +1559,10 @@ static uint32_t rol(uint32_t x, unsigned n)
 }
 
 /**
- * @brief Handle shablock.
- * @param s Object referenced by s.
- * @param b Input text for b.
+ * @brief Processes one 64-byte block with the SHA-1 compression function.
+ *
+ * @param s Hash state; updated in place.
+ * @param b 64-byte message block.
  */
 static void shablock(RepositorySHA1 *s, const unsigned char *b)
 {
@@ -1330,8 +1606,9 @@ static void shablock(RepositorySHA1 *s, const unsigned char *b)
 }
 
 /**
- * @brief Handle shainit.
- * @param s Object referenced by s.
+ * @brief Initializes a SHA-1 state with the standard initial hash values.
+ *
+ * @param s State to initialize.
  */
 static void shainit(RepositorySHA1 *s)
 {
@@ -1344,10 +1621,11 @@ static void shainit(RepositorySHA1 *s)
 }
 
 /**
- * @brief Handle shaup.
- * @param s Object referenced by s.
- * @param p Object referenced by p.
- * @param n Capacity or item count associated with the operation.
+ * @brief Feeds data into a SHA-1 state.
+ *
+ * @param s Hash state.
+ * @param p Data to hash.
+ * @param n Number of bytes in p.
  */
 static void shaup(RepositorySHA1 *s, const void *p, size_t n)
 {
@@ -1369,9 +1647,12 @@ static void shaup(RepositorySHA1 *s, const void *p, size_t n)
 }
 
 /**
- * @brief Handle shafinal.
- * @param s Object referenced by s.
- * @param d Numeric value for d.
+ * @brief Pads the message and produces the final SHA-1 digest.
+ *
+ * The state must not be used afterwards without shainit().
+ *
+ * @param s Hash state.
+ * @param d Receives the 20-byte digest.
  */
 static void shafinal(RepositorySHA1 *s, unsigned char d[20])
 {
@@ -1393,10 +1674,13 @@ static void shafinal(RepositorySHA1 *s, unsigned char d[20])
 }
 
 /**
- * @brief Handle repo sha1 file.
- * @param p Input text for p.
- * @param hex Input value for hex.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Computes the SHA-1 of a file as lowercase hex.
+ *
+ * Used for catalog compatibility with Jive's installer, not as a trust anchor.
+ *
+ * @param p File path.
+ * @param hex Receives 40 hex digits and a NUL.
+ * @return 0 on success, -1 when the file cannot be opened or read.
  */
 int repo_sha1_file(const char *p, char hex[41])
 {
@@ -1421,9 +1705,10 @@ int repo_sha1_file(const char *p, char hex[41])
 }
 
 /**
- * @brief Handle le16.
- * @param p Input text for p.
- * @return Value produced by the operation.
+ * @brief Decodes an unsigned little-endian 16-bit ZIP field.
+ *
+ * @param p Pointer to at least two bytes.
+ * @return The decoded value.
  */
 static uint16_t le16(const unsigned char *p)
 {
@@ -1431,9 +1716,10 @@ static uint16_t le16(const unsigned char *p)
 }
 
 /**
- * @brief Handle le32.
- * @param p Input text for p.
- * @return Value produced by the operation.
+ * @brief Decodes an unsigned little-endian 32-bit ZIP field.
+ *
+ * @param p Pointer to at least four bytes.
+ * @return The decoded value.
  */
 static uint32_t le32(const unsigned char *p)
 {
@@ -1442,13 +1728,23 @@ static uint32_t le32(const unsigned char *p)
 }
 
 /**
- * @brief Handle repo validate zip.
- * @param p Input text for p.
- * @param det Mutable text buffer for det.
- * @param dc Size or count for dc.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks that an uploaded file is a safe ZIP containing a Jive applet.
+ *
+ * Locates the end-of-central-directory record in the last 64 KiB, then checks
+ * every central entry (at most REPO_MAX_ENTRIES): its local header must lie
+ * inside the file; encryption and methods other than stored or deflate are
+ * rejected, as are absolute or parent-relative paths, drive letters and special
+ * files; total uncompressed size and per-entry compression ratio are limited.
+ * The archive must contain a *Meta.lua and an *Applet.lua file. Does not
+ * extract or decompress anything.
+ *
+ * @param p Path of the uploaded file.
+ * @param det Receives the applet name derived from the Meta.lua file name, or
+ *            "" when none is found; may be NULL.
+ * @param dc Size of det in bytes.
+ * @param e Buffer that receives the failure reason; may be NULL.
+ * @param n Size of e in bytes.
+ * @return 0 when the archive is acceptable, -1 with e set otherwise.
  */
 int repo_validate_zip(const char *p, char *det, size_t dc, char *e, size_t n)
 {
@@ -1574,12 +1870,20 @@ bad:
 }
 
 /**
- * @brief Handle repo commit upload.
- * @param tmp Input text for tmp.
- * @param i Object referenced by i.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Validates an uploaded package and publishes it with a catalog entry.
+ *
+ * A missing or invalid name is replaced by the name derived from Meta.lua,
+ * because that is safer than using display text as a file identifier; an
+ * explicit valid name must match it. The file is moved to
+ * packages/<name>-<version>.zip (an existing version is refused), its SHA-1 and
+ * local URL are recorded and the entry is saved. The package is deleted again
+ * when the catalog cannot be saved.
+ *
+ * @param tmp Path of the uploaded temporary file; moved on success.
+ * @param i Entry metadata; name, sha and url are updated.
+ * @param e Buffer that receives the failure reason; must not be NULL.
+ * @param n Size of e in bytes.
+ * @return 0 on success, -1 with e set on failure.
  */
 int repo_commit_upload(const char *tmp, RepoApplet *i, char *e, size_t n)
 {
@@ -1630,12 +1934,17 @@ name, but recover empty or syntactically invalid form values from the package.
 }
 
 /**
- * @brief Handle repo notify catalog.
+ * @brief Sends SIGHUP to sbbase so it reloads the applet catalog.
+ *
+ * With SBBASE_PID_FILE set, signals the PID in that file. Otherwise reads
+ * sbbase.pid and sbbase-network.pid from the run directory and signals each
+ * process only when /proc/<pid>/cmdline shows the expected program name, so a
+ * stale PID file cannot hit an unrelated process. Errors are ignored.
  */
 void repo_notify_catalog(void)
 {
 	const char *e = getenv("SBBASE_PID_FILE");
-	const char *names[] = { "sbbase", "sbbase-network" };
+	const char *names[] = {"sbbase", "sbbase-network"};
 	int explicit_path = e && *e;
 	for (size_t i = 0; i < (explicit_path ? 1u : 2u); i++) {
 		char path[512], extra;
@@ -1643,7 +1952,11 @@ void repo_notify_catalog(void)
 		if (explicit_path)
 			snprintf(path, sizeof path, "%s", e);
 		else
-			snprintf(path, sizeof path, "%s/%s.pid", sb_run_dir(), names[i]);
+			snprintf(path,
+				 sizeof path,
+				 "%s/%s.pid",
+				 sb_run_dir(),
+				 names[i]);
 		FILE *f = fopen(path, "r");
 		if (!f)
 			continue;
@@ -1653,15 +1966,17 @@ void repo_notify_catalog(void)
 			continue;
 #ifndef _WIN32
 		if (!explicit_path) {
-			/* PID files can survive a backend exit. Check the first argv
-			 * entry before signalling, rather than trusting a reused PID.
-			 * The explicit override retains its caller-selected semantics. */
+			/* PID files can survive a backend exit. Check the first
+			 * argv entry before signalling, rather than trusting a
+			 * reused PID. The explicit override retains its
+			 * caller-selected semantics. */
 			char command[1024];
 			snprintf(path, sizeof path, "/proc/%ld/cmdline", pid);
 			f = fopen(path, "rb");
 			if (!f)
 				continue;
-			size_t length = fread(command, 1, sizeof command - 1, f);
+			size_t length =
+				fread(command, 1, sizeof command - 1, f);
 			fclose(f);
 			command[length] = '\0';
 			const char *name = strrchr(command, '/');
@@ -1676,7 +1991,52 @@ void repo_notify_catalog(void)
 	}
 }
 
-int repo_read_applets(RepoApplet *items,int *count){size_t length;char *text=read_file(repo_config_path(),&length);if(!text)return -1;int result=parse_items(text,items,count);free(text);return result;}
-void repo_write_applet(FILE *file,const RepoApplet *item){write_item(file,item);}
-int repo_catalog_lock(void){return lock_config();}
-void repo_catalog_unlock(int fd){unlock_config(fd);}
+/**
+ * @brief Reads and parses the catalog entries for other modules.
+ *
+ * @param items Array of at least REPO_MAX_APPLETS records.
+ * @param count Receives the number of entries.
+ * @return 0 on success, -1 when the catalog cannot be read or parsed.
+ */
+int repo_read_applets(RepoApplet *items, int *count)
+{
+	size_t length;
+	char *text = read_file(repo_config_path(), &length);
+	if (!text)
+		return -1;
+	int result = parse_items(text, items, count);
+	free(text);
+	return result;
+}
+
+/**
+ * @brief Writes one catalog entry as a JSON object for other modules.
+ *
+ * @param file Output stream.
+ * @param item Entry to write.
+ */
+void repo_write_applet(FILE *file, const RepoApplet *item)
+{
+	write_item(file, item);
+}
+
+/**
+ * @brief Takes the exclusive catalog lock for other modules; blocks until
+ * granted.
+ *
+ * @return Lock descriptor for repo_catalog_unlock(), or -1 on failure.
+ */
+int repo_catalog_lock(void)
+{
+	return lock_config();
+}
+
+/**
+ * @brief Releases the catalog lock taken with repo_catalog_lock().
+ *
+ * @param fd Descriptor returned by repo_catalog_lock().
+ */
+void repo_catalog_unlock(int fd)
+{
+	unlock_config(fd);
+}

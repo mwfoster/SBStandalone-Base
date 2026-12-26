@@ -1,3 +1,7 @@
+/* Paginated selection loader: resolves one track or a whole album through the
+ * async library dispatcher and stages the rows into a pending queue edit that
+ * the caller commits or aborts. It never starts playback itself. */
+
 #include "music_load.h"
 #include "../../common/metadata_text.h"
 #include <stdlib.h>
@@ -15,6 +19,14 @@ struct sb_music_load {
 	sb_ml_track first;
 };
 
+/**
+ * @brief Allocates an idle loader bound to a dispatcher and a queue.
+ *
+ * @param a Library dispatcher; not owned, must outlive the loader.
+ * @param q Play queue that receives staged items; not owned.
+ * @return New loader to free with sb_music_load_destroy(), or NULL on NULL
+ *         arguments or allocation failure.
+ */
 sb_music_load *sb_music_load_create(sb_music_async *a, sb_music_queue *q)
 {
 	if (!a || !q)
@@ -27,6 +39,23 @@ sb_music_load *sb_music_load_create(sb_music_async *a, sb_music_queue *q)
 	return l;
 }
 
+/**
+ * @brief Starts loading a track or an album into a new queue edit.
+ *
+ * Opens a queue edit against the current queue revision and arms a 5 second
+ * deadline. The library work is issued from sb_music_load_tick().
+ *
+ * @param l Loader that is not pending, ready or retiring a job.
+ * @param media Online media the identifier belongs to; copied.
+ * @param edit Kind of queue edit (replace, append and so on).
+ * @param op Queue operation identifier for the edit.
+ * @param context Queue context; the load fails if the queue context changes.
+ * @param id Track or album identifier; 1..INT64_MAX.
+ * @param album Nonzero to load every track of album id, 0 for a single track.
+ * @param now Current monotonic time in milliseconds.
+ * @return SB_Q_OK when started, SB_Q_INVALID on bad arguments, SB_Q_BUSY when
+ *         a load is already in progress, or the error from sb_queue_begin().
+ */
 sb_queue_result sb_music_load_begin(sb_music_load *l,
 				    const sb_music_media *media,
 				    sb_queue_edit edit,
@@ -61,6 +90,12 @@ sb_queue_result sb_music_load_begin(sb_music_load *l,
 	return SB_Q_OK;
 }
 
+/**
+ * @brief Marks the load failed and aborts its queue edit.
+ *
+ * @param l Loader.
+ * @param error Library status recorded for sb_music_load_error().
+ */
 static void failure(sb_music_load *l, sb_ml_status error)
 {
 	l->error = error;
@@ -68,6 +103,20 @@ static void failure(sb_music_load *l, sb_ml_status error)
 	sb_queue_abort(l->queue, l->operation);
 }
 
+/**
+ * @brief Advances a pending load by at most one library request.
+ *
+ * Retries a pending cancellation; fails and cancels on deadline expiry or a
+ * queue context change. Polls the outstanding job and, for an album, pages
+ * through its track IDs (SB_MUSIC_PAGE_MAX at a time) before fetching each
+ * track's detail. Each detail is validated against the media and expected
+ * ID, converted to a queue item (MP3/FLAC eligible, metadata sanitised) and
+ * staged. The loader becomes READY after the single track or the last album
+ * track is staged; otherwise the next request is submitted.
+ *
+ * @param l Loader; NULL is ignored.
+ * @param now Current monotonic time in milliseconds.
+ */
 void sb_music_load_tick(sb_music_load *l, uint64_t now)
 {
 	if (!l)
@@ -207,26 +256,64 @@ void sb_music_load_tick(sb_music_load *l, uint64_t now)
 		failure(l, sent);
 }
 
+/**
+ * @brief Returns the loader state.
+ *
+ * @param l Loader, or NULL.
+ * @return SB_LOAD_IDLE, SB_LOAD_PENDING, SB_LOAD_READY or SB_LOAD_FAILED;
+ *         SB_LOAD_FAILED when l is NULL.
+ */
 int sb_music_load_state(const sb_music_load *l)
 {
 	return l ? l->state : SB_LOAD_FAILED;
 }
 
+/**
+ * @brief Returns the status recorded by the last failure.
+ *
+ * @param l Loader, or NULL.
+ * @return Recorded status (SB_ML_OK when none), or SB_ML_INVALID when l is
+ *         NULL.
+ */
 sb_ml_status sb_music_load_error(const sb_music_load *l)
 {
 	return l ? l->error : SB_ML_INVALID;
 }
 
+/**
+ * @brief Returns the first staged track of a ready load.
+ *
+ * @param l Loader, or NULL.
+ * @return Pointer into the loader, valid until the next begin, or NULL unless
+ *         the loader is READY.
+ */
 const sb_ml_track *sb_music_load_first(const sb_music_load *l)
 {
 	return l && l->state == SB_LOAD_READY ? &l->first : NULL;
 }
 
+/**
+ * @brief Returns how many tracks a ready load has staged.
+ *
+ * @param l Loader, or NULL.
+ * @return Number of staged tracks, or 0 unless the loader is READY.
+ */
 unsigned sb_music_load_count(const sb_music_load *l)
 {
 	return l && l->state == SB_LOAD_READY ? l->staged : 0;
 }
 
+/**
+ * @brief Aborts the queue edit and cancels any outstanding library job.
+ *
+ * A failed loader stays FAILED so its error remains readable; otherwise it
+ * returns to IDLE. When the job cannot be retired yet, the cancellation stays
+ * latched and sb_music_load_tick() retries it.
+ *
+ * @param l Loader.
+ * @return SB_ML_OK when fully cancelled, SB_ML_BUSY while the job is still
+ *         being retired, SB_ML_INVALID when l is NULL.
+ */
 sb_ml_status sb_music_load_cancel(sb_music_load *l)
 {
 	if (!l)
@@ -245,6 +332,13 @@ sb_ml_status sb_music_load_cancel(sb_music_load *l)
 	return SB_ML_OK;
 }
 
+/**
+ * @brief Cancels and frees the loader.
+ *
+ * @param l Loader; NULL is accepted.
+ * @return 1 when freed (or l is NULL), 0 when a job is still being retired and
+ *         the call must be repeated.
+ */
 int sb_music_load_destroy(sb_music_load *l)
 {
 	if (!l)

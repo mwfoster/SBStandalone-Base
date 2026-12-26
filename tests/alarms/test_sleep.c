@@ -5,6 +5,13 @@
 #include <string.h>
 static char out[4096];
 
+/**
+ * @brief Sends a "radio" sleep request and stores the reply in out.
+ *
+ * @param args JSON array items placed inside the request command array.
+ * @param now Monotonic time in milliseconds.
+ * @return Result of sb_sleep_request(); nonzero when it handled the request.
+ */
 static int request(const char *args, uint64_t now)
 {
 	char json[1500];
@@ -16,6 +23,17 @@ static int request(const char *args, uint64_t now)
 		json, strlen(json), "radio", out, sizeof out, now);
 }
 
+/**
+ * @brief Verifies the sleep timer menu, expiry, cancel and bounds.
+ *
+ * Checks that the settings menu lists 90 minutes, that a 900 s timer fires
+ * exactly once at its deadline, that the status reports the serial, that
+ * "0" cancels, that a long disconnect drops the timer while a short
+ * reconnect keeps it (SB-077), that negative, too large or non-numeric
+ * durations are rejected, and that sb_sleep_cancel() clears a timer.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	assert(request("\"sleepsettings\"", 1000));

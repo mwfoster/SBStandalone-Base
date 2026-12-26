@@ -1,9 +1,20 @@
+/* Shared types, limits and cross-module prototypes for the sbvpn OpenVPN
+ * manager (profiles, settings, network state, storage and RPC helpers). */
 #ifndef SB_VPN_H
 #define SB_VPN_H
 #include "mongoose.h"
 #include <stdint.h>
 #include <sys/types.h>
 
+/**
+ * @brief Zeroes a memory region through a volatile pointer.
+ *
+ * The volatile access keeps the compiler from eliding the writes, so this is
+ * used to scrub passwords, credentials and profile text before release.
+ *
+ * @param memory Start of the region to clear; must be valid for size bytes.
+ * @param size   Number of bytes to clear; 0 does nothing.
+ */
 static inline void vpn_wipe(void *memory, size_t size)
 {
 	volatile unsigned char *p = memory;

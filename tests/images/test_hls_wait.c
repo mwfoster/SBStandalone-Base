@@ -9,7 +9,13 @@ typedef struct {
 	double cpu;
 } request_state;
 
-/** Measure this request thread only, not concurrent HLS/audio activity. */
+/**
+ * @brief Returns the CPU time used by the calling thread.
+ *
+ * Measures only this request thread, not concurrent HLS or audio activity.
+ *
+ * @return Thread CPU time in seconds.
+ */
 static double thread_cpu(void)
 {
 	struct timespec now;
@@ -17,7 +23,15 @@ static double thread_cpu(void)
 	return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
-/** Serve one already-parsed request over a local socketpair. */
+/**
+ * @brief Serves one metadata request over a socketpair and times it.
+ *
+ * Stores the thread CPU time spent in hls_metadata_http() and closes the
+ * request socket.
+ *
+ * @param opaque Pointer to the request_state to serve and update.
+ * @return Always NULL.
+ */
 static void *serve(void *opaque)
 {
 	request_state *request = opaque;
@@ -28,7 +42,16 @@ static void *serve(void *opaque)
 	return NULL;
 }
 
-/** Verify the idle timeout sleeps and finished-state expiry needs no thread. */
+/**
+ * @brief Verifies the metadata long-poll sleeps and finished state expires.
+ *
+ * A wait=1 request on a fresh session must answer "pending" without
+ * spinning (under 0.1 s CPU for the one-second wait). After the session is
+ * finished and backdated by 121 s, a request must get 404 and the session
+ * and waiter slots must be empty, showing expiry needs no reaper thread.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	char id[33];

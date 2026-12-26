@@ -1,3 +1,7 @@
+/*
+ * HTTPS web terminal endpoints: static assets, policy config, nonce-based
+ * attach, and a hardened WebSocket bridge to the sb-terminal-helper process.
+ */
 #include "../../sbterminal/protocol.h"
 #include "../../sbterminal/policy.h"
 #include "../../sbterminal/lifecycle.h"
@@ -75,6 +79,15 @@ static struct {
 	uint64_t window, cooldown;
 } limits;
 
+/**
+ * @brief Zeroes a memory region through a volatile pointer.
+ *
+ * The volatile writes keep the compiler from eliding the wipe, so this is
+ * used to scrub credentials, nonces and queued input.
+ *
+ * @param p Start of the region to clear; must not be NULL when n > 0.
+ * @param n Number of bytes to clear.
+ */
 static void erase(void *p, size_t n)
 {
 	volatile unsigned char *v = p;
@@ -82,11 +95,26 @@ static void erase(void *p, size_t n)
 		*v++ = 0;
 }
 
+/**
+ * @brief Compares a Mongoose string with a C string for exact equality.
+ *
+ * @param s Length-delimited string to test.
+ * @param p NUL-terminated string to compare against; must not be NULL.
+ * @return 1 if both have the same length and bytes (case-sensitive), else 0.
+ */
 static int eq(struct mg_str s, const char *p)
 {
 	return s.len == strlen(p) && !memcmp(s.buf, p, s.len);
 }
 
+/**
+ * @brief Logs a terminal failure as a JSON line to the authpriv syslog.
+ *
+ * Test builds (SB_TERMINAL_TESTING) also write the same line to stderr.
+ *
+ * @param reason SBT_E_* reason code; mapped to its name and stage strings.
+ * @param error  errno value reported by the helper, or 0 if none.
+ */
 static void terminal_diagnostic(unsigned reason, unsigned error)
 {
 	const char *name = sbt_reason_name(reason),
@@ -107,13 +135,34 @@ static void terminal_diagnostic(unsigned reason, unsigned error)
 #endif
 }
 
+/**
+ * @brief Sends a signal to a process group unless it is unsafe to do so.
+ *
+ * Does nothing for group IDs of 0 or 1 or for the web server's own group.
+ *
+ * @param pg  Process group ID to signal.
+ * @param sig Signal number to deliver.
+ */
 static void signal_group(pid_t pg, int sig)
 {
 	if (pg > 1 && pg != getpgrp())
 		kill(-pg, sig);
 }
 
-/* This thread exclusively owns blocking spawn/wait/cleanup operations. */
+/**
+ * @brief Spawns the terminal helper, waits for it and cleans up after it.
+ *
+ * This detached thread exclusively owns the blocking spawn/wait/cleanup
+ * operations. It creates a socketpair, forks and execs worker.executable with
+ * the child end on fd 3, and publishes the parent end in worker.published
+ * for terminal_tick() to adopt. If the helper does not exit normally, the
+ * recorded shell session and foreground group get SIGTERM, then SIGKILL
+ * after 100 ms. On exit it sets worker.finished and worker.exit_status
+ * (negative SBT_E_* on launch failure, exit code, or 128 + signal).
+ *
+ * @param unused Ignored thread argument.
+ * @return Always NULL.
+ */
 static void *launch_thread(void *unused)
 {
 	(void)unused;
@@ -208,6 +257,15 @@ static void *launch_thread(void *unused)
 	}
 }
 
+/**
+ * @brief Starts tearing down the current terminal session.
+ *
+ * Idempotent; does nothing without a session. Records the close time on the
+ * first call, wipes queued input, closes the helper socket, and, if the
+ * WebSocket is still open, sends a "disconnected" state message and a close
+ * frame (code 1000) before marking the connection as draining. The session
+ * object itself is freed later by terminal_tick().
+ */
 static void begin_close(void)
 {
 	if (!current)
@@ -234,7 +292,17 @@ static void begin_close(void)
 	}
 }
 
-/* Exactly one occurrence: duplicate security headers fail closed. */
+/**
+ * @brief Looks up a request header that must occur exactly once.
+ *
+ * Duplicate security headers fail closed: a repeated header is treated as
+ * absent.
+ *
+ * @param m    Parsed HTTP request.
+ * @param name Header name, matched case-insensitively.
+ * @return Pointer to the header value inside m, or NULL if the header is
+ *         missing or appears more than once.
+ */
 static const struct mg_str *header(struct mg_http_message *m, const char *name)
 {
 	const struct mg_str *result = NULL;
@@ -250,6 +318,14 @@ static const struct mg_str *header(struct mg_http_message *m, const char *name)
 	return result;
 }
 
+/**
+ * @brief Checks that a unique request header has an exact value.
+ *
+ * @param m     Parsed HTTP request.
+ * @param name  Header name, matched case-insensitively.
+ * @param value Required value, compared case-sensitively.
+ * @return 1 if the header occurs once with exactly that value, else 0.
+ */
 static int
 required(struct mg_http_message *m, const char *name, const char *value)
 {
@@ -257,6 +333,15 @@ required(struct mg_http_message *m, const char *name, const char *value)
 	return p && eq(*p, value);
 }
 
+/**
+ * @brief Closes a connection that violated the terminal protocol.
+ *
+ * Marks the connection for immediate close and, if it belongs to the active
+ * session, starts the session teardown. Dereferences the session pointer, so
+ * it assumes a session exists.
+ *
+ * @param c Offending connection.
+ */
 static void protocol_failure(struct mg_connection *c)
 {
 	c->is_closing = 1;
@@ -264,8 +349,21 @@ static void protocol_failure(struct mg_connection *c)
 		begin_close();
 }
 
-/* Guard the vendored decoder BEFORE it unmasks/reassembles any frame.
- * SBT deliberately rejects fragmentation/extensions and all unknown opcodes. */
+/**
+ * @brief Validates raw WebSocket frames before Mongoose's parser sees them.
+ *
+ * Installed as the connection's protocol handler after the upgrade. It
+ * guards the vendored decoder BEFORE it unmasks or reassembles any frame:
+ * SBT deliberately rejects fragmentation (FIN must be set), RSV bits,
+ * unmasked frames, unknown opcodes, 64-bit lengths, non-minimal 16-bit
+ * lengths, payloads over WS_MESSAGE, oversized control frames, and receive
+ * buffers over 12 KiB. Any violation closes the session; otherwise the event
+ * is forwarded to the saved Mongoose WebSocket handler.
+ *
+ * @param c    Terminal WebSocket connection.
+ * @param ev   Mongoose event code.
+ * @param data Event data, passed through unchanged.
+ */
 static void guarded_ws(struct mg_connection *c, int ev, void *data)
 {
 	if (ev == MG_EV_READ) {
@@ -313,6 +411,16 @@ static void guarded_ws(struct mg_connection *c, int ev, void *data)
 		S.ws_parser(c, ev, data);
 }
 
+/**
+ * @brief Appends one SBT packet to the session's outbound helper queue.
+ *
+ * Also updates the input queue high-water mark.
+ *
+ * @param type SBT packet type (e.g. SBT_AUTH, SBT_INPUT, SBT_RESIZE).
+ * @param p    Payload bytes; copied into the queue.
+ * @param n    Payload length; at most SBT_DATA.
+ * @return 1 if queued, 0 if the payload is too large or the queue is full.
+ */
 static int enqueue(unsigned type, const void *p, size_t n)
 {
 	if (n > SBT_DATA || S.qlen + 8 + n > sizeof S.queued)
@@ -323,6 +431,13 @@ static int enqueue(unsigned type, const void *p, size_t n)
 	return 1;
 }
 
+/**
+ * @brief Sends a non-cacheable JSON error reply of the form {"error": msg}.
+ *
+ * @param c       Connection to reply on.
+ * @param code    HTTP status code.
+ * @param message Error text; JSON-escaped in the body.
+ */
 static void response(struct mg_connection *c, int code, const char *message)
 {
 	mg_http_reply(
@@ -333,6 +448,12 @@ static void response(struct mg_connection *c, int code, const char *message)
 		MG_ESC(message));
 }
 
+/**
+ * @brief Checks that no header name appears twice in a request.
+ *
+ * @param m Parsed HTTP request.
+ * @return 1 if all header names are distinct (case-insensitive), else 0.
+ */
 static int unique_headers(struct mg_http_message *m)
 {
 	for (size_t i = 0; i < sizeof m->headers / sizeof m->headers[0] &&
@@ -345,6 +466,17 @@ static int unique_headers(struct mg_http_message *m)
 	return 1;
 }
 
+/**
+ * @brief Enforces a same-origin HTTPS request.
+ *
+ * Requires a TLS connection, unique Origin and Host headers, a Host made of
+ * printable non-space ASCII, Origin equal to "https://" + Host, and a Host
+ * accepted by portal_host_ok().
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 if the request is same-origin over HTTPS, else 0.
+ */
 static int strict_origin(struct mg_connection *c, struct mg_http_message *m)
 {
 	const struct mg_str *o = header(m, "Origin"), *h = header(m, "Host");
@@ -359,6 +491,16 @@ static int strict_origin(struct mg_connection *c, struct mg_http_message *m)
 	       !memcmp(o->buf + 8, h->buf, h->len) && portal_host_ok(c, m);
 }
 
+/**
+ * @brief Decides whether a peer is on a directly attached LAN subnet.
+ *
+ * IPv6 peers are always rejected. IPv4 loopback-to-loopback is accepted.
+ * Otherwise the local address must belong to an up eth/wlan/en/wl interface
+ * and the peer must fall inside that interface's subnet.
+ *
+ * @param c Connection whose local and remote addresses are checked.
+ * @return 1 if the peer is local, 0 otherwise or if getifaddrs() fails.
+ */
 static int local_network(struct mg_connection *c)
 {
 	if (c->rem.is_ip6)
@@ -399,6 +541,18 @@ static int local_network(struct mg_connection *c)
 	return allowed;
 }
 
+/**
+ * @brief Builds and vets the path of the sb-terminal-helper executable.
+ *
+ * The helper is expected next to /proc/self/exe; test builds may override it
+ * with SB_TERMINAL_TEST_HELPER. The file must be a regular root-owned,
+ * executable file that is not group/world-writable and not setuid/setgid,
+ * and (outside the test override) pass sbt_trusted() for its directories.
+ *
+ * @param path     Output buffer for the helper path; written even on failure.
+ * @param capacity Size of path in bytes.
+ * @return 1 if the path fits and the helper is trusted, else 0.
+ */
 static int helper_path(char *path, size_t capacity)
 {
 #ifdef SB_TERMINAL_TESTING
@@ -435,6 +589,15 @@ static int helper_path(char *path, size_t capacity)
 	return trusted && sbt_trusted(path, 0);
 }
 
+/**
+ * @brief Reports whether this device can host the web terminal.
+ *
+ * Requires running as real and effective root, a trusted helper, and a
+ * supported local authentication policy (skipped in test builds when
+ * SB_TERMINAL_TEST_ROOT is set).
+ *
+ * @return 1 if the terminal can be offered, else 0.
+ */
 static int platform_ok(void)
 {
 	char helper[PATH_MAX];
@@ -448,11 +611,28 @@ static int platform_ok(void)
 	return sbt_platform_policy();
 }
 
+/**
+ * @brief Reports whether terminal use is blocked by maintenance.
+ *
+ * @param s Current settings; its readonly flag is checked.
+ * @return Non-zero if management is read-only, a backup is running or a
+ *         firmware operation has locked the terminal; 0 otherwise.
+ */
 static int maintenance(const Settings *s)
 {
 	return s->readonly || backup_busy() || firmware_terminal_locked();
 }
 
+/**
+ * @brief Sends the terminal policy and availability as a JSON 200 reply.
+ *
+ * Includes the stored policy flags, idle timeout, fixed 1800 s session cap,
+ * platform availability, whether a session is pending or active,
+ * maintenance state and a human-readable exposure description.
+ *
+ * @param c Connection to reply on.
+ * @param s Settings to report.
+ */
 static void config_reply(struct mg_connection *c, const Settings *s)
 {
 	mg_http_reply(
@@ -475,6 +655,17 @@ static void config_reply(struct mg_connection *c, const Settings *s)
 				 "loopback"));
 }
 
+/**
+ * @brief Applies the terminal login rate limit.
+ *
+ * Counters reset every 60 s window. Five failures in a window start a 60 s
+ * cooldown. The caller increments limits.attempts itself; at most 30
+ * attempts are allowed per window.
+ *
+ * @param failed Non-zero to record a failed login instead of checking.
+ * @return 1 if a new attempt is allowed; 0 during cooldown, after 30
+ *         attempts, or whenever failed is non-zero.
+ */
 static int rate_ok(int failed)
 {
 	uint64_t now = mg_millis();
@@ -493,6 +684,14 @@ static int rate_ok(int failed)
 	return 1;
 }
 
+/**
+ * @brief Generates a fresh 256-bit attach nonce into attach.value.
+ *
+ * Reads 32 bytes from /dev/urandom and stores them as 64 lowercase hex
+ * characters. The raw bytes are wiped afterwards.
+ *
+ * @return 1 on success, 0 if /dev/urandom cannot be opened or read fully.
+ */
 static int make_nonce(void)
 {
 	unsigned char raw[32];
@@ -517,6 +716,18 @@ static int make_nonce(void)
 	return 1;
 }
 
+/**
+ * @brief Verifies the attach nonce offered in a WebSocket upgrade.
+ *
+ * Sec-WebSocket-Protocol must be exactly "sb-terminal-v1, nonce.<64 hex>",
+ * the pending attach must be unexpired and issued to the same pairing
+ * serial and peer address. The nonce is compared in constant time.
+ *
+ * @param c      Upgrading connection; its remote address is checked.
+ * @param m      Parsed upgrade request.
+ * @param serial Pairing serial of the authenticated browser.
+ * @return 1 if the nonce is valid for this peer, else 0.
+ */
 static int nonce_matches(struct mg_connection *c,
 			 struct mg_http_message *m,
 			 unsigned long serial)
@@ -535,6 +746,18 @@ static int nonce_matches(struct mg_connection *c,
 	return !diff;
 }
 
+/**
+ * @brief Allocates the session and starts the helper launch thread.
+ *
+ * Snapshots the terminal policy from s into the new session, resolves the
+ * helper path and fd limit, and starts launch_thread() detached with a
+ * 128 KiB stack. On any failure the session is freed and current is NULL.
+ *
+ * @param c      WebSocket connection that will own the session.
+ * @param s      Settings to snapshot (root, remote and idle policy).
+ * @param serial Pairing serial of the authenticated browser.
+ * @return 1 if the session and thread were created, else 0.
+ */
 static int
 start_worker(struct mg_connection *c, const Settings *s, unsigned long serial)
 {
@@ -593,6 +816,21 @@ start_worker(struct mg_connection *c, const Settings *s, unsigned long serial)
 	return 1;
 }
 
+/**
+ * @brief Handles one WebSocket message from the terminal browser.
+ *
+ * The first message must be a text JSON {"type":"auth","username",
+ * "password"} (at most 768 bytes); it is queued as SBT_AUTH and all copies
+ * of the credentials are wiped. Afterwards a "close" text ends the session,
+ * binary frames become SBT_INPUT packets, and a 7-byte "Rrrrccc" text
+ * requests a resize (rows 2..300, cols 2..500). Anything else, or input
+ * before the helper reports ready, is a protocol failure. Applies receive
+ * backpressure once 8 KiB is queued.
+ *
+ * @param c Connection the message arrived on; ignored unless it owns the
+ *          session.
+ * @param m Received message; its data buffer is wiped for auth messages.
+ */
 static void ws_message(struct mg_connection *c, struct mg_ws_message *m)
 {
 	if (!current || c != S.c || S.closing)
@@ -684,6 +922,13 @@ static void ws_message(struct mg_connection *c, struct mg_ws_message *m)
 		c->is_full = 1;
 }
 
+/**
+ * @brief Maps a request basename to a whitelisted terminal web asset.
+ *
+ * @param base Last path component of the decoded request path.
+ * @return Asset file name (a string literal), "terminal.html" for
+ *         "terminal" or "terminal.html", or NULL if not a terminal asset.
+ */
 static const char *static_asset(const char *base)
 {
 	if (!strcmp(base, "terminal") || !strcmp(base, "terminal.html"))
@@ -700,6 +945,23 @@ static const char *static_asset(const char *base)
 	return NULL;
 }
 
+/**
+ * @brief Handles Mongoose events for the web terminal, if they concern it.
+ *
+ * For the active session connection it processes WebSocket messages,
+ * pongs, close and poll events. For HTTP requests it serves terminal
+ * assets and the /api/terminal/{config,attach,ws} endpoints, enforcing
+ * HTTPS, strict request hygiene, browser pairing, LAN-only access unless
+ * remote access is enabled, same-origin checks for state-changing calls,
+ * maintenance locks and rate limits. On a valid upgrade it starts the
+ * helper and interposes guarded_ws() in front of Mongoose's frame parser.
+ *
+ * @param c    Connection the event belongs to.
+ * @param ev   Mongoose event code.
+ * @param data Event data (mg_http_message or mg_ws_message as per ev).
+ * @return 1 if the event was consumed by the terminal module, 0 if the
+ *         caller should handle it.
+ */
 int terminal_event(struct mg_connection *c, int ev, void *data)
 {
 	if (current && c == S.c) {
@@ -951,17 +1213,37 @@ int terminal_event(struct mg_connection *c, int ev, void *data)
 	return 1;
 }
 
+/**
+ * @brief Initializes the terminal module and records the web root.
+ *
+ * @param root Directory holding the terminal assets; NULL means "web".
+ */
 void terminal_init(const char *root)
 {
 	shutting_down = 0;
 	snprintf(webroot, sizeof webroot, "%s", root ? root : "web");
 }
 
+/**
+ * @brief Reports whether a terminal session object currently exists.
+ *
+ * @return 1 while a session is starting, running or closing, else 0.
+ */
 int terminal_active(void)
 {
 	return current != NULL;
 }
 
+/**
+ * @brief Drives the terminal session from the server's event loop.
+ *
+ * Expires stale attach nonces, adopts the helper socket published by the
+ * launch thread, re-checks policy and pairing every 250 ms, enforces the
+ * 15 s auth/pong, idle and 30 min limits, SIGKILLs a helper that outlives
+ * close by 2 s, sends pings every 5 s, pumps queued input to the helper and
+ * helper packets to the WebSocket with backpressure, and frees the session
+ * once the helper has finished and the WebSocket is gone.
+ */
 void terminal_tick(void)
 {
 	uint64_t now = mg_millis();
@@ -1158,6 +1440,11 @@ void terminal_tick(void)
 	}
 }
 
+/**
+ * @brief Refuses new terminal requests and starts closing any session.
+ *
+ * Also wipes a pending attach nonce.
+ */
 void terminal_shutdown(void)
 {
 	shutting_down = 1;

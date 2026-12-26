@@ -17,8 +17,13 @@
 #include <direct.h>
 #endif
 /**
- * @brief Handle dir.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the directory that holds the webserver configuration files.
+ *
+ * Uses SBWEBSERVER_CONFIG_DIR when set and non-empty, otherwise
+ * /mnt/storage/sbwebserver when /mnt/storage is writable, otherwise
+ * /tmp/sbwebserver. The directory is not created here.
+ *
+ * @return Pointer to the environment value or a string literal; never NULL.
  */
 static const char *dir(void)
 {
@@ -31,20 +36,29 @@ static const char *dir(void)
 }
 
 /**
- * @brief Handle settings load.
- * @param s Object referenced by s.
+ * @brief Loads the webserver settings from settings.conf, applying defaults.
+ *
+ * Resets every field to its default first (port 80, enabled, autostart, name
+ * "Squeezebox Radio", external artwork fallback enabled with a 3 s timeout and
+ * 512 KiB limit, 300 s terminal idle timeout, catalog sync off), then overrides
+ * them from key=value lines when the file exists. Out-of-range values for the
+ * idle timeout, artwork timeout, artwork size limit and port are replaced by
+ * their defaults. A missing file leaves the defaults.
+ *
+ * @param s Settings structure to fill; must not be NULL.
  */
 void settings_load(Settings *s)
 {
 	FILE *f;
 	char k[80], v[1024], p[256];
 	memset(s, 0, sizeof(*s));
-    s->web_terminal_idle_seconds=300;
-    s->artwork_external_fallback_enabled=1;
-    s->artwork_external_fallback_timeout=3;
-    s->artwork_external_fallback_max_bytes=512u*1024u;
-    snprintf(s->artwork_external_fallback_base_url,sizeof s->artwork_external_fallback_base_url,
-        "https://api.lms-community.org/img/compatible/");
+	s->web_terminal_idle_seconds = 300;
+	s->artwork_external_fallback_enabled = 1;
+	s->artwork_external_fallback_timeout = 3;
+	s->artwork_external_fallback_max_bytes = 512u * 1024u;
+	snprintf(s->artwork_external_fallback_base_url,
+		 sizeof s->artwork_external_fallback_base_url,
+		 "https://api.lms-community.org/img/compatible/");
 	s->port = 80;
 	s->enabled = 1;
 	s->autostart = 1;
@@ -54,15 +68,28 @@ void settings_load(Settings *s)
 	if (!f)
 		return;
 	while (fscanf(f, "%79[^=]=%1023[^\n]\n", k, v) == 2) {
-        if(!strcmp(k,"web_terminal_enabled"))s->web_terminal_enabled=!strcmp(v,"1");
-        else if(!strcmp(k,"web_terminal_allow_root"))s->web_terminal_allow_root=!strcmp(v,"1");
-        else if(!strcmp(k,"web_terminal_allow_remote"))s->web_terminal_allow_remote=!strcmp(v,"1");
-        else if(!strcmp(k,"web_terminal_idle_seconds"))s->web_terminal_idle_seconds=atoi(v);
-        else if (!strcmp(k,"artwork_external_fallback_enabled")) s->artwork_external_fallback_enabled=atoi(v)==1;
-        else if (!strcmp(k,"artwork_external_fallback_timeout")) s->artwork_external_fallback_timeout=atoi(v);
-        else if (!strcmp(k,"artwork_external_fallback_max_bytes")) s->artwork_external_fallback_max_bytes=(unsigned)strtoul(v,NULL,10);
-        else if (!strcmp(k,"artwork_external_fallback_base_url")) snprintf(s->artwork_external_fallback_base_url,sizeof s->artwork_external_fallback_base_url,"%.511s",v);
-        else if (!strcmp(k,"catalog_sync_enabled")) s->catalog_sync_enabled=!strcmp(v,"1");
+		if (!strcmp(k, "web_terminal_enabled"))
+			s->web_terminal_enabled = !strcmp(v, "1");
+		else if (!strcmp(k, "web_terminal_allow_root"))
+			s->web_terminal_allow_root = !strcmp(v, "1");
+		else if (!strcmp(k, "web_terminal_allow_remote"))
+			s->web_terminal_allow_remote = !strcmp(v, "1");
+		else if (!strcmp(k, "web_terminal_idle_seconds"))
+			s->web_terminal_idle_seconds = atoi(v);
+		else if (!strcmp(k, "artwork_external_fallback_enabled"))
+			s->artwork_external_fallback_enabled = atoi(v) == 1;
+		else if (!strcmp(k, "artwork_external_fallback_timeout"))
+			s->artwork_external_fallback_timeout = atoi(v);
+		else if (!strcmp(k, "artwork_external_fallback_max_bytes"))
+			s->artwork_external_fallback_max_bytes =
+				(unsigned)strtoul(v, NULL, 10);
+		else if (!strcmp(k, "artwork_external_fallback_base_url"))
+			snprintf(s->artwork_external_fallback_base_url,
+				 sizeof s->artwork_external_fallback_base_url,
+				 "%.511s",
+				 v);
+		else if (!strcmp(k, "catalog_sync_enabled"))
+			s->catalog_sync_enabled = !strcmp(v, "1");
 		else if (!strcmp(k, "port"))
 			s->port = atoi(v);
 		else if (!strcmp(k, "enabled"))
@@ -75,22 +102,37 @@ void settings_load(Settings *s)
 			snprintf(s->name, sizeof s->name, "%.63s", v);
 	}
 	fclose(f);
-    if(s->web_terminal_idle_seconds<30||s->web_terminal_idle_seconds>900)s->web_terminal_idle_seconds=300;
-    if (s->artwork_external_fallback_timeout<1 || s->artwork_external_fallback_timeout>5) s->artwork_external_fallback_timeout=3;
-    if (!s->artwork_external_fallback_max_bytes || s->artwork_external_fallback_max_bytes>512u*1024u) s->artwork_external_fallback_max_bytes=512u*1024u;
+	if (s->web_terminal_idle_seconds < 30 ||
+	    s->web_terminal_idle_seconds > 900)
+		s->web_terminal_idle_seconds = 300;
+	if (s->artwork_external_fallback_timeout < 1 ||
+	    s->artwork_external_fallback_timeout > 5)
+		s->artwork_external_fallback_timeout = 3;
+	if (!s->artwork_external_fallback_max_bytes ||
+	    s->artwork_external_fallback_max_bytes > 512u * 1024u)
+		s->artwork_external_fallback_max_bytes = 512u * 1024u;
 	if (s->port < 1 || s->port > 65535)
 		s->port = 80;
 }
 
 /**
- * @brief Handle settings save.
- * @param s Object referenced by s.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Writes the settings atomically to settings.conf.
+ *
+ * Creates the configuration directory if needed, writes and fsyncs
+ * settings.conf.tmp, then renames it over settings.conf. Catalog sync is stored
+ * as an explicit opt-in flag because unsigned remote catalogs can carry
+ * executable updates (SB-001). Rejects a name containing CR or LF so it cannot
+ * inject extra keys.
+ *
+ * @param s Settings to store; must not be NULL.
+ * @return 0 on success, -1 when the name is invalid, the temporary file cannot
+ *         be written or closed, or the rename fails.
  */
 int settings_save(const Settings *s)
 {
 	char p[256], t[280];
-    if(strpbrk(s->name,"\r\n"))return -1;
+	if (strpbrk(s->name, "\r\n"))
+		return -1;
 #ifdef _WIN32
 	_mkdir(dir());
 #else
@@ -108,14 +150,27 @@ int settings_save(const Settings *s)
 		s->autostart,
 		s->readonly,
 		s->name);
-    fprintf(f,"artwork_external_fallback_enabled=%d\nartwork_external_fallback_base_url=%s\nartwork_external_fallback_timeout=%d\nartwork_external_fallback_max_bytes=%u\n",
-        s->artwork_external_fallback_enabled,s->artwork_external_fallback_base_url,
-        s->artwork_external_fallback_timeout,s->artwork_external_fallback_max_bytes);
-    fprintf(f,"web_terminal_enabled=%d\nweb_terminal_allow_root=%d\nweb_terminal_allow_remote=%d\nweb_terminal_idle_seconds=%d\n",
-        s->web_terminal_enabled,s->web_terminal_allow_root,s->web_terminal_allow_remote,s->web_terminal_idle_seconds);
-    /* Unsigned remote catalogs can carry executable updates (SB-001): opt-in only. */
-    fprintf(f,"catalog_sync_enabled=%d\n",s->catalog_sync_enabled?1:0);
-    fflush(f);
+	fprintf(f,
+		"artwork_external_fallback_enabled=%d\nartwork_external_"
+		"fallback_base_url=%s\nartwork_external_fallback_timeout=%"
+		"d\nartwork_external_fallback_max_bytes=%u\n",
+		s->artwork_external_fallback_enabled,
+		s->artwork_external_fallback_base_url,
+		s->artwork_external_fallback_timeout,
+		s->artwork_external_fallback_max_bytes);
+	fprintf(f,
+		"web_terminal_enabled=%d\nweb_terminal_allow_root=%d\nweb_"
+		"terminal_allow_remote=%d\nweb_terminal_idle_seconds=%d\n",
+		s->web_terminal_enabled,
+		s->web_terminal_allow_root,
+		s->web_terminal_allow_remote,
+		s->web_terminal_idle_seconds);
+	/* Unsigned remote catalogs can carry executable updates (SB-001):
+	 * opt-in only. */
+	fprintf(f,
+		"catalog_sync_enabled=%d\n",
+		s->catalog_sync_enabled ? 1 : 0);
+	fflush(f);
 #ifndef _WIN32
 	fsync(fileno(f));
 #endif
