@@ -171,7 +171,8 @@ int sb_crash_archive_run(void)
             if(archive<0){perror("crash archive destination");failed++;break;}
             struct stat a,b;
             if(fstat(source,&a)||fstat(archive,&b)||(a.st_dev==b.st_dev&&a.st_ino==b.st_ino)){
-                fputs("crash archive source and destination must differ\n",stderr);failed++;break;
+                fputs("crash archive source and destination must differ\n",stderr);failed++;
+                close(archive);archive=-1;break;
             }
         }
         int result=copy_report(source,archive,entry->d_name,++sequence);
@@ -180,7 +181,13 @@ int sb_crash_archive_run(void)
     /* Prune even without new reports so archives from older releases are
      * brought within the limits; never create the directory just for that. */
     if(archive<0&&!failed)archive=sb_crash_archive_open(0);
-    if(archive>=0){prune_archive(archive);close(archive);}
+    if(archive>=0){
+        /* Never prune the source directory (a misconfigured archive path). */
+        struct stat a,b;
+        if(!fstat(source,&a)&&!fstat(archive,&b)&&(a.st_dev!=b.st_dev||a.st_ino!=b.st_ino))
+            prune_archive(archive);
+        close(archive);
+    }
     closedir(entries);
     printf("{\"archived\":%d,\"failed\":%d,\"skipped\":%d}\n",archived,failed,skipped);
     return failed?1:0;
