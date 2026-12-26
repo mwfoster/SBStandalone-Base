@@ -11,7 +11,11 @@
 #include <string.h>
 
 static uint64_t deadline;
+static uint64_t disconnected_since;
 static unsigned serial;
+/* A SlimProto reconnect is momentary; only a lasting disconnect cancels the
+ * countdown (SB-077). */
+#define SLEEP_DISCONNECT_GRACE_MS 60000u
 
 /** Cancel the countdown without emitting an expiry event. */
 int sb_sleep_cancel(void)
@@ -26,9 +30,13 @@ int sb_sleep_cancel(void)
 int sb_sleep_tick(uint64_t now, int connected)
 {
 	if (!connected) {
-		deadline = 0;
+		if (!disconnected_since)
+			disconnected_since = now ? now : 1;
+		else if (now - disconnected_since >= SLEEP_DISCONNECT_GRACE_MS)
+			deadline = 0;
 		return 0;
 	}
+	disconnected_since = 0;
 	if (!deadline || now < deadline)
 		return 0;
 	deadline = 0;

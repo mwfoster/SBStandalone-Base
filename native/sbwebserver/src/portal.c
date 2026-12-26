@@ -137,10 +137,12 @@ static int os_seed(void)
 		close(b);
 	if (bn <= 0)
 		return 0;
-	if (mkdir("/tmp/sb-web-entropy", 0700) && errno != EEXIST)
+	const char *witness = getenv("SB_WEB_ENTROPY_DIR");
+	if (!witness || !*witness)
+		witness = "/tmp/sb-web-entropy";
+	if (mkdir(witness, 0700) && errno != EEXIST)
 		return 0;
-	int dir = open("/tmp/sb-web-entropy",
-		       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int dir = open(witness, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	struct stat st;
 	if (dir < 0)
 		return 0;
@@ -159,9 +161,14 @@ static int os_seed(void)
 			close(dir);
 			return RAND_status() == 1;
 		}
-		close(dir);
-		return 0; /* Stale/unsafe witness: fail closed, never replace
-			     blindly. */
+		/* A private witness from an earlier boot (persistent /tmp) means
+		 * this is a new boot: reseed. Unsafe witnesses still fail closed. */
+		if (n < 0 || unlinkat(dir, "ready", 0)) {
+			fprintf(stderr, "Unsafe entropy witness in %s\n", witness);
+			close(dir);
+			return 0;
+		}
+		errno = ENOENT;
 	}
 	if (errno != ENOENT) {
 		close(dir);

@@ -49,6 +49,7 @@ if(LUA_EXECUTABLE)
   add_test(NAME touch_bridge_lua COMMAND ${LUA_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/remote/test_touch_bridge.lua ${CMAKE_SOURCE_DIR})
   add_test(NAME platform_identity COMMAND ${LUA_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_platform.lua ${CMAKE_SOURCE_DIR})
   add_test(NAME module_require_sandbox COMMAND ${LUA_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/applet/test_module_require.lua ${CMAKE_SOURCE_DIR})
+  add_test(NAME applet_supervisor COMMAND ${LUA_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/applet/test_supervisor.lua ${CMAKE_SOURCE_DIR})
   add_test(NAME platform_identity_jive_home COMMAND ${LUA_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_platform.lua ${CMAKE_SOURCE_DIR})
   set_tests_properties(platform_identity_jive_home PROPERTIES ENVIRONMENT "JIVE_HOME_DIR=/opt/squeezebox-go/config/jive-home;SB_RUN_DIR=/tmp/sb-test-run")
   add_test(NAME alarm_playback_lua COMMAND ${LUA_EXECUTABLE}
@@ -613,4 +614,66 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SB_WEB_TLS AND Python3_EXECUTABLE AND 
       --assets ${CMAKE_SOURCE_DIR}/native/sbwebserver/web ${terminal_music_args})
     set_tests_properties(terminal_${variant} PROPERTIES RUN_SERIAL TRUE TIMEOUT 150 SKIP_RETURN_CODE 77)
   endforeach()
+endif()
+
+# Optional test tools must never be skipped silently (SB-040). CI sets
+# SB_REQUIRE_ALL_TESTS=ON so a missing tool fails configuration.
+option(SB_REQUIRE_ALL_TESTS "Fail configuration when an optional test tool is missing" OFF)
+set(sb_missing_test_tools "")
+if(NOT LUA_EXECUTABLE)
+  list(APPEND sb_missing_test_tools lua)
+endif()
+if(NOT NODE_EXECUTABLE)
+  list(APPEND sb_missing_test_tools node)
+else()
+  # Frontend tests need the jsdom development dependency (resolved through
+  # NODE_PATH or a node_modules directory next to the tests).
+  execute_process(COMMAND ${NODE_EXECUTABLE} -e "require('jsdom')"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    RESULT_VARIABLE sb_jsdom_result OUTPUT_QUIET ERROR_QUIET)
+  if(NOT sb_jsdom_result EQUAL 0)
+    list(APPEND sb_missing_test_tools node-jsdom)
+    foreach(sb_jsdom_test secure_portal_frontend vpn_web_frontend)
+      if(TEST ${sb_jsdom_test})
+        set_tests_properties(${sb_jsdom_test} PROPERTIES DISABLED TRUE)
+      endif()
+    endforeach()
+  endif()
+endif()
+set(sb_lupa_result 1)
+if(Python3_EXECUTABLE)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import lupa.lua51"
+    RESULT_VARIABLE sb_lupa_result OUTPUT_QUIET ERROR_QUIET)
+endif()
+if(NOT sb_lupa_result EQUAL 0)
+  list(APPEND sb_missing_test_tools python3-lupa)
+  foreach(sb_lupa_test installer_transaction base_service_identity crash_archive_service)
+    if(TEST ${sb_lupa_test})
+      set_tests_properties(${sb_lupa_test} PROPERTIES DISABLED TRUE)
+    endif()
+  endforeach()
+endif()
+# These tests create root-owned fixtures or assert uid/gid 0 ownership (the
+# installer, maintenance helper and terminal helper run as root on the device).
+# Run ctest as root in an isolated environment and set SB_TESTS_RUN_AS_ROOT=ON
+# when configuring as an ordinary user (CI does this).
+option(SB_TESTS_RUN_AS_ROOT "ctest will run as root (root-only tests enabled)" OFF)
+execute_process(COMMAND id -u OUTPUT_VARIABLE sb_test_uid OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT SB_TESTS_RUN_AS_ROOT AND NOT sb_test_uid STREQUAL "0")
+  list(APPEND sb_missing_test_tools root)
+  foreach(sb_root_test installer_transaction applet_only_deployment
+      maintenance_executable_identity maintenance_internal_files
+      maintenance_deployment_rollback maintenance_music_deployment_rollback
+      maintenance_music_recovery terminal_normal terminal_music)
+    if(TEST ${sb_root_test})
+      set_tests_properties(${sb_root_test} PROPERTIES DISABLED TRUE)
+    endif()
+  endforeach()
+endif()
+if(sb_missing_test_tools)
+  if(SB_REQUIRE_ALL_TESTS)
+    message(FATAL_ERROR "Missing test tools: ${sb_missing_test_tools}")
+  else()
+    message(WARNING "Tests needing these tools are skipped: ${sb_missing_test_tools}")
+  endif()
 endif()

@@ -30,6 +30,7 @@
 #include <stdarg.h>
 #endif
 #include "../../common/music_contracts.h"
+#include "../../common/sb_log.h"
 #include "../../common/upnp_ipc.h"
 #include "alarms.h"
 #include "sleep.h"
@@ -176,6 +177,9 @@ static uint64_t upnp_intent_generation;
 static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t exit_signal = 0;
 static sb_tinysc *tinysc_lifecycle;
+/* Connection timers use the monotonic clock: devices boot with a 1970 clock
+ * and jump at the first NTP sync (SB-018). */
+static time_t mono_s(void) { return (time_t)(np_monotonic_ms() / 1000); }
 #ifdef SB_MUSIC_RUNTIME
 static void music_runtime_tick(void);
 static int music_safety_allowed(void);
@@ -370,7 +374,7 @@ http_reply(client *c, const char *status, const char *body, int keep)
 		else
 			close_client(c);
 	} else
-		c->keepalive = time(NULL);
+		c->keepalive = mono_s();
 }
 
 /**
@@ -400,7 +404,7 @@ static void stream_start(client *c, const char *body)
 		return;
 	c->kind = 3;
 	c->used = 0;
-	c->keepalive = time(NULL);
+	c->keepalive = mono_s();
 }
 
 /**
@@ -410,7 +414,7 @@ static void stream_start(client *c, const char *body)
 static void stream_heartbeat(client *c)
 {
 	if (send_data(c, "2\r\n[]\r\n", 7))
-		c->keepalive = time(NULL);
+		c->keepalive = mono_s();
 }
 
 /**
@@ -425,7 +429,7 @@ static void stream_event(client *c, const char *body)
 	int l = snprintf(
 		chunk, sizeof chunk, "%lx\r\n%s\r\n", (unsigned long)n, body);
 	if (send_data(c, chunk, (size_t)l))
-		c->keepalive = time(NULL);
+		c->keepalive = mono_s();
 }
 
 /**
@@ -689,7 +693,7 @@ static void firmware_subscribe(const char *path,
 			break;
 		}
 		if (!s->client_id[0] ||
-		    time(NULL) - s->seen > HTTP_IDLE_SECONDS)
+		    mono_s() - s->seen > HTTP_IDLE_SECONDS)
 			slot = s;
 	}
 	if (!slot)
@@ -700,7 +704,7 @@ static void firmware_subscribe(const char *path,
 	snprintf(slot->version, sizeof slot->version, "%s", version);
 	snprintf(slot->machine, sizeof slot->machine, "%s", machine);
 	snprintf(slot->last, sizeof slot->last, "%.511s", payload);
-	slot->seen = time(NULL);
+	slot->seen = mono_s();
 }
 
 /** Deliver changed firmware status only, preserving ordinary Comet traffic. */
@@ -712,11 +716,11 @@ static void firmware_publish(const char *reconnected)
 			continue;
 		client *stream = stream_for_id(s->client_id);
 		if (!stream) {
-			if (time(NULL) - s->seen > HTTP_IDLE_SECONDS)
+			if (mono_s() - s->seen > HTTP_IDLE_SECONDS)
 				memset(s, 0, sizeof *s);
 			continue;
 		}
-		s->seen = time(NULL);
+		s->seen = mono_s();
 		char payload[512], event[768];
 		firmware_payload(
 			s->version, s->machine, payload, sizeof payload);
@@ -799,7 +803,7 @@ static void publish_player(void)
 				 player_modelname,
 				 np_player_power(nowplaying),np_player_sequence(nowplaying),
 				 np_current(nowplaying)->state == NP_PLAYING);
-			fprintf(stderr,
+			SB_DEBUG_LOG(
 				"COMET PUSH client=%s\n",
 				clients[i].client_id);
 			stream_event(&clients[i], event);
@@ -939,17 +943,19 @@ static int before(const char *start, const char *needle, const char *end)
  * @param cap Size or count for cap.
  * @param used Object referenced by used.
  * @param json Input text for json.
+ * @return Zero when appended; -1 when the reply buffer is full.
  */
-static void add_json(char *out, size_t cap, size_t *used, const char *json)
+static int add_json(char *out, size_t cap, size_t *used, const char *json)
 {
 	size_t n = strlen(json);
 	if (*used + n + 2 >= cap)
-		return;
+		return -1;
 	if (*used > 1)
 		out[(*used)++] = ',';
 	memcpy(out + *used, json, n);
 	*used += n;
 	out[*used] = 0;
+	return 0;
 }
 
 /**
@@ -1370,7 +1376,29 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 					data, sizeof data, np_monotonic_ms());
 				register_playerstatus(reply);
 			}
-		} else if (!strcmp(command.arguments[0], "serverstatus"))
+		} else if (!strcmp(command.arguments[0], "serverstatus")) {
+			/* This status bootstraps SqueezePlay's server switch.
+			 * Reporting zero until the later SlimProto HELO makes
+			 * the client detach before it can establish that
+			 * connection, resulting in a reconnect loop. Built here,
+			 * not substituted into arbitrary replies (SB-017). */
+			char player[900] = "[]";
+			if (player_id[0])
+				snprintf(
+					player,
+					sizeof player,
+					"[{\"playerindex\":\"0\",\"playerid\":\"%s\","
+					"\"name\":\"Standalone\",\"model\":\"%s\","
+					"\"modelname\":\"%s\",\"isplayer\":1,"
+					"\"connected\":1,"
+					"\"power\":%d,\"firmware\":\"7.7.3\",\"ip\":"
+					"\"127.0.0.1\",\"seq_no\":%u,\"displaytype\":"
+					"\"none\",\"isplaying\":%d,\"canpoweroff\":1}]",
+					player_id,
+					player_model,
+					player_modelname,
+					np_player_power(nowplaying),np_player_sequence(nowplaying),
+					np_current(nowplaying)->state == NP_PLAYING);
 			snprintf(data,
 				 sizeof data,
 				 "{\"httpport\":\"%u\",\"ip\":\"%s\","
@@ -1381,7 +1409,8 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 				 cfg->lms_version,
 				 cfg->uuid,
 				 player_id[0] ? 1 : 0,
-				 player_id[0] ? "PLAYER" : "[]");
+				 player);
+		}
 
 		else if (!strcmp(command.arguments[0], "firmwareupgrade")) {
 			char version[64], machine[16];
@@ -1491,46 +1520,33 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 			strcpy(data,
 			       "{\"count\":0,\"offset\":0,\"item_loop\":[]}");
 
-		if (strstr(data, "PLAYER")) {
-			char player[900], *mark = strstr(data, "PLAYER");
-			/* This status bootstraps SqueezePlay's server switch.
-			 * Reporting zero until the later SlimProto HELO makes
-			 * the client detach before it can establish that
-			 * connection, resulting in a reconnect loop. */
-			snprintf(
-				player,
-				sizeof player,
-				"[{\"playerindex\":\"0\",\"playerid\":\"%s\","
-				"\"name\":\"Standalone\",\"model\":\"%s\","
-				"\"modelname\":\"%s\",\"isplayer\":1,"
-				"\"connected\":1,"
-				"\"power\":%d,\"firmware\":\"7.7.3\",\"ip\":"
-				"\"127.0.0.1\",\"seq_no\":%u,\"displaytype\":"
-				"\"none\",\"isplaying\":%d,\"canpoweroff\":1}]",
-				player_id,
-				player_model,
-				player_modelname,
-				np_player_power(nowplaying),np_player_sequence(nowplaying),
-				np_current(nowplaying)->state == NP_PLAYING);
-			memmove(mark + strlen(player),
-				mark + 6,
-				strlen(mark + 6) + 1);
-			memcpy(mark, player, strlen(player));
-		}
-
-		snprintf(msg,
-			 sizeof msg,
+		char ack[128];
+		snprintf(ack,
+			 sizeof ack,
 			 "{%s\"channel\":\"/slim/"
 			 "request\",\"successful\":true}",
 			 id_field);
-		add_json(out, cap, &used, msg);
 		snprintf(msg,
 			 sizeof msg,
 			 "{%s\"channel\":\"%s\",\"data\":%s}",
 			 id_field,
 			 reply,
 			 data);
-		add_json(out, cap, &used, msg);
+		/* Never acknowledge success without its data (SB-016). */
+		if (used + strlen(ack) + strlen(msg) + 4 >= cap) {
+			fprintf(stderr, "COMET reply too large channel=%s bytes=%lu\n",
+				reply, (unsigned long)strlen(msg));
+			snprintf(msg,
+				 sizeof msg,
+				 "{%s\"channel\":\"%s\",\"successful\":false,"
+				 "\"error\":\"response_too_large\"}",
+				 id_field,
+				 reply);
+			add_json(out, cap, &used, msg);
+		} else {
+			add_json(out, cap, &used, ack);
+			add_json(out, cap, &used, msg);
+		}
 		p = next;
 	}
 	if (used + 2 < cap) {
@@ -1729,9 +1745,13 @@ static void handle_http_once(client *c,
 			     int chunked)
 {
 	char *s = (char *)c->buf, *end = strstr(s, "\r\n\r\n"), *channel, *id;
-	char response[24000], cid[32], reply[160] = "/response", mac[32],
+	/* Sized for the largest producer (jiveapplets catalog, ~60 KB); static
+	 * because the poll loop is single-threaded and this is not reentrant. */
+	static char response[65536];
+	char cid[32], reply[160] = "/response", mac[32],
 				       rid[32] = "1";
 	int i, keep_response = 0;
+	response[0] = 0;
 	char method[8], path[512];
 
 	method[0] = path[0] = 0;
@@ -2089,7 +2109,7 @@ if(!strcmp(path,"/api/music/ownership")){
 			subesc[0] ? ",\"subscription\":\"" : "",
 			subesc,
 			subesc[0] ? "\"" : "");
-		fprintf(stderr,
+		SB_DEBUG_LOG(
 			"COMET RX %.*s\nCOMET STREAM client=%s\n",
 			(int)need,
 			body,
@@ -2125,7 +2145,7 @@ if(!strcmp(path,"/api/music/ownership")){
 		request_responses(body, cfg, response, sizeof response);
 	}
 
-	fprintf(stderr,
+	SB_DEBUG_LOG(
 		"COMET RX %.*s\nCOMET TX %s\n",
 		(int)need,
 		body,
@@ -2152,7 +2172,7 @@ static void keepalive(client *c)
 		"strm", payload, sizeof payload, frame, sizeof frame);
 	if (z)
 		send_data(c, (const char *)frame, z);
-	c->keepalive = time(NULL);
+	c->keepalive = mono_s();
 	c->slim_poll = c->keepalive;
 }
 
@@ -2166,7 +2186,7 @@ static void handle_slim(client *c)
 	char op[5];
 	const unsigned char *p;
 	uint32_t n;
-	fprintf(stderr,
+	SB_DEBUG_LOG(
 		"SLIM RX fd=%d bytes=%lu\n",
 		c->fd,
 		(unsigned long)c->used);
@@ -2179,13 +2199,13 @@ static void handle_slim(client *c)
 			return;
 		}
 		if (!r) {
-			fprintf(stderr,
+			SB_DEBUG_LOG(
 				"SLIM PARTIAL fd=%d remaining=%lu\n",
 				c->fd,
 				(unsigned long)(c->used - off));
 			break;
 		}
-		fprintf(stderr,
+		SB_DEBUG_LOG(
 			"SLIM FRAME fd=%d op=%s len=%lu\n",
 			c->fd,
 			op,
@@ -2712,6 +2732,9 @@ int main(int argc, char **argv)
 #endif
 
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
+#ifdef SB_MUSIC_BROWSE_INTEGRATION
+		sb_playback_ipc_check(local_music, pf[4 + CLIENTS].revents);
+#endif
 		playback_service();
 #endif
 		if (np_expire(nowplaying))
@@ -2791,7 +2814,7 @@ int main(int argc, char **argv)
 							fd);
 						close(fd);
 					} else {
-						fprintf(stderr,
+						SB_DEBUG_LOG(
 							"ACCEPT kind=%d fd=%d "
 							"slot=%d\n",
 							li,
@@ -2803,7 +2826,7 @@ int main(int argc, char **argv)
 						cs[i].helo = 0;
 						cs[i].close_after_drain = 0;
 						cs[i].http_resume = 0;
-						cs[i].keepalive = time(NULL);
+						cs[i].keepalive = mono_s();
 						cs[i].slim_poll = cs[i].keepalive;
 						cs[i].client_id[0] = 0;
 						cs[i].playerstatus_subscribed =
@@ -2874,7 +2897,7 @@ int main(int argc, char **argv)
 						close_client(&cs[i]);
 						continue;
 					}
-						cs[i].keepalive = time(NULL);
+						cs[i].keepalive = mono_s();
 					if (test_nowplaying && cs[i].kind == 2 && n > 0) {
 						char hx[49];
 						int m = n < 16 ? (int)n : 16;
@@ -2914,10 +2937,10 @@ int main(int argc, char **argv)
 				}
 				if (cs[i].fd >= 0 && cs[i].kind == 1 &&
 				    cs[i].helo &&
-				    time(NULL) - cs[i].slim_poll >= 4)
+				    mono_s() - cs[i].slim_poll >= 4)
 					keepalive(&cs[i]);
 				if (cs[i].fd >= 0 && cs[i].kind == 2 &&
-				    time(NULL) - cs[i].keepalive >=
+				    mono_s() - cs[i].keepalive >=
 					    HTTP_IDLE_SECONDS) {
 					fprintf(stderr,
 						"HTTP IDLE CLOSE fd=%d\n",
@@ -2926,7 +2949,7 @@ int main(int argc, char **argv)
 				}
 				if (cs[i].fd >= 0 && !cs[i].close_after_drain &&
 				    cs[i].kind == 3 &&
-				    time(NULL) - cs[i].keepalive >=
+				    mono_s() - cs[i].keepalive >=
 					    STREAM_HEARTBEAT_SECONDS)
 					stream_heartbeat(&cs[i]);
 			}

@@ -30,7 +30,7 @@ typedef struct {
 	unsigned idle_mask, admission_holds;
 	int idle_only, idle_admitted; /* explicit initial-idle qualification policy */
 	int alarm_hold;
-	int enabled, token_dir;
+	int enabled, token_dir, lock_fd;
 	char token[65], token_name[128];
 	uint64_t token_dev, token_inode;
 } sb_ownership_bridge;

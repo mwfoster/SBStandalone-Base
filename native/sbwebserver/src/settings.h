@@ -8,6 +8,7 @@ typedef struct {
     int artwork_external_fallback_enabled, artwork_external_fallback_timeout;
     unsigned artwork_external_fallback_max_bytes;
     char artwork_external_fallback_base_url[512];
+    int catalog_sync_enabled;
 } Settings;
 
 void settings_load(Settings *s);

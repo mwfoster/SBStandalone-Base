@@ -61,11 +61,27 @@ def run(binary):
             if slim:slim.close()
             p.terminate();p.wait(timeout=5)
         assert not token_path.exists()
-        # An existing token cannot silently survive a new Base incarnation.
+        # An existing token cannot survive a new Base incarnation. When no live
+        # instance holds the token lock it is stale (crash/SIGKILL) and is
+        # replaced by a fresh random token instead of blocking every restart
+        # (SB-020).
         token_path.write_text('a'*64);token_path.chmod(0o600)
-        bad=subprocess.run([str(Path(binary).resolve()),'--ownership-token',str(token_path)],stdout=log,stderr=log,timeout=5)
-        assert bad.returncode==2 and token_path.read_text()=='a'*64
-        token_path.unlink();root.chmod(0o755)
+        p=subprocess.Popen([str(Path(binary).resolve()),'--ownership-token',str(token_path)],stdout=log,stderr=log)
+        try:
+            until=time.monotonic()+5
+            while time.monotonic()<until:
+                if token_path.exists() and token_path.read_text() not in ('','a'*64):break
+                time.sleep(.02)
+            else:raise AssertionError('stale token was not replaced')
+            assert p.poll() is None and len(token_path.read_text())==64
+            # A second instance must still refuse while the first holds the lock.
+            second=subprocess.run([str(Path(binary).resolve()),'--ownership-token',str(token_path)],stdout=log,stderr=log,timeout=5)
+            assert second.returncode!=0 and token_path.exists()
+        finally:
+            p.terminate();p.wait(timeout=5)
+        assert not token_path.exists()
+        (root/'token.lock').unlink()
+        token_path.unlink(missing_ok=True);root.chmod(0o755)
         bad=subprocess.run([str(Path(binary).resolve()),'--ownership-token',str(token_path)],stdout=log,stderr=log,timeout=5)
         assert bad.returncode==2 and not token_path.exists()
 if __name__=='__main__':run(sys.argv[1])

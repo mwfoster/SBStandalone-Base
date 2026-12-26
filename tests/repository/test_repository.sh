@@ -59,6 +59,9 @@ digest=$(sha1sum "$work/Demo-1.0.zip" | awk '{print $1}')
 grep -q "$digest" "$work/config/config.json"
 curl -sf -b "$work/cookies" http://127.0.0.1:18080/applets/packages/Demo-1.0.zip >"$work/download.zip"
 cmp "$work/Demo-1.0.zip" "$work/download.zip"
+# The on-device Applet Installer has no browser cookie; loopback is allowed.
+curl -sf http://127.0.0.1:18080/applets/packages/Demo-1.0.zip >"$work/download-loopback.zip"
+cmp "$work/Demo-1.0.zip" "$work/download-loopback.zip"
 curl -sfI -b "$work/cookies" http://127.0.0.1:18080/applets/packages/Demo-1.0.zip | grep -qi '^Content-Length:'
 curl -sf -b "$work/cookies" -H 'Content-Type: application/json' \
   -X PUT --data '{"name":"Demo","title":"Demo edited","version":"1.0","target":"baby","min_target_version":"7.7","url":"http://127.0.0.1:80/applets/packages/Demo-1.0.zip","sha":"0000000000000000000000000000000000000000","desc":"Test","changes":"Edited","creator":"Test","email":""}' \

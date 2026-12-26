@@ -1320,11 +1320,18 @@ static void tick(void)
 					vpn_network_cleanup(
 						&g.network, 1, g.runtime);
 			}
-		} else if (now >= g.deadline) {
+		} else if (now >= g.deadline || n == 0 ||
+			   (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+			    errno != EINTR)) {
+			/* EOF means the resolver exited without an address;
+			 * ignoring it spun the loop until the deadline
+			 * (SB-025). */
+			int timed_out = now >= g.deadline;
 			stop_child();
 			error("VPN_SERVER_UNREACHABLE",
-			      "VPN endpoint DNS resolution timed out");
-			g.retry_at = now + 30000;
+			      timed_out ? "VPN endpoint DNS resolution timed out"
+					: "VPN endpoint DNS resolution failed");
+			g.retry_at = g.settings.reconnect ? now + 30000 : UINT64_MAX;
 			g.retries++;
 		}
 	}

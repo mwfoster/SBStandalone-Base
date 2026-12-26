@@ -40,6 +40,7 @@ sb_play_phase sb_playback_phase(const sb_music_playback *);
 const char *sb_playback_error(const sb_music_playback *);
 int sb_playback_poll_fd(const sb_music_playback *, unsigned which);
 short sb_playback_ipc_events(const sb_music_playback *);
+void sb_playback_ipc_check(sb_music_playback *, short revents);
 uint64_t sb_playback_operation(const sb_music_playback *);
 unsigned sb_playback_selection_count(const sb_music_playback *);
 /* 0 pending, 1 succeeded, -1 failed/stale. */

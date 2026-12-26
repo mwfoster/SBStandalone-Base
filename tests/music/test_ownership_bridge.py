@@ -68,3 +68,9 @@ if __name__=='__main__':
         d.command('fault',3);d.command('request',2,timeout=1000,expected=409)
         print('Authenticated-core typed protocol, six directed Music handoffs, incomplete proof, resource gate, stale request, alarm, reconnect, timeout and crash passed')
     finally:d.close()
+    # A token left behind by a crash/SIGKILL is stale once its lock is free (SB-020).
+    import os
+    stale=subprocess.run([sys.argv[1]],input='',text=True,capture_output=True,timeout=10,
+                         env=os.environ|{'SB_OB_TEST_STALE_TOKEN':'1'})
+    assert stale.returncode==0,(stale.returncode,stale.stderr)
+    print('Stale ownership token recovery passed')

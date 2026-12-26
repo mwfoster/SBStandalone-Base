@@ -48,6 +48,14 @@ def main():
             status,raw,_=call(base,"/api/radio/logos","POST",mp,content_type=f"multipart/form-data; boundary={boundary}"); logo=json.loads(raw)
             assert status==201 and logo["logoFile"].endswith(".png")
             assert call(base,"/api/radio/logos/../stations.json")[0] in (400,404)
+            # Logo GET/DELETE must be reachable (SB-035): use a second upload.
+            status,raw,_=call(base,"/api/radio/logos","POST",mp,content_type=f"multipart/form-data; boundary={boundary}"); spare=json.loads(raw)["logoFile"]
+            status,raw,_=call(base,"/api/radio/logos/"+spare); assert status==200 and raw==png,(status,raw[:40])
+            assert call(base,"/api/radio/logos/"+spare,"DELETE")[0]==200
+            assert call(base,"/api/radio/logos/"+spare)[0]==404
+            # Control characters cannot be smuggled into stream URLs (SB-073).
+            crlf={**station,"expectedRevision":3,"name":"CRLF","streamUrl":"http://example.org/a\r\nX-Injected: 1","order":40}
+            assert call(base,"/api/radio/stations","POST",crlf)[0]==400
             assert call(base,"/api/radio/stream-test","POST",{"url":"http://example.org"})[0]==501
             status,raw,_=call(base,"/api/radio/stations/second","DELETE",{"expectedRevision":3}); assert status==200 and json.loads(raw)["revision"]==4
             saved=json.loads((root/"radio"/"stations.json").read_text()); assert "storageAvailable" not in saved and saved["revision"]==4

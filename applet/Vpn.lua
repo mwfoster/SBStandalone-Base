@@ -48,7 +48,7 @@ function M:refresh()
  self:request("GET","/status",nil,function(status,err)
   self.polling=false;if not self.window then return end
   if not status then self.header:setValue(err or self:text("VPN_UNAVAILABLE"));return end
-  self.status=status;self.header:setValue(self:text("VPN_STATE_"..status.state).."\n"..(status.profile_name or "").."\n"..(status.configured_country or "").."\n"..(status.public_ip_verified and status.public_ip or self:text("VPN_IP_UNVERIFIED")).."\n"..(self.error or status.last_error or ""))
+  self.status=status;self.header:setValue(self:text("VPN_STATE_"..tostring(status.state or "UNKNOWN")).."\n"..(status.profile_name or "").."\n"..(status.configured_country or "").."\n"..(status.public_ip_verified and status.public_ip or self:text("VPN_IP_UNVERIFIED")).."\n"..(self.error or status.last_error or ""))
   self.menuWidget:setText(self.toggle,status.enabled and self:text("VPN_DISABLE") or self:text("VPN_ENABLE"))
   if status.available and (not status.selected_profile_id or status.selected_profile_id=="") then self.header:setValue(self:text("VPN_NO_PROFILES")) end
   self:request("GET","/settings",nil,function(settings)if settings and self.window then self.menuWidget:setText(self.startupItem,self:text("VPN_STARTUP")..": "..self:text(settings.startup and "VPN_ON" or "VPN_OFF")) end end)

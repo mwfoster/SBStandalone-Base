@@ -195,7 +195,7 @@ async function settings() {
 
     const [s, a] = await Promise.all([load(url.settings), load('/api/auth/status')]);
 
-    app.innerHTML = '<h2>Settings</h2><section class="card"><form id="settings-form"><div class="form-row"><label>Display name</label><input id="name" value="' + esc(s.name) + '"></div><div class="form-row"><label><input id="readonly" type="checkbox" ' + (s.readonly ? 'checked' : '') + '> Read-only mode</label></div><button>Save</button><div id="message"></div></form></section><section class="card"><h3>Web Access</h3><p>' + (a.remembered ? 'This browser is remembered until you log out or revoke access.' : 'Browser paired. Session expires ' + esc(new Date(a.expiresAt * 1000).toLocaleString()) + '.') + '</p><button id="auth-logout">Log out this browser</button> <button id="auth-revoke" class="danger">Revoke all web sessions</button></section>';
+    app.innerHTML = '<h2>Settings</h2><section class="card"><form id="settings-form"><div class="form-row"><label>Display name</label><input id="name" value="' + esc(s.name) + '"></div><div class="form-row"><label><input id="readonly" type="checkbox" ' + (s.readonly ? 'checked' : '') + '> Read-only mode</label></div><div class="form-row"><label><input id="catalog-sync" type="checkbox" ' + (s.catalogSync ? 'checked' : '') + '> Automatically check GitHub for applet updates</label><small>The release catalog is not signed yet; only enable this on networks you trust.</small></div><button>Save</button><div id="message"></div></form></section><section class="card"><h3>Web Access</h3><p>' + (a.remembered ? 'This browser is remembered until you log out or revoke access.' : 'Browser paired. Session expires ' + esc(new Date(a.expiresAt * 1000).toLocaleString()) + '.') + '</p><button id="auth-logout">Log out this browser</button> <button id="auth-revoke" class="danger">Revoke all web sessions</button></section>';
 
     document.querySelector('#settings-form').onsubmit = async e => {
 
@@ -211,6 +211,7 @@ async function settings() {
                 body: JSON.stringify({
                     port: 80,
                     readonly: document.querySelector('#readonly').checked,
+                    catalogSync: document.querySelector('#catalog-sync').checked,
                     name: document.querySelector('#name').value
                 })
             });

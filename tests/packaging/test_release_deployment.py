@@ -96,6 +96,22 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn('Refusing replacement', result.stderr)
         self.assertEqual(self.before, self.snapshot())
 
+    def test_unsafe_configuration_is_refused(self):
+        # The root-run script sources this file as shell code (SB-012).
+        self.config.chmod(0o666)
+        result = self.deploy('0.7.2')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('world-writable', result.stderr)
+        self.config.chmod(0o600)
+        link = self.root / 'deployment-link.env'
+        link.symlink_to(self.config)
+        self.config, original = link, self.config
+        result = self.deploy('0.7.2')
+        self.config = original
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlinked', result.stderr)
+        self.assertEqual(self.before, self.snapshot())
+
     def test_replacement_requires_exact_version(self):
         self.assertNotEqual(self.deploy('0.7.3').returncode, 0)
         self.assertEqual(self.before, self.snapshot())

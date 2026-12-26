@@ -3,6 +3,7 @@
 import http.client
 import json
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,21 @@ with tempfile.TemporaryDirectory() as directory:
             assert actual == {"count": len(expected), "item_loop": expected}, actual
             assert sum(e["name"] == "StandaloneRadio"
                        for e in actual["item_loop"]) <= 1
+        # Replies above the former 24 KB response buffer must arrive in full,
+        # never as a bare success acknowledgement (SB-016).
+        large = [{"name": f"Applet{i:02d}", "target": "*", "version": "1.0",
+                  "desc": "x" * 880} for i in range(40)]
+        config.write_text(json.dumps({"applets": large}))
+        process.send_signal(signal.SIGHUP)
+        for _ in range(60):
+            events = post({"channel": "/slim/request", "clientId": client,
+                           "data": {"response": "/" + client + "/slim/request",
+                                    "request": ["", ["jiveapplets", "version:7.7.3", "target:baby"]]}})
+            data = [event["data"] for event in events if "data" in event]
+            if data and data[0].get("count") == len(large):
+                break
+            time.sleep(0.05)
+        assert data and data[0] == {"count": len(large), "item_loop": large}, events[:2]
     finally:
         process.terminate()
         _, errors = process.communicate(timeout=3)

@@ -1,8 +1,14 @@
 #!/bin/sh
 # Publish an already-built release for all supported targets, preserving live catalogs.
 set -eu
-config=${SB_DEPLOY_CONFIG:-/tmp/standalonebase-deployment.env}
-test -r "$config" || { echo "Missing private deployment configuration: $config" >&2; exit 1; }
+# The configuration is sourced as shell code by a root-run script: never
+# default to world-writable /tmp, and refuse files others could modify (SB-012).
+config=${SB_DEPLOY_CONFIG:?Set SB_DEPLOY_CONFIG to the private deployment environment file}
+test -f "$config" && test -r "$config" || { echo "Missing private deployment configuration: $config" >&2; exit 1; }
+test ! -L "$config" || { echo "Refusing symlinked deployment configuration: $config" >&2; exit 1; }
+owner=$(stat -c %u "$config") mode=$(stat -c %a "$config")
+{ test "$owner" = "$(id -u)" || test "$owner" = 0; } || { echo "Deployment configuration must be owned by you or root: $config" >&2; exit 1; }
+case $mode in *[2367]? | *[2367]) echo "Deployment configuration is group- or world-writable: $config" >&2; exit 1 ;; esac
 . "$config"
 : "${BASE_ROOT:?}" "${RADIO_ROOT:?}" "${MERGED_XML:?}" "${BOOTSTRAP_CONFIG:?}"
 : "${WEB_OWNER:?}" "${BOOTSTRAP_OWNER:?}" "${CONTAINER_NAME:?}"

@@ -28,11 +28,12 @@ int sb_ob_open(sb_ownership_bridge *b, sb_physical_owner *o, const char *path)
 	char parent[512];
 	unsigned char random[32];
 	struct stat st;
-	int fd = -1, dir = -1;
+	int fd = -1, dir = -1, lock_fd = -1;
 	if (!b || !o || !o->enabled || !path || strlen(path) >= sizeof parent)
 		return 0;
 	memset(b, 0, sizeof *b);
 	b->token_dir = -1;
+	b->lock_fd = -1;
 	b->owner = o;
 	strcpy(parent, path);
 	char *leaf = strrchr(parent, '/');
@@ -47,6 +48,27 @@ int sb_ob_open(sb_ownership_bridge *b, sb_physical_owner *o, const char *path)
 	if (dir < 0 || fstat(dir, &st) || st.st_uid != geteuid() ||
 	    (st.st_mode & 0777) != 0700)
 		goto fail;
+	/* A lock held for the process lifetime proves liveness: a token left by
+	 * a crash or SIGKILL is stale once the lock can be taken, and is removed
+	 * instead of blocking every restart (SB-020). */
+	{
+		char lock_name[sizeof b->token_name + 8];
+		struct flock lock = {0};
+		snprintf(lock_name, sizeof lock_name, "%s.lock", b->token_name);
+		lock_fd = openat(dir, lock_name,
+				 O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		lock.l_type = F_WRLCK;
+		lock.l_whence = SEEK_SET;
+		if (lock_fd < 0 || fcntl(lock_fd, F_SETLK, &lock))
+			goto fail;
+		if (!fstatat(dir, b->token_name, &st, AT_SYMLINK_NOFOLLOW)) {
+			if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+			    (st.st_mode & 0777) != 0600 || st.st_nlink != 1 ||
+			    unlinkat(dir, b->token_name, 0))
+				goto fail;
+			fprintf(stderr, "ownership: removed stale token\n");
+		}
+	}
 	if (!sb_music_resource_entropy(random))
 		goto fail;
 	for (unsigned i = 0; i < 32; i++)
@@ -65,12 +87,15 @@ int sb_ob_open(sb_ownership_bridge *b, sb_physical_owner *o, const char *path)
 		goto file_fail;
 	close(fd);
 	b->token_dir = dir;
+	b->lock_fd = lock_fd;
 	b->enabled = 1;
 	return 1;
 file_fail:
 	close(fd);
 	unlinkat(dir, b->token_name, 0);
 fail:
+	if (lock_fd >= 0)
+		close(lock_fd);
 	if (dir >= 0)
 		close(dir);
 	memset(b->token, 0, sizeof b->token);
@@ -110,9 +135,12 @@ void sb_ob_close(sb_ownership_bridge *b)
 		    (uint64_t)st.st_ino == b->token_inode)
 			unlinkat(b->token_dir, b->token_name, 0);
 		close(b->token_dir);
+		if (b->lock_fd >= 0)
+			close(b->lock_fd);
 	}
 	memset(b, 0, sizeof *b);
 	b->token_dir = -1;
+	b->lock_fd = -1;
 }
 
 int sb_ob_auth(const sb_ownership_bridge *b, const char *token, size_t n)

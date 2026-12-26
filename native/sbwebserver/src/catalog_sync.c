@@ -196,9 +196,12 @@ void catalog_sync_tick(struct mg_mgr *mgr)
 		return;
 	Settings settings;
 	settings_load(&settings);
-	if (settings.readonly || getenv("SB_CATALOG_SYNC_DISABLED")) {
+	if (settings.readonly || !settings.catalog_sync_enabled ||
+	    getenv("SB_CATALOG_SYNC_DISABLED")) {
 		sync_state.state = "disabled";
-		sync_state.message = "Catalog refresh disabled or read-only";
+		sync_state.message = settings.readonly
+			? "Catalog refresh disabled or read-only"
+			: "Catalog refresh is disabled (enable it in Settings)";
 		sync_state.pending = sync_state.ready_to_fetch = 0;
 		sync_state.next_due = now + REFRESH_MS;
 		return;

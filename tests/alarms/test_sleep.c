@@ -32,7 +32,14 @@ int main(void)
 	assert(!sb_sleep_tick(999999, 1));
 	request("\"sleep\",\"90\"", 1000);
 	sb_sleep_tick(2000, 0);
+	sb_sleep_tick(62000, 0);
 	assert(!sb_sleep_tick(999999, 1));
+	/* A momentary reconnect keeps the countdown (SB-077). */
+	request("\"sleep\",\"90\"", 1000);
+	sb_sleep_tick(2000, 0);
+	sb_sleep_tick(3000, 0);
+	assert(!sb_sleep_tick(4000, 1));
+	assert(sb_sleep_tick(91000, 1));
 	request("\"sleep\",\"-1\"", 1000);
 	assert(strstr(out, "error"));
 	request("\"sleep\",\"86401\"", 1000);

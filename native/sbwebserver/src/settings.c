@@ -62,6 +62,7 @@ void settings_load(Settings *s)
         else if (!strcmp(k,"artwork_external_fallback_timeout")) s->artwork_external_fallback_timeout=atoi(v);
         else if (!strcmp(k,"artwork_external_fallback_max_bytes")) s->artwork_external_fallback_max_bytes=(unsigned)strtoul(v,NULL,10);
         else if (!strcmp(k,"artwork_external_fallback_base_url")) snprintf(s->artwork_external_fallback_base_url,sizeof s->artwork_external_fallback_base_url,"%.511s",v);
+        else if (!strcmp(k,"catalog_sync_enabled")) s->catalog_sync_enabled=!strcmp(v,"1");
 		else if (!strcmp(k, "port"))
 			s->port = atoi(v);
 		else if (!strcmp(k, "enabled"))
@@ -112,6 +113,8 @@ int settings_save(const Settings *s)
         s->artwork_external_fallback_timeout,s->artwork_external_fallback_max_bytes);
     fprintf(f,"web_terminal_enabled=%d\nweb_terminal_allow_root=%d\nweb_terminal_allow_remote=%d\nweb_terminal_idle_seconds=%d\n",
         s->web_terminal_enabled,s->web_terminal_allow_root,s->web_terminal_allow_remote,s->web_terminal_idle_seconds);
+    /* Unsigned remote catalogs can carry executable updates (SB-001): opt-in only. */
+    fprintf(f,"catalog_sync_enabled=%d\n",s->catalog_sync_enabled?1:0);
     fflush(f);
 #ifndef _WIN32
 	fsync(fileno(f));

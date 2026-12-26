@@ -14,6 +14,14 @@ available through the Radio's **local Applet Installer**, including updates
 to Standalone Base itself. It does not install updates automatically, change
 the selected LMS, or restart Jive.
 
+> **Opt-in since 2026-12.** The catalog is not signed and
+> sbproxy does not verify TLS certificates, so an on-path attacker could
+> otherwise advertise a malicious "update". Automatic and manual refresh only
+> run when **Settings → Automatically check GitHub for applet updates** is
+> enabled (`catalog_sync_enabled=1` in `settings.conf`). Otherwise the status
+> is `disabled` and `POST /api/catalog/refresh` returns 409. Signed catalogs
+> will remove this restriction.
+
 ## Data flow
 
 ```text

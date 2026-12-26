@@ -58,6 +58,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder);config=root/'config.json'
         config.write_text(json.dumps({'server':{'name':'Local name'},'applets':[]}))
+        (root/'settings.conf').write_text('catalog_sync_enabled=1\n')
         listener=socket.socket();listener.bind(('127.0.0.1',0));port=listener.getsockname()[1];listener.close()
         base=f'http://127.0.0.1:{port}'
         env=os.environ|{'SB_CATALOG_TEST_PROXY':f'http://127.0.0.1:{proxy.server_port}',
@@ -134,12 +135,12 @@ def main():
             control['hold'].clear();control['mode']='hold'
             assert begin()==202
             time.sleep(.2)
-            (root/'settings.conf').write_text('readonly=1\n')
+            (root/'settings.conf').write_text('readonly=1\ncatalog_sync_enabled=1\n')
             control['hold'].set()
             wait('error')
             assert config.read_bytes()==before[1]
             assert begin()==403
-            (root/'settings.conf').write_text('readonly=0\n')
+            (root/'settings.conf').write_text('readonly=0\ncatalog_sync_enabled=1\n')
             control['mode']='valid'
         finally:
             control['hold'].set()
@@ -160,10 +161,12 @@ def main():
             assert control['requests']==['/health',PATH]
         finally:
             process.terminate();process.wait(timeout=3)
-        for disabled in ('readonly','environment'):
+        # Unsigned remote catalogs are opt-in (SB-001): no setting, no fetch.
+        for disabled in ('default','readonly','environment'):
             config.write_text(json.dumps({'applets':[]}))
             control['requests'].clear()
-            (root/'settings.conf').write_text('readonly='+('1' if disabled=='readonly' else '0')+'\n')
+            settings='' if disabled=='default' else 'catalog_sync_enabled=1\n'
+            (root/'settings.conf').write_text(settings+'readonly='+('1' if disabled=='readonly' else '0')+'\n')
             if disabled=='environment':env['SB_CATALOG_SYNC_DISABLED']='1'
             process=subprocess.Popen([executable,'--port',str(port),'--web-root',web,'--config-dir',str(root)],env=env)
             try:
@@ -171,6 +174,13 @@ def main():
                 assert process.poll() is None
                 assert not control['requests']
                 assert json.loads(config.read_text())=={'applets':[]}
+                if disabled=='default':
+                    cookie=pair(base,root)
+                    code,body,_=request(base,'/api/catalog/status',cookie)
+                    assert code==200 and json.loads(body)['state']=='disabled',body
+                    code=request(base,'/api/catalog/refresh',cookie,method='POST',body={},headers={'Origin':base})[0]
+                    assert code==409,code
+                    assert not control['requests']
             finally:
                 process.terminate();process.wait(timeout=3)
     proxy.shutdown();proxy.server_close()

@@ -14,7 +14,10 @@ def request(p,path,method='GET',body=None,cookie='',tls=False,extra=None):
 with tempfile.TemporaryDirectory(prefix='portal-test-') as tmp:
  root=Path(tmp);config=root/'config';config.mkdir(mode=0o700);runtime=Path('/tmp/standalonebase/vpn') if os.environ.get('SB_PORTAL_ARM_ABI') else root/'run';hp,tp=port(),port()
  manager=subprocess.Popen([MANAGER,'--config',str(config/'vpn'),'--runtime',str(runtime)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
- env=os.environ|{'SB_VPN_TEST_SOCKET':str(runtime/'control.sock'),'SB_CATALOG_SYNC_DISABLED':'1'}
+ # A private witness left by an earlier boot must be replaced, not block the portal.
+ entropy=root/'entropy';entropy.mkdir(mode=0o700)
+ stale=entropy/'ready';stale.write_text('00000000-0000-0000-0000-000000000000\n');stale.chmod(0o600)
+ env=os.environ|{'SB_VPN_TEST_SOCKET':str(runtime/'control.sock'),'SB_CATALOG_SYNC_DISABLED':'1','SB_WEB_ENTROPY_DIR':str(entropy)}
  def start():
   p=subprocess.Popen([WEB,'--port',str(hp),'--https-port',str(tp),'--config-dir',str(config),'--web-root',ASSETS],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   for _ in range(100):

@@ -87,6 +87,8 @@ To produce another version, update:
 Deployment endpoints, account names, filesystem paths and container names are
 private local configuration. Copy `packaging/deployment.env.example` to
 `.local/deployment.env`, populate it locally, and never commit that file.
+On the server, `packaging/deploy-remote.sh` requires `SB_DEPLOY_CONFIG` to
+point at that file; it refuses symlinks and group- or world-writable files.
 
 The public root `config.json` includes Base and the other applet releases.
 See [catalog synchronization](docs/APPLET_CATALOG_SYNC.md) for automatic GitHub

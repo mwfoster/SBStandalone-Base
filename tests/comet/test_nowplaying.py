@@ -264,6 +264,19 @@ try:
     assert artist_only["item_loop"][0]["artist"] == "Björk & Strings"
     assert artist_only["item_loop"][0]["track"] == "Björk — Jóga"
 
+    # Metadata containing "PLAYER" must not be rewritten into the
+    # serverstatus player list (SB-017); the direct status reply stays valid.
+    update(track={"id": "station:b", "title": "READY PLAYER ONE"})
+    assert stream.next_playerstatus(forbid_serverstatus=True)["data"]["item_loop"][0]["track"] == "READY PLAYER ONE"
+    status, body = post({"channel": "/slim/request", "clientId": cid, "id": 8,
+                         "data": {"request": [PLAYER, ["status", "-", 10, "menu:menu"]],
+                                  "response": f"/{cid}/slim/request"}})
+    assert status == 200
+    direct = next(item["data"] for item in body if "data" in item)
+    assert direct["item_loop"][0]["track"] == "READY PLAYER ONE", direct
+    update(track={"id": "station:b", "title": "Björk — Jóga"})
+    assert stream.next_playerstatus(forbid_serverstatus=True)["data"]["item_loop"][0]["track"] == "Björk — Jóga"
+
     # Remote URLs are carried verbatim in the LMS-standard item icon field.
     # Artwork-only changes publish playerstatus without changing identity.
     public_art = "http://covers.example/cover%20one.jpg?size=300&name=\"radio\""

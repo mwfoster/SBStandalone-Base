@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import http.client
 import json
+import os
 import socket
 import shlex
 import subprocess
@@ -135,3 +136,6 @@ finally:
     process.terminate()
     _, errors = process.communicate(timeout=3)
     assert b"ACCEPT REJECT" not in errors
+    # Per-request traces are opt-in (SB_DEBUG); logs live in RAM (SB-003).
+    if not os.environ.get("SB_DEBUG"):
+        assert b"COMET RX" not in errors and b"ACCEPT kind" not in errors, errors[-2000:]

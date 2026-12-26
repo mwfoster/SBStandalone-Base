@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Several tests create root-owned fixtures or assert uid/gid 0 ownership,
+# because the installer, maintenance helper and terminal helper run as root on
+# the device. GitHub-hosted runners are ephemeral VMs, so ctest runs there as
+# root via sudo while configuration and the build stay unprivileged.
+# SB_TESTS_RUN_AS_ROOT=ON keeps those tests enabled, and SB_REQUIRE_ALL_TESTS
+# makes any missing tool (lua, node, jsdom, lupa) a configuration error.
+
+jobs:
+  host:
+    name: Host build and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc make pkg-config lua5.1 python3 python3-pip openssl \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev libpng-dev libjpeg-dev
+          # System-wide so the root test run sees it.
+          sudo python3 -m pip install --break-system-packages lupa
+          npm install -g jsdom
+          echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          -DSB_REQUIRE_ALL_TESTS=ON -DSB_TESTS_RUN_AS_ROOT=ON
+          -DCMAKE_C_FLAGS="-Wall -Wextra -Wno-unused-parameter"
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      # Several integration tests still bind fixed ports, so run serially.
+      # Test builds trust the terminal helper only when it is root-owned (as
+      # on the device), and descriptor tests dup2() to fd 4096, above sudo's
+      # default soft RLIMIT_NOFILE of 1024.
+      - name: Test (as root)
+        run: |
+          sudo chown -R root:root build
+          sudo env "PATH=$PATH" "NODE_PATH=$NODE_PATH" sh -c \
+            'ulimit -n 65536 && exec ctest --test-dir build --output-on-failure -j1 --timeout 300'
+
+  sanitizers:
+    name: AddressSanitizer / UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc make pkg-config lua5.1 python3 python3-pip openssl \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev libpng-dev libjpeg-dev
+          sudo python3 -m pip install --break-system-packages lupa
+          npm install -g jsdom
+          echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug
+          -DSB_REQUIRE_ALL_TESTS=ON -DSB_TESTS_RUN_AS_ROOT=ON
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build-asan -j"$(nproc)"
+
+      # Excluded tests are incompatible with ASan by construction, not by
+      # defect:
+      # - They run binaries under RLIMIT_AS (16-40 MiB), where ASan cannot
+      #   map its shadow memory ("Failed to mmap"): the metadata helper in the
+      #   music scanner/library/browse/playback tests and svgpngrenderer.
+      # - Or they LD_PRELOAD fault-injection shims, which ASan rejects because
+      #   its runtime must load first: base_backpressure, base_partial_writes,
+      #   music_browse_partial.
+      # - firmware_http fails identically on master when run under ASan as
+      #   root: its handoff-expiry assertion (46 s sleep against a 45 s lease)
+      #   does not hold there. Tracked as a follow-up; it passes in the host job.
+      # The ordinary host job still runs all of them.
+      - name: Test (as root)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          sudo chown -R root:root build-asan
+          sudo env "PATH=$PATH" "NODE_PATH=$NODE_PATH" \
+            "ASAN_OPTIONS=$ASAN_OPTIONS" "UBSAN_OPTIONS=$UBSAN_OPTIONS" sh -c \
+            'ulimit -n 65536 && exec ctest --test-dir build-asan --output-on-failure -j1 --timeout 600 -E "^(music_library_lifecycle|music_snapshot_view|music_scanner|music_playback|music_playback_http|music_playback_ownership|music_browse_native|music_browse_partial|svg_renderer|raster_renderer|svg_image_http|base_backpressure|base_partial_writes|firmware_http)$"'
