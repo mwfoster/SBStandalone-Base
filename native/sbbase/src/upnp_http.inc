@@ -2,12 +2,31 @@
  * The daemon's same-uid private Unix channel never becomes a LAN fetch API. */
 static uint64_t upnp_sequence;
 
+/**
+ * @brief Returns the path of the sbupnp Unix control socket.
+ *
+ * @return SB_UPNP_SOCKET from the environment when set and non-empty,
+ *         otherwise the compiled-in default; never NULL.
+ */
 static const char *upnp_socket_path(void)
 {
 	const char *p = getenv("SB_UPNP_SOCKET");
 	return p && *p ? p : SB_UPNP_SOCKET;
 }
 
+/**
+ * @brief Verifies the X-Standalone-UPnP token in an HTTP request.
+ *
+ * Reads the 64-byte token file named "token" next to the control socket,
+ * which must be a regular file owned by the effective UID with no group or
+ * other permissions (opened with O_NOFOLLOW). The request must carry exactly
+ * one X-Standalone-UPnP header whose value equals the token; the comparison
+ * is constant time.
+ *
+ * @param headers Raw request header bytes; not NUL-terminated.
+ * @param length Length of headers in bytes.
+ * @return 1 when authorised, 0 otherwise.
+ */
 static int upnp_auth(const char *headers, size_t length)
 {
 	char path[128], expected[65] = {0};
@@ -56,6 +75,17 @@ static int upnp_auth(const char *headers, size_t length)
 	return found == 1 && !difference;
 }
 
+/**
+ * @brief Parses a decimal unsigned integer with an upper bound.
+ *
+ * Only ASCII digits are accepted; no sign, spaces or empty string.
+ *
+ * @param s NUL-terminated text; may be NULL.
+ * @param maximum Largest accepted value.
+ * @param out Receives the value on success; untouched on failure.
+ * @return 1 on success, 0 when s is NULL, empty, not a number or exceeds
+ *         maximum.
+ */
 static int upnp_number(const char *s, uint64_t maximum, uint64_t *out)
 {
 	if (!s || !*s)
@@ -71,6 +101,15 @@ static int upnp_number(const char *s, uint64_t maximum, uint64_t *out)
 	return 1;
 }
 
+/**
+ * @brief Copies an optional tagged argument of an LMS command.
+ *
+ * @param c Parsed command.
+ * @param tag Tag name to look up.
+ * @param out Receives the value, or an empty string when the tag is absent.
+ * @param cap Size of out in bytes.
+ * @return 1 on success (including absence), 0 when the value does not fit.
+ */
 static int
 upnp_tag(const sb_lms_command *c, const char *tag, char *out, size_t cap)
 {
@@ -85,6 +124,15 @@ upnp_tag(const sb_lms_command *c, const char *tag, char *out, size_t cap)
 	return 1;
 }
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
+/**
+ * @brief Checks whether network playback may be admitted now.
+ *
+ * Requires local music, a powered player, no alarm/sleep hold and MP3
+ * support; with SB_MUSIC_RUNTIME also an admitted ownership bridge, a
+ * registered Music adapter and the music safety check.
+ *
+ * @return 1 when playback is admissible, 0 otherwise.
+ */
 static int upnp_playback_ready(void)
 {
 	if (!local_music || !np_player_power(nowplaying) ||
@@ -100,6 +148,22 @@ static int upnp_playback_ready(void)
 	return 1;
 }
 #endif
+/**
+ * @brief Handles the UPnP renderer operations of a networkmusic request.
+ *
+ * renderstate replies with the renderer's state, ownership, volume, position
+ * and URI as JSON. renderplay loads (or resumes) the given URI as a network
+ * queue item; rendercontrol handles stop, pause, play and volume. Requests
+ * are refused with 409 when another owner holds playback or playback is not
+ * admissible, and with 503 when built without playback integration.
+ *
+ * @param c HTTP client that receives the reply.
+ * @param cmd Parsed networkmusic command carrying uri, command and value
+ *            tags.
+ * @param operation Value of the op tag.
+ * @return 1 when operation is a renderer operation and a reply was sent,
+ *         0 when it is not a renderer operation.
+ */
 static int
 upnp_renderer(client *c, const sb_lms_command *cmd, const char *operation)
 {
@@ -256,6 +320,24 @@ upnp_renderer(client *c, const sb_lms_command *cmd, const char *operation)
 	return 1;
 }
 
+/**
+ * @brief Starts handling an authenticated networkmusic request from sbupnp.
+ *
+ * Only unchunked POSTs of at most 4096 bytes carrying a valid token are
+ * accepted (403 otherwise). Renderer operations are answered directly. Other
+ * operations are encoded and sent to the sbupnp socket; the reply is relayed
+ * later by upnp_pump(). play/add/next and the *container variants also keep
+ * a selection on the client so the result can be loaded into the queue.
+ * Replies 400 for invalid requests and 503 when sbupnp is unreachable.
+ *
+ * @param c HTTP client; gains upnp_fd and a 30 s deadline on success.
+ * @param method HTTP method.
+ * @param headers Raw request header bytes.
+ * @param header_length Length of headers in bytes.
+ * @param body Request body containing the LMS command JSON.
+ * @param length Length of body in bytes.
+ * @param chunked Nonzero when the request used chunked transfer encoding.
+ */
 static void upnp_http(client *c,
 		      const char *method,
 		      const char *headers,
@@ -387,6 +469,22 @@ invalid:
 		   0);
 }
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
+/**
+ * @brief Converts one item of an sbupnp browse reply into a queue item.
+ *
+ * Non-playable items are skipped. The URI and object ID are required; title,
+ * artist, album, artwork, genre, track number and duration are optional.
+ * The item is tagged with the request's server and generation and the MP3
+ * codec.
+ *
+ * @param json Reply JSON.
+ * @param length Length of json in bytes.
+ * @param index Zero-based index in the reply's items array.
+ * @param r Request that produced the reply.
+ * @param item Receives the item; always zeroed first.
+ * @return 1 when projected, 0 when the item is not playable, -1 when a
+ *         playable item lacks a URI or ID.
+ */
 static int upnp_project_item(const char *json,
 			     size_t length,
 			     unsigned index,
@@ -460,6 +558,23 @@ static int upnp_project_item(const char *json,
 	return 1;
 }
 #endif
+/**
+ * @brief Loads the result of a play/add/next request into the playback queue.
+ *
+ * For single items the reply must contain the selected object. For
+ * containers each page is collected (at most 6 pages and SB_QUEUE_LIMIT
+ * items, all with the same update ID); when more items remain the next page
+ * is requested on a new socket and 0 is returned. On completion json is
+ * overwritten with an {"accepted":...} reply. The selection is dropped (503)
+ * if playback is not admissible or a newer selection has superseded it.
+ *
+ * @param c HTTP client holding the selection; may gain a new upnp_fd.
+ * @param json sbupnp reply; overwritten with the client reply. Must hold
+ *             SB_UPNP_REPLY_MAX bytes.
+ * @param length In: reply length; out: length of the new reply.
+ * @return HTTP status for the client (200, 400, 409, 422 or 503), or 0 when
+ *         another page request is in flight.
+ */
 static unsigned upnp_selected(client *c, char *json, size_t *length)
 {
 	unsigned result = 503;
@@ -581,6 +696,17 @@ selected:
 	return result;
 }
 
+/**
+ * @brief Advances an in-flight UPnP request for one HTTP client.
+ *
+ * Closes the client if it sends more data, hangs up or the 30 s deadline
+ * expires. Reads the sbupnp reply without blocking, validates it, applies a
+ * pending selection through upnp_selected(), then writes the HTTP response
+ * in SB_OUTPUT_BUDGET chunks as output space allows; the connection closes
+ * after the body drains.
+ *
+ * @param c HTTP client with an open upnp_fd or a pending reply.
+ */
 static void upnp_pump(client *c)
 {
 	if (c->upnp_fd < 0 && !c->upnp_reply)

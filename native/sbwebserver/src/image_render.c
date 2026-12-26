@@ -71,14 +71,29 @@ static struct {
 	int fallback_suppressed;
 } job;
 
-/** Compare an HTTP token without reading beyond its bounded Mongoose string. */
+/**
+ * @brief Compares a Mongoose string with a C string for exact, case-sensitive
+ * equality.
+ *
+ * @param s Length-delimited string; need not be NUL-terminated.
+ * @param text NUL-terminated string to compare against.
+ * @return 1 when both have the same length and bytes, otherwise 0.
+ */
 static int equal(struct mg_str s, const char *text)
 {
 	return s.len == strlen(text) && !memcmp(s.buf, text, s.len);
 }
 
-/** Parse a bounded decimal header without accepting signs, suffixes or
- * overflow. */
+/**
+ * @brief Parses a decimal Content-Length style header value.
+ *
+ * Accepts digits only (no sign, spaces or suffix) and stops before the value
+ * can grow far beyond IMAGE_LIMIT, so overflow is impossible.
+ *
+ * @param value Raw header value.
+ * @return The parsed size, or (size_t)-1 when the value is empty, contains a
+ *         non-digit or exceeds roughly IMAGE_LIMIT.
+ */
 static size_t header_size(struct mg_str value)
 {
 	size_t result = 0;
@@ -93,7 +108,15 @@ static size_t header_size(struct mg_str value)
 	return result;
 }
 
-/** Return a generic error without URLs, credentials, input data or local paths.
+/**
+ * @brief Sends a generic JSON error reply for an image request and drains the
+ * connection.
+ *
+ * The message depends only on the status code and never contains URLs,
+ * credentials, input data or local paths.
+ *
+ * @param c Connection that receives the reply.
+ * @param code HTTP status code; unknown codes use the "download failed" text.
  */
 static void image_error(struct mg_connection *c, unsigned code)
 {
@@ -118,7 +141,19 @@ static void image_error(struct mg_connection *c, unsigned code)
 	c->is_draining = 1;
 }
 
-/** Normalize a strict credential-free HTTP(S) URL with ordinary service ports.
+/**
+ * @brief Parses and normalizes a strict, credential-free HTTP(S) URL.
+ *
+ * Rejects control characters, spaces, non-ASCII, backslashes and fragments; the
+ * host may contain only letters, digits, '-' and '.', is lowercased, and cannot
+ * start or end with a dot. User info is impossible because '@' is not a host
+ * character. An explicit port is allowed only when it is the scheme's default.
+ * An empty path becomes "/" and a bare query gets a "/" prefix.
+ *
+ * @param text NUL-terminated URL; may be NULL.
+ * @param u Receives the scheme, host, port, path and normalized URL; zeroed
+ *          first.
+ * @return 1 when the URL is acceptable, otherwise 0.
  */
 static int parse_url(const char *text, ImageUrl *u)
 {
@@ -173,7 +208,17 @@ static int parse_url(const char *text, ImageUrl *u)
 	return 1;
 }
 
-/** Resolve and pin a public IPv4 address; the worker can block during DNS. */
+/**
+ * @brief Resolves a URL host to a public IPv4 address for connection pinning.
+ *
+ * Fails when any resolved address is not public, so a host cannot mix public
+ * and private records. Blocks during DNS, so it must only run in a worker. Test
+ * builds map image.test and fallback.test to SB_IMAGE_TEST_IP.
+ *
+ * @param u Parsed URL whose host is resolved.
+ * @param ip Receives the first public address in dotted-quad form.
+ * @return 1 when every address is public and one was formatted, otherwise 0.
+ */
 static int resolve_public(const ImageUrl *u, char ip[INET_ADDRSTRLEN])
 {
 	struct addrinfo hints = {0}, *addresses = NULL;
@@ -222,8 +267,19 @@ typedef struct {
 	sb_http_trace trace;
 } Fetch;
 
-/* Consume an HTTP entity into the private job file, keeping only a network
- * window in memory. Supports length, chunked and connection-close framing. */
+/**
+ * @brief Writes the received HTTP entity body to the job file as it arrives.
+ *
+ * Supports Content-Length, chunked and connection-close framing and keeps only
+ * the network window in memory. Enforces f->limit on the total size, updates
+ * the firmware SHA-1/SHA-256 contexts when firmware_fetch is set, and closes
+ * the connection when the body is complete. Sets f->status to 413 when the body
+ * is too large, 502 for malformed chunk framing and 503 when the file write
+ * fails.
+ *
+ * @param c Detached client connection whose receive buffer is consumed.
+ * @param f Fetch state holding the output stream and framing counters.
+ */
 static void stream_body(struct mg_connection *c, Fetch *f)
 {
 	while (c->recv.len && !f->done) {
@@ -318,7 +374,20 @@ stop:
 	c->is_closing = 1;
 }
 
-/** Receive bounded HTTP data with the existing Mongoose client implementation.
+/**
+ * @brief Mongoose event handler for one bounded outgoing HTTP request.
+ *
+ * Buffered mode (no output file, or a non-200 response) keeps up to SVG_LIMIT
+ * bytes of body in memory and records the status, the Location header and
+ * whether the X-SB-Public-Fetch: 1 capability header was present. Streaming
+ * mode switches to stream_body() after a 200 response's headers. Oversized
+ * Content-Length values or receive buffers give 413, unsupported
+ * Transfer-Encoding gives 502, and errors or premature closes give 502.
+ * Response headers are added to the trace.
+ *
+ * @param c Client connection; c->fn_data points to the Fetch state.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data Event payload; a struct mg_http_message for HTTP events.
  */
 static void fetch_event(struct mg_connection *c, int event, void *data)
 {
@@ -427,7 +496,30 @@ static void fetch_event(struct mg_connection *c, int event, void *data)
 	}
 }
 
-/** Fetch once over plain HTTP; TLS is exclusively the existing proxy's job. */
+/**
+ * @brief Performs one plain HTTP GET with a private Mongoose manager and waits
+ * for it.
+ *
+ * TLS is never done here: HTTPS goes through the local proxy. Blocks the
+ * calling process until completion or the deadline, so it only runs in a
+ * worker. When file is given the body is streamed to it (created with mode
+ * 0600, O_NOFOLLOW) up to job.input_limit; otherwise it is kept in f.body.
+ * Firmware fetches also compute SHA-1 and SHA-256 of the body.
+ *
+ * @param address Connection URL, such as "http://203.0.113.1:80" or the proxy.
+ * @param host Value sent in the Host header.
+ * @param path Request target, including any query.
+ * @param public_only Nonzero to send X-SB-Public-Fetch (and, for firmware,
+ *                    X-SB-Firmware-Fetch) so the proxy applies its
+ *                    public-destination guard.
+ * @param deadline Absolute mg_millis() time after which the request is
+ *                 abandoned.
+ * @param file Output file path, or NULL to buffer the body in memory.
+ * @param parent Trace ID of the parent operation; may be NULL.
+ * @return The Fetch result. status is the HTTP status, 413 or 502 for response
+ *         problems, 503 for local file or connection failures and 504 on
+ *         timeout. The caller must free() result.body.
+ */
 static Fetch fetch_once(const char *address,
 			const char *host,
 			const char *path,
@@ -505,7 +597,25 @@ static Fetch fetch_once(const char *address,
 	return f;
 }
 
-/** Download with per-hop validation and a single overall eight-second deadline.
+/**
+ * @brief Downloads a URL with per-hop destination checks and one overall
+ * deadline.
+ *
+ * Follows up to three redirects. Every hop re-resolves the host and requires
+ * public addresses. HTTP hops connect to the pinned IP; HTTPS hops go through
+ * the local proxy (SB_IMAGE_PROXY_URL or 127.0.0.1:8765) after its /health
+ * reply confirms the public-fetch guard. Relative Location values must start
+ * with a single "/"; other redirect targets must pass parse_url().
+ *
+ * @param u Parsed source URL (passed by value; updated locally on redirect).
+ * @param file Output file path for streaming, or NULL to buffer in memory.
+ * @param parent Trace ID of the parent operation.
+ * @param timeout_ms Overall time budget for all hops in milliseconds.
+ * @return The final Fetch result: 200 on success, 403 when DNS fails or a
+ *         destination or redirect is rejected, 503 when the proxy lacks the
+ *         guard, 400 when the proxy path is too long, 502 for too many or empty
+ *         redirects, or a status from fetch_once(). The caller must free()
+ *         result.body.
  */
 static Fetch download_bounded(ImageUrl u,
 			      const char *file,
@@ -601,16 +711,36 @@ static Fetch download_bounded(ImageUrl u,
 	return f;
 }
 
-/** Validate a firmware source using the existing strict HTTP(S) URL parser. */
+/**
+ * @brief Checks whether a firmware source URL passes the strict HTTP(S) URL
+ * parser.
+ *
+ * Does not resolve DNS; destination checks happen when downloading.
+ *
+ * @param url NUL-terminated URL; may be NULL.
+ * @return 1 when the URL is acceptable, otherwise 0.
+ */
 int sb_fetch_public_url_valid(const char *url)
 {
 	ImageUrl parsed;
 	return parse_url(url, &parsed);
 }
 
-/** Stream a public firmware source in a child, reusing the image transport.
- * path is a private temporary file; received gets the actual byte count.
- * The caller validates the trusted digest and native container separately.
+/**
+ * @brief Downloads a public firmware image to a private file using the image
+ * transport.
+ *
+ * Intended for the forked firmware worker only: it blocks for up to five
+ * minutes, sets the process-wide firmware_fetch flag and raises the input limit
+ * to 24 MiB. The caller validates the digest and container afterwards.
+ *
+ * @param url Source URL; must pass parse_url().
+ * @param path Private temporary file that receives the body.
+ * @param received Receives the number of body bytes written.
+ * @param sha1 Receives the lowercase hex SHA-1 of the streamed body.
+ * @param sha256 Receives the lowercase hex SHA-256 of the streamed body.
+ * @return 200 on success, 400 for an invalid URL, otherwise the failure status
+ *         from download_bounded().
  */
 int sb_fetch_firmware_file(const char *url,
 			   const char *path,
@@ -633,7 +763,16 @@ int sb_fetch_firmware_file(const char *url,
 	return (int)result.status;
 }
 
-/** Read a bounded regular PNG file; never follow a symlink. */
+/**
+ * @brief Reads a rendered PNG file into a newly allocated buffer.
+ *
+ * Opens without following symlinks and accepts only a regular file of 33 bytes
+ * to PNG_LIMIT that starts with the PNG signature.
+ *
+ * @param path File to read.
+ * @param size Receives the number of bytes read; 0 on early failure.
+ * @return malloc()ed buffer owned by the caller, or NULL on any failure.
+ */
 static unsigned char *read_png(const char *path, size_t *size)
 {
 	struct stat st;
@@ -666,7 +805,15 @@ done:
 	return data;
 }
 
-/** Write a complete pipe/file payload, retrying interrupted system calls. */
+/**
+ * @brief Writes a whole buffer to a descriptor, retrying on EINTR and short
+ * writes.
+ *
+ * @param fd Destination file or pipe descriptor.
+ * @param data Bytes to write.
+ * @param size Number of bytes to write.
+ * @return 1 when every byte was written, 0 on error or a zero-length write.
+ */
 static int write_all(int fd, const void *data, size_t size)
 {
 	const unsigned char *p = data;
@@ -682,8 +829,25 @@ static int write_all(int fd, const void *data, size_t size)
 	return 1;
 }
 
-/** Execute local-file conversion without a shell; watchdog kills the whole
- * group. */
+/**
+ * @brief Runs the svgpngrenderer helper to convert a local image file to PNG.
+ *
+ * Uses SB_IMAGE_RENDERER or the svgpngrenderer next to /proc/self/exe and
+ * executes it directly with execl() (no shell), passing the trace ID in
+ * SB_IMAGE_TRACE_ID. Waits for the child without a timeout of its own: the
+ * renderer inherits the job's process group, which image_render_tick() kills
+ * when the job deadline expires. Logs a category for nonzero exit codes.
+ *
+ * @param input Source image file.
+ * @param output PNG file to create.
+ * @param width Target width in pixels.
+ * @param height Target height in pixels.
+ * @param trace_id Trace ID for log correlation.
+ * @param exit_code Receives the renderer exit status when it exited normally;
+ *                  untouched otherwise.
+ * @return 200 on success, 415 for exit codes 65, 69 and 74 (invalid,
+ *         unsupported or undecodable image), 503 for any other failure.
+ */
 static unsigned convert_file(const char *input,
 			     const char *output,
 			     int width,
@@ -753,8 +917,21 @@ static unsigned convert_file(const char *input,
 		       : 503;
 }
 
-/* Fallback URLs must be public and credential-free. Query keys are checked
- * after decoding, so percent-encoded credential names cannot bypass policy. */
+/**
+ * @brief Decides whether an artwork URL may be shared with the external
+ * fallback service.
+ *
+ * Rejects the fallback service's own host and api.lms-community.org, hosts that
+ * do not resolve to public addresses, and any query that, after
+ * percent-decoding and lowercasing, contains credential-like words or keys
+ * other than common image sizing and version parameters (w, h, width, height,
+ * size, format, quality, fit, crop, auto, v, lang). Decoding first prevents
+ * encoded credential names from bypassing the check.
+ *
+ * @param source Parsed artwork URL.
+ * @param service Parsed fallback service base URL.
+ * @return 1 when the URL is safe to share, otherwise 0.
+ */
 static int fallback_source_safe(const ImageUrl *source, const ImageUrl *service)
 {
 	char ip[INET_ADDRSTRLEN];
@@ -832,6 +1009,21 @@ static int fallback_source_safe(const ImageUrl *source, const ImageUrl *service)
 	return 1;
 }
 
+/**
+ * @brief Builds the external fallback service URL for an artwork source.
+ *
+ * The configured base must be an HTTPS URL without a query and must end in "/".
+ * The source URL is percent-encoded and appended, followed by ?w= with the
+ * smaller of the requested dimensions capped at 240.
+ *
+ * @param source Parsed original artwork URL.
+ * @param settings Settings holding the fallback base URL.
+ * @param width Requested width in pixels.
+ * @param height Requested height in pixels.
+ * @param out Receives the parsed fallback URL.
+ * @return 1 when a fallback URL was built, 0 when the base is invalid, the
+ *         source is not safe to share or the result is too long.
+ */
 static int fallback_url(const ImageUrl *source,
 			const Settings *settings,
 			int width,
@@ -871,9 +1063,17 @@ static int fallback_url(const ImageUrl *source,
 	return parse_url(text, out);
 }
 
-/* A rejected XML/SVG must not bypass the existing SVG feature/security
- * policy through an external converter. This only classifies failure; it
- * does not change SVG parsing or rendering. */
+/**
+ * @brief Checks whether a file that failed to render looks like XML or SVG.
+ *
+ * Used to keep SVG documents rejected by the renderer's security policy from
+ * being retried through the external raster converter. Skips a UTF-8 BOM and
+ * leading whitespace in the first 512 bytes. Only classifies; does not parse.
+ *
+ * @param file Path of the downloaded input file.
+ * @return 1 when the file cannot be opened, is empty or whitespace only, or
+ *         starts with '<'; otherwise 0.
+ */
 static int rejected_xml(const char *file)
 {
 	unsigned char bytes[512];
@@ -888,6 +1088,13 @@ static int rejected_xml(const char *file)
 	return i == n || bytes[i] == '<';
 }
 
+/**
+ * @brief Identifies a PNG or JPEG file from its first eight bytes.
+ *
+ * @param file Path of the file to inspect.
+ * @return 1 for PNG, 2 for JPEG, 0 when unreadable, shorter than 8 bytes or
+ *         neither format.
+ */
 static int raster_signature(const char *file)
 {
 	unsigned char bytes[8];
@@ -902,7 +1109,25 @@ static int raster_signature(const char *file)
 							: 0;
 }
 
-/** Run all blocking download, filesystem and conversion work off-loop.
+/**
+ * @brief Performs one image job in the forked worker and writes the result to
+ * the pipe.
+ *
+ * Downloads the source (8 s budget) or writes the uploaded SVG to input.svg in
+ * the job directory, then converts it with convert_file(). When local
+ * conversion or download fails in an eligible way (input too large or renderer
+ * codes 65, 69, 74 or 75, but not rejected XML), the external fallback is
+ * enabled and not in backoff, it fetches a bounded raster from the fallback
+ * service and converts that instead. Writes a Result header followed, on
+ * success, by the PNG bytes; result.fallback_failed asks the parent to back off
+ * this key.
+ *
+ * @param pipe_fd Write end of the result pipe.
+ * @param source Parsed source URL; unused when body is given.
+ * @param body Uploaded SVG bytes, or NULL to download source.
+ * @param body_size Length of body in bytes.
+ * @param width Target width in pixels (16-512).
+ * @param height Target height in pixels (16-512).
  */
 static void worker(int pipe_fd,
 		   ImageUrl *source,
@@ -1100,8 +1325,17 @@ send:
 	free(png);
 }
 
-/** Restrict unpaired loopback access to non-browser, literal-local-host
- * clients. */
+/**
+ * @brief Checks whether an unpaired request comes from a local non-browser
+ * client.
+ *
+ * Requires an IPv4 loopback peer, no Origin or Sec-Fetch-Site header, and a
+ * Host of exactly 127.0.0.1, localhost or 127.0.0.1:<digits>.
+ *
+ * @param c Requesting connection.
+ * @param m Parsed HTTP request.
+ * @return 1 when the request qualifies, otherwise 0.
+ */
 static int local_artwork(struct mg_connection *c, struct mg_http_message *m)
 {
 	struct mg_str *host = mg_http_get_header(m, "Host");
@@ -1120,7 +1354,18 @@ static int local_artwork(struct mg_connection *c, struct mg_http_message *m)
 	return 1;
 }
 
-/** Enforce upload body size before Mongoose buffers a complete request. */
+/**
+ * @brief Rejects image render uploads with bad framing before the body is
+ * buffered.
+ *
+ * Called at MG_EV_HTTP_HDRS for /api/image/render: POST requires a
+ * Content-Length, any Content-Length must not exceed SVG_LIMIT, and
+ * Transfer-Encoding is refused.
+ *
+ * @param c Connection that raised the event.
+ * @param m Parsed request headers.
+ * @return 1 when an error reply was sent, 0 when processing may continue.
+ */
 int image_render_headers(struct mg_connection *c, struct mg_http_message *m)
 {
 	if (!equal(m->uri, "/api/image/render"))
@@ -1138,7 +1383,24 @@ int image_render_headers(struct mg_connection *c, struct mg_http_message *m)
 	return 0;
 }
 
-/** Validate parameters and start or coalesce one bounded image job. */
+/**
+ * @brief Validates an image render request and starts or joins a worker job.
+ *
+ * Handles GET, HEAD and POST on /api/image/render. Requires a paired session,
+ * or else an internal capability (POST) or local_artwork() (GET/HEAD), plus an
+ * acceptable Origin. width and height default to 320 and must be 16-512. GET
+ * takes a url parameter; POST takes an image/svg+xml body. The job key is a
+ * SHA-256 over the render version, source and size. A request with the same key
+ * joins the running job (up to two waiters); a different key while a job runs
+ * gets 503. A new job gets a RAM-backed /tmp directory, a 2 MiB result buffer
+ * and a forked worker in its own process group with a 40 MiB address space
+ * limit and a 20 s deadline. The reply is sent later by image_render_tick().
+ *
+ * @param c Requesting connection; marked is_resp while waiting.
+ * @param m Parsed HTTP request.
+ * @return 1 when the URI is /api/image/render (handled or replied with an
+ *         error), 0 otherwise.
+ */
 int image_render_handle(struct mg_connection *c, struct mg_http_message *m)
 {
 	ImageUrl source;
@@ -1319,8 +1581,18 @@ int image_render_handle(struct mg_connection *c, struct mg_http_message *m)
 	return 1;
 }
 
-/** Drain bounded worker results, reap children and deliver PNGs on the main
- * loop. */
+/**
+ * @brief Collects worker output and delivers rendered PNGs; called each loop.
+ *
+ * Kills the job's process group when no waiting client is still open or the
+ * deadline passes, reads up to 16 chunks of 16 KiB from the pipe without
+ * blocking, and once the worker has exited and been reaped replies to every
+ * live waiter with the PNG (headers only for HEAD) or a JSON error. A fallback
+ * failure or timeout puts the job key into a one minute fallback backoff.
+ * Finally removes the job directory, closes the pipe and frees the buffer.
+ *
+ * @param mgr Mongoose manager whose connections are matched against waiters.
+ */
 void image_render_tick(struct mg_mgr *mgr)
 {
 	if (!job.pid)

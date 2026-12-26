@@ -5,7 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/** Read one bounded fixture and report changed entries; never contact a server.
+/**
+ * @brief Merges a catalog fixture file and prints the changed-entry count.
+ *
+ * Reads at most 16385 bytes of argv[1] and passes them to
+ * repo_merge_catalog(); never contacts a server.
+ *
+ * @param argc Argument count; must be 2.
+ * @param argv argv[1] is the path of the catalog fixture.
+ * @return 0 after printing the number of changed entries; 1 when reading
+ *         fails or the merge is rejected; 2 on bad usage or unopenable file.
  */
 int main(int argc, char **argv)
 {

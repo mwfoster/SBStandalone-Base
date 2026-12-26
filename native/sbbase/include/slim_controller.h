@@ -1,3 +1,5 @@
+/* SlimProto player events, physical audio-owner arbitration and stream
+ * transport state for sbbase (implemented in slim_controller.c). */
 #ifndef SB_SLIM_CONTROLLER_H
 #define SB_SLIM_CONTROLLER_H
 #include "../../common/music_contracts.h"

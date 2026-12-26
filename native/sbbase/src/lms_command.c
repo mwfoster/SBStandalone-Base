@@ -1,3 +1,5 @@
+/* Strict, allocation-free JSON validator and LMS/Comet command parser for
+ * sbbase. Classifies commands as supported, not yet supported or unknown. */
 #include "lms_command.h"
 #include "nowplaying.h"
 #include <ctype.h>
@@ -10,12 +12,25 @@ typedef struct {
 	unsigned tokens;
 } cursor;
 
+/**
+ * @brief Advances the cursor past JSON whitespace (space, tab, CR, LF).
+ *
+ * Stops at the end of the input or at a NUL byte.
+ *
+ * @param c Parse cursor; c->p is advanced in place.
+ */
 static void space(cursor *c)
 {
 	while (c->p < c->end && *c->p && strchr(" \t\r\n", *c->p))
 		c->p++;
 }
 
+/**
+ * @brief Converts one ASCII hexadecimal digit to its numeric value.
+ *
+ * @param c Character to convert; upper- and lower-case letters are accepted.
+ * @return Value 0-15, or -1 when c is not a hexadecimal digit.
+ */
 static int hex(unsigned char c)
 {
 	return c >= '0' && c <= '9'   ? c - '0'
@@ -24,6 +39,14 @@ static int hex(unsigned char c)
 				      : -1;
 }
 
+/**
+ * @brief Reads the four hex digits that follow a JSON "\u" escape.
+ *
+ * @param c Parse cursor positioned on the first digit; advanced past every
+ *          digit consumed, including on failure.
+ * @return Code unit 0x0000-0xFFFF, or -1 when the input ends early or a
+ *         character is not a hex digit.
+ */
 static int unicode(cursor *c)
 {
 	int n = 0;
@@ -35,6 +58,17 @@ static int unicode(cursor *c)
 	return n;
 }
 
+/**
+ * @brief Validates one JSON string literal and moves the cursor past it.
+ *
+ * Rejects control characters, unknown escapes, "\u0000", unpaired
+ * surrogates and malformed, overlong or out-of-range UTF-8. Object keys are
+ * held to a stricter rule: no escapes and no non-ASCII bytes at all.
+ *
+ * @param c   Parse cursor positioned on the opening quote; advanced in place.
+ * @param key Non-zero when the string is an object key.
+ * @return 1 when a well-formed string was consumed, 0 otherwise.
+ */
 static int string(cursor *c, int key)
 {
 	if (c->p == c->end || *c->p++ != '"')
@@ -86,6 +120,18 @@ static int string(cursor *c, int key)
 	return 0;
 }
 
+/**
+ * @brief Recursively validates one JSON value and moves the cursor past it.
+ *
+ * Enforces a nesting limit of 16, at most 32 keys per object, no duplicate
+ * keys (compared byte-for-byte), and a total value count of budget, tracked
+ * in c->tokens across the whole document.
+ *
+ * @param c      Parse cursor; advanced in place and c->tokens incremented.
+ * @param depth  Current nesting depth; 0 for the top-level value.
+ * @param budget Maximum number of values allowed in the whole document.
+ * @return 1 when a valid value was consumed, 0 on any syntax or limit error.
+ */
 static int value(cursor *c, unsigned depth, unsigned budget)
 {
 	space(c);
@@ -171,6 +217,18 @@ static int value(cursor *c, unsigned depth, unsigned budget)
 	return 1;
 }
 
+/**
+ * @brief Validates a complete JSON document with a caller-chosen value budget.
+ *
+ * Used by main.c for larger request bodies that need more values than
+ * sb_lms_json_valid() allows. Trailing whitespace is permitted; any other
+ * trailing data fails validation.
+ *
+ * @param json   JSON text; need not be NUL-terminated. May be NULL.
+ * @param length Length of json in bytes; must be 1-131072.
+ * @param budget Maximum number of JSON values in the document.
+ * @return 1 when json is exactly one valid JSON value, 0 otherwise.
+ */
 int sb_lms_json_valid_budget(const char *json, size_t length, unsigned budget)
 {
 	if (!json || !length || length > 131072u)
@@ -184,7 +242,16 @@ int sb_lms_json_valid_budget(const char *json, size_t length, unsigned budget)
 	return c.p == c.end;
 }
 
-/* Persisted repository state has a larger bound than network commands. */
+/**
+ * @brief Validates persisted catalog JSON with larger limits than commands.
+ *
+ * Persisted repository state has a larger bound than network commands:
+ * up to 512 KiB and 32768 values.
+ *
+ * @param json   JSON text; need not be NUL-terminated. May be NULL.
+ * @param length Length of json in bytes; must be 1-524288.
+ * @return 1 when json is exactly one valid JSON value, 0 otherwise.
+ */
 int sb_lms_json_valid_catalog(const char *json, size_t length)
 {
 	if (!json || !length || length > 512u * 1024u)
@@ -198,6 +265,15 @@ int sb_lms_json_valid_catalog(const char *json, size_t length)
 	return c.p == c.end;
 }
 
+/**
+ * @brief Validates one Comet message object with the default limits.
+ *
+ * Allows up to 128 KiB and 4096 JSON values. Performs no allocations.
+ *
+ * @param json   JSON text; need not be NUL-terminated. May be NULL.
+ * @param length Length of json in bytes; must be 1-131072.
+ * @return 1 when json is exactly one valid JSON value, 0 otherwise.
+ */
 int sb_lms_json_valid(const char *json, size_t length)
 {
 	if (!json || !length || length > 131072u)
@@ -211,6 +287,16 @@ int sb_lms_json_valid(const char *json, size_t length)
 	return c.p == c.end;
 }
 
+/**
+ * @brief Finds the value of a "key:value" tagged argument in a command.
+ *
+ * Argument 0 (the command name) is skipped; the first match wins.
+ *
+ * @param cmd Parsed command to search; must not be NULL.
+ * @param key Tag name without the colon; must not be NULL.
+ * @return Pointer into cmd->arguments just after the colon (possibly an
+ *         empty string), or NULL when no argument carries the tag.
+ */
 const char *sb_lms_tag(const sb_lms_command *cmd, const char *key)
 {
 	size_t n = strlen(key);
@@ -221,6 +307,25 @@ const char *sb_lms_tag(const sb_lms_command *cmd, const char *key)
 	return NULL;
 }
 
+/**
+ * @brief Validates and tokenizes one LMS command request into cmd.
+ *
+ * The JSON must pass sb_lms_json_valid(); the player ID and argument list are
+ * extracted with np_lms_arguments(). The command name must be lower case
+ * (underscores allowed), tag names must be unique and use only
+ * alphanumerics and "_.-", and "power", "mixer volume", "seq_no" and
+ * "playlist index" arguments are range-checked. cmd is zeroed first, so it is
+ * cleared even on failure.
+ *
+ * @param json   Request JSON; need not be NUL-terminated.
+ * @param length Length of json in bytes.
+ * @param cmd    Receives the player ID, arguments and count; may be NULL,
+ *               which yields SB_COMMAND_MALFORMED.
+ * @return SB_COMMAND_OK for a supported command, SB_COMMAND_UNSUPPORTED for
+ *         a recognised but not implemented command or variant,
+ *         SB_COMMAND_UNKNOWN for any other name, SB_COMMAND_TOO_LARGE when
+ *         length exceeds SB_LMS_MESSAGE_MAX, or SB_COMMAND_MALFORMED.
+ */
 sb_command_result
 sb_lms_command_parse(const char *json, size_t length, sb_lms_command *cmd)
 {
@@ -342,6 +447,13 @@ sb_lms_command_parse(const char *json, size_t length, sb_lms_command *cmd)
 	return SB_COMMAND_UNKNOWN;
 }
 
+/**
+ * @brief Maps a parse result to the error code string sent to clients.
+ *
+ * @param r Result returned by sb_lms_command_parse().
+ * @return Static string such as "malformed_command"; an empty string for
+ *         SB_COMMAND_OK. Never NULL.
+ */
 const char *sb_lms_command_error(sb_command_result r)
 {
 	return r == SB_COMMAND_TOO_LARGE     ? "command_too_large"

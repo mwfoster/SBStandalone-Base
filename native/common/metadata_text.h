@@ -4,7 +4,18 @@
 
 /* Shared extraction of existing bounded HLS conversion; no parser activation.
  */
-/** Append one Unicode scalar to bounded UTF-8, replacing invalid scalars. */
+/**
+ * @brief Appends one Unicode scalar to a bounded UTF-8 buffer.
+ *
+ * Surrogates and values above U+10FFFF become U+FFFD and control
+ * characters below U+0020 become a space. If the encoded scalar plus a
+ * terminator does not fit, nothing is written.
+ *
+ * @param out UTF-8 buffer, kept NUL-terminated after each append.
+ * @param capacity Size of out in bytes.
+ * @param n Current length of out; advanced by the bytes written.
+ * @param c Unicode code point to append.
+ */
 static inline void
 sb_metadata_scalar(char *out, size_t capacity, size_t *n, unsigned c)
 {
@@ -29,7 +40,22 @@ sb_metadata_scalar(char *out, size_t capacity, size_t *n, unsigned c)
 	out[*n] = 0;
 }
 
-/** Convert bounded ID3 text including UTF-16 surrogate pairs to valid UTF-8. */
+/**
+ * @brief Converts bounded ID3 text to valid UTF-8.
+ *
+ * Supports the four ID3v2 encodings: 0 ISO-8859-1, 1 UTF-16 with a
+ * mandatory BOM, 2 UTF-16BE and 3 UTF-8. UTF-16 surrogate pairs are
+ * combined; malformed or overlong UTF-8 sequences become U+FFFD. Conversion
+ * stops at a NUL character, the end of the input or when out is nearly
+ * full.
+ *
+ * @param out Receives the NUL-terminated UTF-8 text ("" for an unknown
+ *            encoding or a missing UTF-16 BOM).
+ * @param capacity Size of out in bytes; must be at least 1.
+ * @param enc ID3 text encoding byte (0-3).
+ * @param p Raw text bytes, excluding the encoding byte.
+ * @param size Number of bytes at p.
+ */
 static inline void sb_metadata_text(char *out,
 				    size_t capacity,
 				    unsigned enc,

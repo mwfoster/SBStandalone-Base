@@ -4,6 +4,14 @@ typedef struct {
 	unsigned count;
 } coordinator_peers;
 
+/**
+ * @brief Tests whether the watched PID file names a live coordinator.
+ *
+ * @param owner Receives the identity named by the PID file (also filled when
+ *              it is a holder but not a coordinator).
+ * @return 1 when the PID file names this helper running "coordinate",
+ *         else 0.
+ */
 static int coordinator_owner(identity *owner)
 {
 	char bytes[64];
@@ -18,6 +26,14 @@ static int coordinator_owner(identity *owner)
 	return !strcmp(owner->args + length + 1, "coordinate");
 }
 
+/**
+ * @brief Adds a process to a peer set unless it is already present.
+ *
+ * @param peers Peer set to update (capacity 12).
+ * @param id Identity to add; copied.
+ * @return 1 when added or already present with the same start time, 0 when
+ *         the PID is present with another start time or the set is full.
+ */
 static int peer_add(coordinator_peers *peers, const identity *id)
 {
 	for (unsigned n = 0; n < peers->count; n++)
@@ -29,6 +45,18 @@ static int peer_add(coordinator_peers *peers, const identity *id)
 	return 1;
 }
 
+/**
+ * @brief Adds the live StandaloneBase services and Jive audio children to a
+ * peer set.
+ *
+ * Scans /proc for service roles (at most one of each, none started before
+ * target) and jive_alsa processes whose parent is target.
+ *
+ * @param peers Peer set to extend.
+ * @param target Jive incarnation the peers belong to.
+ * @return 1 on success, 0 on a duplicate role, stale peer, full set or a
+ *         scan exceeding 4096 processes.
+ */
 static int peer_collect(coordinator_peers *peers, const identity *target)
 {
 	DIR *dir = opendir("/proc");
@@ -68,6 +96,12 @@ static int peer_collect(coordinator_peers *peers, const identity *target)
 	return ok;
 }
 
+/**
+ * @brief Writes a peer set to restart.peers as "pid start" lines.
+ *
+ * @param peers Peer set to save.
+ * @return 1 on success, 0 when the text exceeds 1 KiB or the write fails.
+ */
 static int peers_save(const coordinator_peers *peers)
 {
 	char text[1024];
@@ -87,6 +121,16 @@ static int peers_save(const coordinator_peers *peers)
 	return coordinator_write("restart.peers", text);
 }
 
+/**
+ * @brief Loads previously saved peers from restart.peers.
+ *
+ * A missing file is an empty set. Dead recorded peers are skipped; live ones
+ * must still have the same start time and be a service role or jive_alsa.
+ *
+ * @param peers Peer set to extend.
+ * @return 1 on success, 0 on an untrusted or malformed file or a mismatched
+ *         live peer.
+ */
 static int peers_load(coordinator_peers *peers)
 {
 	char path[640], bytes[1024];
@@ -125,6 +169,15 @@ static int peers_load(coordinator_peers *peers)
 	return 1;
 }
 
+/**
+ * @brief Records every peer of the watched Jive in restart.peers before a stop.
+ *
+ * Merges previously saved peers, the preflight jive_alsa children and the
+ * currently running services.
+ *
+ * @param p Preflight profile with the watched Jive and its children.
+ * @return 1 on success, 0 on failure.
+ */
 static int coordinator_capture_peers(const restart_profile *p)
 {
 	coordinator_peers peers = {0};
@@ -136,6 +189,15 @@ static int coordinator_capture_peers(const restart_profile *p)
 	return peer_collect(&peers, &p->watched) && peers_save(&peers);
 }
 
+/**
+ * @brief Reads a Jive incarnation recorded in a runtime-directory file.
+ *
+ * @param leaf File name, "restart.old" or "restart.new".
+ * @param target Receives the identity; for an exited process only pid and
+ *               start are set.
+ * @return 1 when the record is valid and names either a live Jive with the
+ *         same start time or a dead incarnation, else 0.
+ */
 static int coordinator_record(const char *leaf, identity *target)
 {
 	char path[640], bytes[128];
@@ -156,6 +218,24 @@ static int coordinator_record(const char *leaf, identity *target)
 	return dead(target->pid, target->start);
 }
 
+/**
+ * @brief Stops a recorded Jive and all its peers with SIGTERM.
+ *
+ * Requires that a coordinator owns the PID file. Sends SIGTERM to the target
+ * Jive, waits up to 4 s (0.5 s in recovery, then SIGKILL and 1 s more), then
+ * stops every recorded peer the same way (SIGKILL fallback only in
+ * recovery). The coordinator's monitored PID is never touched; the wait
+ * aborts if the coordinator loses the PID file.
+ *
+ * @param record Runtime file naming the target: "restart.old" or
+ *               "restart.new".
+ * @param requested_pid Expected target PID, or 0 to accept the record.
+ * @param requested_start Expected target start time when requested_pid is
+ *                        nonzero.
+ * @param recovery Nonzero for recovery mode: requires restart.status to be
+ *                 RECOVERING and enables SIGKILL with shorter deadlines.
+ * @return 0 when the target and all peers are gone, 2 otherwise.
+ */
 static int coordinator_quiesce(const char *record,
 			       uint64_t requested_pid,
 			       uint64_t requested_start,

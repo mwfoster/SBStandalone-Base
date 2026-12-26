@@ -61,6 +61,15 @@ static struct {
 	mg_sha1_ctx digest;
 } job;
 
+/**
+ * @brief Writes a string to a stream as a quoted JSON string literal.
+ *
+ * Escapes quotes, backslashes, LF, CR and tab, and drops other control
+ * characters.
+ *
+ * @param f Output stream.
+ * @param s NUL-terminated string; must not be NULL.
+ */
 static void text(FILE *f, const char *s)
 {
 	fputc('"', f);
@@ -80,12 +89,29 @@ static void text(FILE *f, const char *s)
 	fputc('"', f);
 }
 
+/**
+ * @brief Writes a "key":"value" JSON member to a stream.
+ *
+ * @param f Output stream.
+ * @param key Member name; written without escaping.
+ * @param value Member value; JSON-escaped.
+ * @param comma Nonzero to write a leading comma.
+ */
 static void string_field(FILE *f, const char *key, const char *value, int comma)
 {
 	fprintf(f, "%s\"%s\":", comma ? "," : "", key);
 	text(f, value);
 }
 
+/**
+ * @brief Sends a no-store JSON error object {"error": message}.
+ *
+ * Falls back to a bare 500 "{}" reply when the memory stream cannot be created.
+ *
+ * @param c Connection that receives the reply.
+ * @param status HTTP status code.
+ * @param message Error message; JSON-escaped.
+ */
 static void reply(struct mg_connection *c, int status, const char *message)
 {
 	char *s = NULL;
@@ -108,6 +134,13 @@ static void reply(struct mg_connection *c, int status, const char *message)
 	free(s);
 }
 
+/**
+ * @brief Sends a no-store JSON success object {"ok":true,"id":...}.
+ *
+ * @param c Connection that receives the reply.
+ * @param status HTTP status code.
+ * @param id Repository ID (written without escaping); NULL sends "".
+ */
 static void ok(struct mg_connection *c, int status, const char *id)
 {
 	mg_http_reply(
@@ -118,6 +151,17 @@ static void ok(struct mg_connection *c, int status, const char *id)
 		id ? id : "");
 }
 
+/**
+ * @brief Copies a JSON string member into a fixed buffer, refusing truncation.
+ *
+ * @param object JSON object to read from.
+ * @param key Member name without the "$." prefix.
+ * @param out Buffer that receives the value; set to "" when the member is
+ *            missing or not a string.
+ * @param cap Size of out in bytes.
+ * @return 0 on success or when the member is missing, -1 when the value does
+ *         not fit.
+ */
 static int
 copy_string(struct mg_str object, const char *key, char *out, size_t cap)
 {
@@ -137,6 +181,18 @@ copy_string(struct mg_str object, const char *key, char *out, size_t cap)
 	return 0;
 }
 
+/**
+ * @brief Reads and validates one cached repository entry from the snapshot
+ * file.
+ *
+ * Copies the release fields and requires external metadata to be valid (name,
+ * version, title, targets, http(s) URL, SHA-1) and the URL to pass
+ * repo_xml_url().
+ *
+ * @param object JSON object of the entry.
+ * @param a Receives the entry; zeroed first.
+ * @return 0 on success, -1 when a field is too long or the entry is invalid.
+ */
 static int item_read(struct mg_str object, RepoApplet *a)
 {
 	memset(a, 0, sizeof *a);
@@ -144,26 +200,36 @@ static int item_read(struct mg_str object, RepoApplet *a)
 	if (copy_string(object, k, a->f, sizeof a->f))                         \
 		return -1;
 	R("name", name)
-	R("title", title) R("version", version) R("target", target)
-		R("min_target_version", min_target_version)
-			R("max_target_version", max_target_version)
-				R("url", url) R("sha", sha) R("desc", desc)
-					R("changes", changes)
-						R("creator", creator)
-							R("email", email)
+	R("title", title)
+	R("version", version) R("target", target) R("min_target_version",
+						    min_target_version)
+		R("max_target_version", max_target_version) R("url", url)
+			R("sha", sha) R("desc", desc) R("changes", changes)
+				R("creator", creator) R("email", email)
 #undef R
-								char error[160];
+					char error[160];
 	return repo_validate_metadata(a, 1, error, sizeof error) ||
 			       repo_xml_url(a->url, error, sizeof error)
 		       ? -1
 		       : 0;
 }
 
+/**
+ * @brief Builds the path of applet-sources.json, stored next to config.json.
+ *
+ * @param out Buffer that receives the path.
+ * @param n Size of out in bytes.
+ */
 static void path(char *out, size_t n)
 {
 	sb_applet_snapshot_path(repo_config_path(), out, n);
 }
 
+/**
+ * @brief Frees a source's cached entries and XML text and clears the slot.
+ *
+ * @param s Source slot to clear.
+ */
 static void dispose(Source *s)
 {
 	free(s->items);
@@ -171,11 +237,23 @@ static void dispose(Source *s)
 	memset(s, 0, sizeof *s);
 }
 
+/**
+ * @brief Reports whether a repository or package fetch job is in progress.
+ *
+ * @return Nonzero while the job has a connection, a body buffer or an open
+ *         package file.
+ */
 static int active_source(void)
 {
 	return job.connection || job.body || job.file;
 }
 
+/**
+ * @brief Finds a configured source by ID.
+ *
+ * @param id Source ID, such as "xml-<32 hex digits>".
+ * @return Slot index, or -1 when no source has that ID.
+ */
 static int find_source(const char *id)
 {
 	for (int i = 0; i < SOURCES; i++)
@@ -184,6 +262,17 @@ static int find_source(const char *id)
 	return -1;
 }
 
+/**
+ * @brief Loads applet-sources.json into the source table once per process.
+ *
+ * The file must be a regular file (not a symlink) of 2 bytes to 512 KiB holding
+ * one schema 1 JSON object. Each source needs a well-formed unique ID, type
+ * "url" or "upload", valid URLs and at most REPO_XML_ITEMS valid entries, with
+ * at most REPO_XML_TOTAL entries overall. Any problem sets the corrupt flag and
+ * clears all sources, so the file is never overwritten with partial data. A
+ * missing file means no sources. Loaded URL sources are scheduled for refresh
+ * 10 seconds later.
+ */
 static void load(void)
 {
 	if (loaded)
@@ -242,11 +331,11 @@ static void load(void)
 		break;                                                         \
 	}
 		L("id", id)
-		L("type", type) L("name", name) L("url", url) L(
-			"filename", filename) L("base_url", base)
-			L("effective_url", effective) L("etag", etag) L(
-				"last_modified", modified) L("content_hash",
-							     hash)
+		L("type", type)
+		L("name", name) L("url", url) L("filename", filename) L(
+			"base_url", base) L("effective_url", effective)
+			L("etag", etag) L("last_modified",
+					  modified) L("content_hash", hash)
 #undef L
 				if (strlen(s->id) != 36 ||
 				    strncmp(s->id, "xml-", 4) ||
@@ -306,6 +395,18 @@ done:
 	}
 }
 
+/**
+ * @brief Determines the device model and firmware version used for
+ * compatibility.
+ *
+ * The model comes from the build target (baby, fab4 or rg35xxh); the firmware
+ * version is /etc/squeezeos.version with " r" turned into "." (for example
+ * "7.7.3.16676"), or "0" when unavailable. Test builds may override both
+ * through SB_XML_TEST_TARGET and SB_XML_TEST_FIRMWARE.
+ *
+ * @param target Receives the model name.
+ * @param firmware Receives the firmware version.
+ */
 static void device(char target[16], char firmware[64])
 {
 	strcpy(target, "baby");
@@ -336,6 +437,15 @@ static void device(char target[16], char firmware[64])
 #endif
 }
 
+/**
+ * @brief Checks whether two entries are the same applet for the same device
+ * family.
+ *
+ * @param a First entry.
+ * @param b Second entry.
+ * @return 1 when the names match and both targets are compatible with at least
+ *         one common model (baby, fab4 or rg35xxh), otherwise 0.
+ */
 static int same_identity(const RepoApplet *a, const RepoApplet *b)
 {
 	return !strcmp(a->name, b->name) &&
@@ -347,6 +457,21 @@ static int same_identity(const RepoApplet *a, const RepoApplet *b)
 		 sb_applet_compatible(b->target, "rg35xxh", "", "", "")));
 }
 
+/**
+ * @brief Writes the unified applets array that sbbase serves to the installer.
+ *
+ * Lists the base catalog entries labelled as manual ZIP or GitHub/local
+ * catalog, then every XML source entry with its repository ID, source label and
+ * a local /applets/remote/<sha>.zip URL. An XML entry is blocked when the base
+ * catalog has the same applet, and marked as a conflict when another entry has
+ * the same version but a different SHA-1.
+ *
+ * @param base Base catalog entries.
+ * @param count Number of base entries.
+ * @param f Output stream.
+ * @param bytes Receives the number of bytes written.
+ * @return 0 on success, -1 when the array exceeds VIEW_LIMIT bytes.
+ */
 static int build_view(RepoApplet *base, int count, FILE *f, size_t *bytes)
 {
 	long start = ftell(f);
@@ -423,9 +548,21 @@ static int build_view(RepoApplet *base, int count, FILE *f, size_t *bytes)
 	return *bytes > VIEW_LIMIT ? -1 : 0;
 }
 
-/* One authoritative file: source settings, uploaded XML, cache and its
- * projection commit together. config.json itself is never rewritten by XML
- * management. */
+/**
+ * @brief Writes applet-sources.json atomically with sources, cached XML and the
+ * unified view.
+ *
+ * The single file holds source settings, uploaded XML, the cache and its
+ * projection so they always change together; config.json is never rewritten
+ * here. Refuses when the stored file was corrupt or quotas are exceeded,
+ * requires a 1 MiB storage reserve and records the config.json stamp so later
+ * catalog edits can be detected. Runs under the catalog lock.
+ *
+ * @param error Buffer that receives the failure reason; must hold "" on entry
+ *              so the generic message can be applied.
+ * @param cap Size of error in bytes.
+ * @return 0 on success, -1 with error set on failure.
+ */
 static int commit(char *error, size_t cap)
 {
 	if (corrupt) {
@@ -576,6 +713,13 @@ done:
 	return result;
 }
 
+/**
+ * @brief Regenerates the unified view when config.json changed since the last
+ * commit.
+ *
+ * Does nothing when the stored sources are corrupt or when there are no sources
+ * and no previous snapshot. Errors are ignored and retried later.
+ */
 void repo_sources_reconcile(void)
 {
 	load();
@@ -593,6 +737,17 @@ void repo_sources_reconcile(void)
 		(void)commit(error, sizeof error);
 }
 
+/**
+ * @brief Writes the unified catalog for the management UI as JSON.
+ *
+ * Uses the applets array from applet-sources.json together with the current
+ * upload limit, falling back to repo_list_json() when the snapshot is missing
+ * or corrupt.
+ *
+ * @param out Buffer that receives the NUL-terminated JSON.
+ * @param cap Size of out in bytes.
+ * @return 0 on success, -1 when the snapshot is too large or out is too small.
+ */
 int repo_sources_list(char *out, size_t cap)
 {
 	load();
@@ -628,6 +783,12 @@ int repo_sources_list(char *out, size_t cap)
 	return length < 0 || (size_t)length >= cap ? -1 : 0;
 }
 
+/**
+ * @brief Deletes cached XML packages that no source entry references any more.
+ *
+ * Examines at most 128 directory entries named <sha1>.zip in
+ * <repo_root>/xml-packages and removes only regular files.
+ */
 static void prune(void)
 {
 	char directory[800];
@@ -659,6 +820,19 @@ static void prune(void)
 	closedir(d);
 }
 
+/**
+ * @brief Commits a source table change or rolls it back.
+ *
+ * On success frees the old entry and XML buffers that were replaced, signals
+ * sbbase and prunes unused cached packages. On failure restores the old slot
+ * and frees the new buffers.
+ *
+ * @param slot Source slot that already holds the new state.
+ * @param old Copy of the slot before the change.
+ * @param error Buffer that receives the failure reason; must hold "".
+ * @param n Size of error in bytes.
+ * @return 0 on success, -1 on failure.
+ */
 static int persist_change(Source *slot, Source old, char *error, size_t n)
 {
 	if (commit(error, n)) {
@@ -679,6 +853,12 @@ static int persist_change(Source *slot, Source old, char *error, size_t n)
 	return 0;
 }
 
+/**
+ * @brief Checks whether a URI belongs to the repository sources API.
+ *
+ * @param uri Request URI.
+ * @return 1 for /api/applets/repositories and paths below it, otherwise 0.
+ */
 int repo_sources_is_api(struct mg_str uri)
 {
 	const char *prefix = "/api/applets/repositories";
@@ -687,12 +867,31 @@ int repo_sources_is_api(struct mg_str uri)
 	       (uri.len == strlen(prefix) || uri.buf[strlen(prefix)] == '/');
 }
 
+/**
+ * @brief Copies a string member of the JSON request body, refusing truncation.
+ *
+ * @param m Request with a JSON body.
+ * @param key Member name.
+ * @param out Buffer that receives the value.
+ * @param n Size of out in bytes.
+ * @return 0 on success or when missing, -1 when the value does not fit.
+ */
 static int
 body_string(struct mg_http_message *m, const char *key, char *out, size_t n)
 {
 	return copy_string(m->body, key, out, n);
 }
 
+/**
+ * @brief Copies a query string variable, treating a missing variable as empty.
+ *
+ * @param m Request whose query is read.
+ * @param key Variable name.
+ * @param out Buffer that receives the decoded value; "" when missing.
+ * @param n Size of out in bytes.
+ * @return 0 on success or when missing, -1 when the value is too long or cannot
+ *         be decoded.
+ */
 static int
 variable(struct mg_http_message *m, const char *key, char *out, size_t n)
 {
@@ -704,12 +903,26 @@ variable(struct mg_http_message *m, const char *key, char *out, size_t n)
 	return 0;
 }
 
+/**
+ * @brief Reports whether a source is queued for refresh or currently being
+ * fetched.
+ *
+ * @param i Source slot index.
+ * @return Nonzero when busy, otherwise 0.
+ */
 static int busy(int i)
 {
 	return sources[i].queued ||
 	       (active_source() && !job.package && job.source == i);
 }
 
+/**
+ * @brief Checks that an uploaded XML file name is a plain, short file name.
+ *
+ * @param s File name.
+ * @return 1 when it is 1-128 characters without separators or "..", otherwise
+ *         0.
+ */
 static int filename_ok(char *s)
 {
 	if (!*s)
@@ -720,6 +933,15 @@ static int filename_ok(char *s)
 	return 1;
 }
 
+/**
+ * @brief Sends the configured repository sources and their status as JSON.
+ *
+ * For each source reports metadata, entry counts, the number compatible with
+ * this device, refresh times, the last error and a status text such as
+ * "Checking", "Available" or "Update failed - using cached catalog".
+ *
+ * @param c Connection that receives the reply.
+ */
 static void source_list(struct mg_connection *c)
 {
 	char *data = NULL;
@@ -788,6 +1010,11 @@ static void source_list(struct mg_connection *c)
 	free(data);
 }
 
+/**
+ * @brief Marks a source for refresh on the next tick and clears its last error.
+ *
+ * @param i Source slot index.
+ */
 static void queue(int i)
 {
 	sources[i].queued = 1;
@@ -795,6 +1022,20 @@ static void queue(int i)
 	sources[i].error[0] = 0;
 }
 
+/**
+ * @brief Handles an authenticated /api/applets/repositories request.
+ *
+ * GET lists sources. POST creates a URL source (queued for refresh) or, on
+ * /upload, an uploaded XML source parsed immediately; PUT updates a source's
+ * name or URL or replaces uploaded XML (a changed URL is only adopted after a
+ * successful fetch); POST .../refresh queues a URL source; DELETE removes a
+ * source. JSON bodies must be complete, without \u0000 and at most 4 KiB; XML
+ * uploads at most REPO_XML_LIMIT. Busy sources answer 409, and storage failures
+ * 507 with the change rolled back.
+ *
+ * @param c Connection that receives the reply.
+ * @param m Parsed HTTP request.
+ */
 void repo_sources_handle(struct mg_connection *c, struct mg_http_message *m)
 {
 	load();
@@ -1039,6 +1280,16 @@ void repo_sources_handle(struct mg_connection *c, struct mg_http_message *m)
 	ok(c, create ? 201 : 200, next.id);
 }
 
+/**
+ * @brief Copies a response header value when it is short printable ASCII.
+ *
+ * @param m Parsed HTTP message.
+ * @param key Header name.
+ * @param out Buffer that receives the value; "" when absent.
+ * @param cap Size of out in bytes.
+ * @return 0 on success or when absent, -1 when the value is too long or has
+ *         control or non-ASCII bytes.
+ */
 static int
 header_value(struct mg_http_message *m, const char *key, char *out, size_t cap)
 {
@@ -1057,6 +1308,12 @@ header_value(struct mg_http_message *m, const char *key, char *out, size_t cap)
 	return 0;
 }
 
+/**
+ * @brief Finds the browser connection that is waiting for the package download.
+ *
+ * @param mgr Mongoose manager to search.
+ * @return The open client connection, or NULL when it has gone.
+ */
 static struct mg_connection *waiting_client(struct mg_mgr *mgr)
 {
 	for (struct mg_connection *c = mgr->conns; c; c = c->next)
@@ -1065,6 +1322,12 @@ static struct mg_connection *waiting_client(struct mg_mgr *mgr)
 	return NULL;
 }
 
+/**
+ * @brief Ends the fetch job and releases its resources.
+ *
+ * Closes the proxy connection, frees the body buffer, closes and deletes the
+ * temporary package file and marks the job done.
+ */
 static void job_release(void)
 {
 	if (job.connection)
@@ -1083,6 +1346,15 @@ static void job_release(void)
 	}
 }
 
+/**
+ * @brief Records a fetch failure and ends the job.
+ *
+ * For package jobs replies 502 to the waiting client. For source refreshes
+ * stores the error, drops any pending URL change and schedules a retry after 1,
+ * 5, 15 or 60 minutes. Does nothing when the job is already done.
+ *
+ * @param why Failure message; copied.
+ */
 static void failed(const char *why)
 {
 	if (job.done)
@@ -1106,6 +1378,17 @@ static void failed(const char *why)
 	job_release();
 }
 
+/**
+ * @brief Serves a verified cached package to the client that requested it.
+ *
+ * Builds a synthetic GET or HEAD request carrying the client's original Range
+ * header (saved in the job), so range and HEAD handling still work after the
+ * asynchronous fetch.
+ *
+ * @param client Waiting client connection.
+ * @param p Path of the cached package file.
+ * @param head Nonzero when the client sent HEAD.
+ */
 static void served(struct mg_connection *client, const char *p, int head)
 {
 	struct mg_http_message m;
@@ -1122,6 +1405,17 @@ static void served(struct mg_connection *client, const char *p, int head)
 	mg_http_serve_file(client, &m, p, &options);
 }
 
+/**
+ * @brief Finishes a successful proxy response.
+ *
+ * After the health check it schedules the real request. A package must match
+ * the expected SHA-1, pass repo_validate_zip() and contain the applet name of a
+ * source entry with that SHA-1; it is then moved into the cache and served to
+ * the waiting client. For a source, a 304 or unchanged body only refreshes
+ * timestamps; a changed body is parsed with repo_xml_parse(), adopts any
+ * pending URL change and is committed. Fails when the settings became
+ * read-only.
+ */
 static void complete(void)
 {
 	if (job.health) {
@@ -1283,6 +1577,18 @@ static void complete(void)
 	job_release();
 }
 
+/**
+ * @brief Processes bytes received from the proxy for the current job.
+ *
+ * Parses the response headers once (at most 8 KiB): the health check must
+ * confirm the public-fetch and repository-fetch guards; redirects (up to three)
+ * are resolved safely and restart the job; other statuses than 200 (or 304 for
+ * sources) fail. Compressed or chunked responses are refused and Content-Length
+ * is bounded by the job limit. Body bytes are written to the package file (with
+ * SHA-1) or the XML buffer. Completes when the declared length has arrived.
+ *
+ * @param c Proxy connection whose receive buffer is consumed.
+ */
 static void consume(struct mg_connection *c)
 {
 	if (job.done)
@@ -1409,6 +1715,18 @@ static void consume(struct mg_connection *c)
 		complete();
 }
 
+/**
+ * @brief Mongoose event handler for the proxy connection of the fetch job.
+ *
+ * Sends the health check or the proxied GET (with If-None-Match or
+ * If-Modified-Since for an unchanged source URL) on connect, consumes data on
+ * read, fails on error, and on close completes a response without
+ * Content-Length or fails an incomplete one.
+ *
+ * @param c Proxy connection.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data Event payload; unused.
+ */
 static void network(struct mg_connection *c, int event, void *data)
 {
 	(void)data;
@@ -1472,6 +1790,16 @@ static void network(struct mg_connection *c, int event, void *data)
 	}
 }
 
+/**
+ * @brief Resets per-request state and connects the fetch job to the HTTPS
+ * proxy.
+ *
+ * Sets the body limit (4 KiB for the health check, the package maximum capped
+ * by free repository storage, or REPO_XML_LIMIT for XML). Test builds may
+ * override the proxy URL.
+ *
+ * @param mgr Mongoose manager that owns the connection.
+ */
 static void connect_job(struct mg_mgr *mgr)
 {
 	job.headers = job.done = 0;
@@ -1501,6 +1829,16 @@ static void connect_job(struct mg_mgr *mgr)
 		failed("Cannot connect to HTTPS proxy");
 }
 
+/**
+ * @brief Drives repository refreshes and package downloads; called each loop.
+ *
+ * Enforces the job deadline and read-only mode, drops package jobs whose client
+ * left, restarts jobs after a health check or redirect, reconciles the unified
+ * view with config.json once per second (signalling sbbase when it changed) and
+ * starts the next due or queued URL source refresh.
+ *
+ * @param mgr Mongoose manager used for outgoing connections.
+ */
 void repo_sources_tick(struct mg_mgr *mgr)
 {
 	load();
@@ -1560,6 +1898,19 @@ void repo_sources_tick(struct mg_mgr *mgr)
 		}
 }
 
+/**
+ * @brief Applies authentication and size limits before repository bodies are
+ * buffered.
+ *
+ * At MG_EV_HTTP_HDRS for the repository API it requires a paired session and a
+ * Content-Length of at most REPO_XML_LIMIT. At MG_EV_READ it rejects a
+ * repository request whose buffered data exceeds the limit plus 8 KiB.
+ *
+ * @param c Connection that raised the event.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data Event payload; a struct mg_http_message for MG_EV_HTTP_HDRS.
+ * @return 1 when an error reply was sent, 0 when processing may continue.
+ */
 int repo_sources_headers(struct mg_connection *c, int event, void *data)
 {
 	if (event == MG_EV_HTTP_HDRS) {
@@ -1610,6 +1961,22 @@ int repo_sources_headers(struct mg_connection *c, int event, void *data)
 	return 0;
 }
 
+/**
+ * @brief Serves /applets/remote/<sha1>.zip, fetching and caching the package
+ * first if needed.
+ *
+ * Non-loopback clients need a paired session. Only GET and HEAD are allowed.
+ * The SHA-1 must belong to a compatible XML entry that is not blocked by the
+ * base catalog or a conflicting version. A cached file is served directly;
+ * otherwise, within a 32 MiB, 96-file cache quota, it starts a package job
+ * (health check, download, verification) and the reply is sent when the job
+ * completes. Only one fetch job runs at a time.
+ *
+ * @param c Requesting connection.
+ * @param m Parsed HTTP request.
+ * @return 1 when the URI is under /applets/remote/ (served, started or answered
+ *         with an error), 0 otherwise.
+ */
 int repo_sources_download(struct mg_connection *c, struct mg_http_message *m)
 {
 	const char *prefix = "/applets/remote/";

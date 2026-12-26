@@ -1,3 +1,4 @@
+/* Test-only fault injection into a real firewall subprocess, never shipped. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -6,7 +7,18 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Test-only fault injection into a real firewall subprocess, never shipped. */
+/**
+ * @brief Wraps execv(3) to fail one selected iptables/ip6tables invocation.
+ *
+ * Reads the mode from the file named by SB_VPN_FAULT_FILE: "6append" fails
+ * the next ip6tables -A, "4insert" the next iptables -I. On a match the file
+ * is unlinked (so the fault fires once) and ENOMEM is returned. All other
+ * calls go to the real execv.
+ *
+ * @param path Program to execute.
+ * @param argv NULL-terminated argument vector; argv[1] is inspected.
+ * @return -1 with errno set on failure; does not return on success.
+ */
 int execv(const char *path, char *const argv[])
 {
 	const char *file = getenv("SB_VPN_FAULT_FILE");

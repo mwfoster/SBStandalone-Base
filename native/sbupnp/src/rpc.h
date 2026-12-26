@@ -1,3 +1,4 @@
+/* sbupnp ContentDirectory SOAP client used by the control-point worker. */
 #ifndef SBUPNP_RPC_H
 #define SBUPNP_RPC_H
 #include "core.h"

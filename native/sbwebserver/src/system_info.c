@@ -26,9 +26,14 @@ typedef struct {
 } Writer;
 
 /**
- * @brief Handle add.
- * @param w Object referenced by w.
- * @param fmt Input text for fmt.
+ * @brief Appends printf-style formatted text to the writer's buffer.
+ *
+ * Output that does not fit is truncated and the writer is left with one byte
+ * (the NUL) remaining, so later calls become no-ops. Truncation is silent and
+ * leaves the JSON incomplete.
+ *
+ * @param w Writer whose position and remaining space are advanced.
+ * @param fmt printf format string followed by its arguments.
  */
 static void add(Writer *w, const char *fmt, ...)
 {
@@ -51,9 +56,13 @@ static void add(Writer *w, const char *fmt, ...)
 }
 
 /**
- * @brief Handle esc.
- * @param w Object referenced by w.
- * @param s Input text for s.
+ * @brief Appends a string as a quoted JSON string value.
+ *
+ * Quotes and backslashes are backslash-escaped; control characters below 0x20
+ * are dropped and other bytes are copied unchanged.
+ *
+ * @param w Writer to append to.
+ * @param s NUL-terminated string to encode; NULL yields "".
  */
 static void esc(Writer *w, const char *s)
 {
@@ -69,10 +78,12 @@ static void esc(Writer *w, const char *s)
 }
 
 /**
- * @brief Handle first.
- * @param path Filesystem path to process.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Reads the first line of a file with the line ending removed.
+ *
+ * @param path File to read.
+ * @param out Buffer that receives the line, or "Unknown" when the file cannot
+ *            be opened or is empty.
+ * @param n Size of out in bytes; longer lines are truncated.
  */
 static void first(const char *path, char *out, size_t n)
 {
@@ -88,11 +99,16 @@ static void first(const char *path, char *out, size_t n)
 }
 
 /**
- * @brief Handle value.
- * @param path Filesystem path to process.
- * @param key Input text for key.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Looks up a "key: value" line in a text file such as /proc/cpuinfo.
+ *
+ * Whitespace around the key and before the value is ignored; the first
+ * matching line wins.
+ *
+ * @param path File to scan.
+ * @param key Exact key name to match (case-sensitive).
+ * @param out Buffer that receives the value, or "" when the file cannot be
+ *            opened or the key is not found.
+ * @param n Size of out in bytes; longer values are truncated.
  */
 static void value(const char *path, const char *key, char *out, size_t n)
 {
@@ -121,9 +137,11 @@ static void value(const char *path, const char *key, char *out, size_t n)
 }
 
 /**
- * @brief Handle mem kb.
- * @param key Input text for key.
- * @return Value produced by the operation.
+ * @brief Returns one counter from /proc/meminfo.
+ *
+ * @param key Counter name without the trailing colon, e.g. "MemTotal".
+ * @return Counter value in KiB, or 0 when the file is unreadable or the key is
+ *         absent.
  */
 static long mem_kb(const char *key)
 {
@@ -144,9 +162,14 @@ static long mem_kb(const char *key)
 }
 
 /**
- * @brief Handle disk.
- * @param w Object referenced by w.
- * @param path Filesystem path to process.
+ * @brief Appends a JSON object with capacity and usage for a filesystem.
+ *
+ * Free space is f_bavail, i.e. the space available to unprivileged users, and
+ * used is total minus that value.
+ *
+ * @param w Writer to append to.
+ * @param path Mount point or any path on the filesystem; also emitted as the
+ *             "path" member.
  */
 static void disk(Writer *w, const char *path)
 {
@@ -169,9 +192,11 @@ static void disk(Writer *w, const char *path)
 }
 
 /**
- * @brief Handle mounted.
- * @param path Filesystem path to process.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tests whether a path is listed as a mount point in /proc/mounts.
+ *
+ * @param path Exact mount point to look for.
+ * @return 1 when path is a mount point, 0 when it is not or /proc/mounts
+ *         cannot be read.
  */
 static int mounted(const char *path)
 {
@@ -190,9 +215,14 @@ static int mounted(const char *path)
 }
 
 /**
- * @brief Handle gateway.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Finds the IPv4 default gateway in /proc/net/route.
+ *
+ * The first route with destination 0.0.0.0 is used; its little-endian
+ * hexadecimal gateway field is formatted as a dotted quad.
+ *
+ * @param out Buffer that receives the gateway address, or "" when none is
+ *            found or the route table cannot be read.
+ * @param n Size of out in bytes.
  */
 static void gateway(char *out, size_t n)
 {
@@ -221,9 +251,11 @@ static void gateway(char *out, size_t n)
 }
 
 /**
- * @brief Handle dns.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Returns the first nameserver listed in /etc/resolv.conf.
+ *
+ * @param out Buffer that receives the resolver address, or "" when none is
+ *            found or the file cannot be read.
+ * @param n Size of out in bytes.
  */
 static void dns(char *out, size_t n)
 {
@@ -241,9 +273,11 @@ static void dns(char *out, size_t n)
 }
 
 /**
- * @brief Handle proc running.
- * @param needle Input text for needle.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tests whether any process's comm name contains a substring.
+ *
+ * @param needle Substring searched for in each /proc/<pid>/comm.
+ * @return 1 when a matching process exists, 0 otherwise or when /proc cannot
+ *         be opened.
  */
 static int proc_running(const char *needle)
 {
@@ -267,9 +301,15 @@ static int proc_running(const char *needle)
 }
 
 /**
- * @brief Handle system json.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Writes the overview JSON document for the management UI.
+ *
+ * Gathers device, kernel, CPU, memory, storage, network interface, service
+ * and software information from procfs, sysfs, /etc and libc calls. Used by
+ * http_server.c for /system-information and /overview-information. Output
+ * that exceeds the buffer is truncated silently and is then invalid JSON.
+ *
+ * @param out Buffer that receives the NUL-terminated JSON text.
+ * @param n Size of out in bytes; must be at least 1.
  */
 void system_json(char *out, size_t n)
 {

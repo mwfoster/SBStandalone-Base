@@ -1,3 +1,6 @@
+/*
+ * Checksummed two-slot library snapshots on removable media.
+ */
 #ifndef SB_MUSIC_SNAPSHOT_H
 #define SB_MUSIC_SNAPSHOT_H
 #include "music_storage.h"

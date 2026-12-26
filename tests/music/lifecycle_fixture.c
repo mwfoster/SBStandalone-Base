@@ -1,3 +1,4 @@
+/* Host-only fake daemon and tinysc worker for lifecycle tests. */
 #define _GNU_SOURCE
 #include "../../native/sblifecycle/tinysc.h"
 #include <stdio.h>
@@ -8,6 +9,20 @@
 #include <poll.h>
 #include <sys/wait.h>
 
+/**
+ * @brief Runs a tinysc worker or acts as a fake daemon that never exits.
+ *
+ * "worker" starts sb_ts_start() with options from the SB_TS_TEST_*
+ * environment and prints its JSON state each poll; stdin 'o' marks it
+ * operational and 'q' or EOF stops it. "child PATH" forks and execs PATH
+ * with argument "unrelated", printing the child PID. "ignore" ignores
+ * SIGTERM. All modes except "worker" then sleep until killed.
+ *
+ * @param argc Argument count.
+ * @param argv argv[1] selects the mode; argv[2] is the program for "child".
+ * @return 0 when the worker stops; 77 when the worker cannot start or fork
+ *         fails. Other modes never return.
+ */
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "worker")) {

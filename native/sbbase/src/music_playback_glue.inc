@@ -1,6 +1,24 @@
-/* Shared production control glue; no fixture admission/proof routes. */
+/* Native Music playback glue for main.c: SlimProto frame output, the main-loop
+ * service hook and Comet playback/playlist command routing. Shared production
+ * control glue; no fixture admission/proof routes. */
 #include <inttypes.h>
 
+/**
+ * @brief sb_music_send callback that writes a SlimProto frame to the player.
+ *
+ * Finds the SlimProto client on the stream's connection and enqueues the
+ * frame on its output queue scoped to the stream's connection, owner
+ * generation and epoch (re-scoping an empty queue when the stream changed).
+ * With the music runtime, strm-s alone starts a new stream and is refused
+ * unless music_safety_allowed(); teardown commands remain available.
+ *
+ * @param unused Callback context; unused.
+ * @param frame Complete SlimProto frame.
+ * @param length Length of frame in bytes.
+ * @param stream Stream identity the frame belongs to.
+ * @return 1 when queued; 0 when refused, no matching client exists or the
+ *         output could not be scoped or queued (the client is then closed).
+ */
 static int playback_send(void *unused,
 			 const unsigned char *frame,
 			 size_t length,
@@ -46,6 +64,18 @@ static int playback_send(void *unused,
 	return 0;
 }
 
+/**
+ * @brief Services native Music playback from the main loop.
+ *
+ * Suspends the owner while an alarm is active or the player is powered off,
+ * cancelling and stopping Music on entry. Ticks the controller, updates which
+ * codecs browse may offer for playback (idle-only mode requires idle
+ * admission and safety), propagates the queue context to browse, republishes
+ * player status when metadata, playback or queue revisions change, and closes
+ * SlimProto clients whose pending output belongs to an old owner generation.
+ * The controller reuses the attached SlimProto connection: NEED_CONNECTION is
+ * a preparation phase, not permission to disconnect the player.
+ */
 static void playback_service(void)
 {
 	if (!local_music)
@@ -107,6 +137,14 @@ static void playback_service(void)
 	}
 }
 
+/**
+ * @brief Parses an unsigned decimal string with an upper bound.
+ *
+ * @param s Digit string, or NULL.
+ * @param limit Largest accepted value.
+ * @param value Receives the value on success.
+ * @return 1 on success, 0 when s is NULL, empty, non-numeric or above limit.
+ */
 static int playback_number(const char *s, uint64_t limit, uint64_t *value)
 {
 	if (!s || !*s)
@@ -122,6 +160,18 @@ static int playback_number(const char *s, uint64_t limit, uint64_t *value)
 	return 1;
 }
 
+/**
+ * @brief Builds the Jive context menu for one playlist entry.
+ *
+ * Offers Play, Remove, Move up (not for the first entry), Move down (not for
+ * the last) and Clear playlist, each carrying the queue context and revision.
+ *
+ * @param out Buffer for the JSON.
+ * @param cap Size of out in bytes.
+ * @param q Queue status snapshot.
+ * @param index Zero-based queue index of the entry.
+ * @return 1 on success, 0 when out is too small (contents then incomplete).
+ */
 static int playlist_context_menu(char *out,
 				 size_t cap,
 				 const sb_queue_status *q,
@@ -182,6 +232,24 @@ static int playlist_context_menu(char *out,
 	return snprintf(out + used, cap - used, "]}") == 2;
 }
 
+/**
+ * @brief Routes a Comet command to native Music playback when Music owns it.
+ *
+ * Handles playlistcontrol load/add/insert, status (and the playlist menu),
+ * playlist itemmenu/clear/delete/move/index, pause, stop and play. Commands
+ * are claimed when Music owns the decoder, the playlist provider is Music, a
+ * Music operation is pending (stop/pause), or play resumes an idle queue. A
+ * quarantined Music context fails closed rather than enqueueing an external
+ * application command. Context, revision and entry-ID tags are checked
+ * against the queue and stale requests are answered with errors.
+ *
+ * @param connection Requesting client; unused.
+ * @param h Request state holding the parsed command and envelope; a reply is
+ *          appended to it.
+ * @return 0 when the command is not for native Music (legacy dispatch
+ *         continues), 1 when a playlistcontrol operation was started and the
+ *         reply is deferred until it completes, 2 when a reply was appended.
+ */
 static int playback_command(client *connection, struct music_http *h)
 {
 	const sb_lms_command *cmd = &h->command;

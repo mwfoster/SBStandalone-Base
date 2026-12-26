@@ -4,6 +4,16 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/**
+ * @brief Verifies mg_path_is_sane() never reads past an unterminated mg_str.
+ *
+ * Each path case is copied so it ends exactly at a PROT_NONE guard page; any
+ * read beyond the string length faults. Also checks the expected verdicts
+ * ("." components accepted, ".." rejected) and that NULL or zero-length
+ * strings are rejected.
+ *
+ * @return 0 when every assertion holds; aborts or faults otherwise.
+ */
 int main(void)
 {
 	long page = sysconf(_SC_PAGESIZE);

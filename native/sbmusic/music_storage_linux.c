@@ -1,3 +1,7 @@
+/* Linux storage helpers for sbmusic: strict /proc mount parsing, descriptor-
+ * based validation of removable-media roots, persistent identity evidence
+ * from udev/sysfs, and the single-flight Fab4 discovery worker thread.
+ */
 #define _GNU_SOURCE
 #include "music_storage.h"
 #include <stdio.h>
@@ -13,6 +17,18 @@
 #include <ctype.h>
 #include "../common/descriptor_walk.h"
 
+/**
+ * @brief Decodes the octal escapes used in /proc mount tables.
+ *
+ * Only \040 (space), \011 (tab), \012 (newline) and \134 (backslash) are
+ * accepted; any other escape is rejected.
+ *
+ * @param in NUL-terminated escaped field.
+ * @param out Receives the decoded, NUL-terminated string.
+ * @param cap Size of out in bytes, including the terminator.
+ * @return 1 on success, 0 on an unknown or truncated escape or when the
+ *         result does not fit in out.
+ */
 static int decode(const char *in, char *out, size_t cap)
 {
 	size_t n = 0;
@@ -41,6 +57,13 @@ static int decode(const char *in, char *out, size_t cap)
 	return 1;
 }
 
+/**
+ * @brief Tests whether a comma-separated mount option list contains a key.
+ *
+ * @param options NUL-terminated option list such as "rw,noatime".
+ * @param key Exact option to look for.
+ * @return 1 when key appears as a whole option, 0 otherwise.
+ */
 static int option(const char *options, const char *key)
 {
 	size_t n = strlen(key);
@@ -56,6 +79,26 @@ static int option(const char *options, const char *key)
 	return 0;
 }
 
+/**
+ * @brief Parses a /proc/self/mountinfo or /proc/mounts table.
+ *
+ * Every line must end with a newline and be shorter than 8192 bytes. For
+ * mountinfo, the mount ID must be nonzero and the device number well formed;
+ * fields after the "-" separator may contain extra tokens (some drivers, such
+ * as WSL 9p, emit spaces in super options). The read-only flag comes from the
+ * mount options or, for mountinfo, the first super option token. mountinfo
+ * data is an authorization source; mounts-only data is discovery-only.
+ *
+ * @param input Table contents; must not contain NUL bytes.
+ * @param bytes Length of input; at most 1 MiB.
+ * @param info Nonzero for mountinfo format, 0 for /proc/mounts format.
+ * @param out Cleared and filled with the parsed rows; partially filled on
+ *            error.
+ * @return SB_STORAGE_OK on success; SB_STORAGE_INVALID for NULL or oversized
+ *         input, an unterminated or overlong line, malformed fields or a
+ *         relative path/root; SB_STORAGE_LIMIT for too many fields or rows or
+ *         a decoded field that does not fit.
+ */
 sb_storage_status sb_storage_parse(const char *input,
 				   size_t bytes,
 				   int info,
@@ -138,6 +181,19 @@ sb_storage_status sb_storage_parse(const char *input,
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Reads and parses the current process mount table.
+ *
+ * Prefers /proc/self/mountinfo and falls back to /proc/mounts (without mount
+ * IDs) on kernels that lack it. Matches the sb_storage_mount_reader type.
+ *
+ * @param unused Reader context; ignored.
+ * @param out Receives the parsed mount table.
+ * @return SB_STORAGE_OK on success; SB_STORAGE_IO when neither file can be
+ *         opened or reading fails; SB_STORAGE_LIMIT when the buffer cannot be
+ *         allocated; otherwise the sb_storage_parse() result (a table over
+ *         1 MiB is rejected as SB_STORAGE_INVALID).
+ */
 sb_storage_status sb_storage_read_mounts(void *unused, sb_storage_mounts *out)
 {
 	(void)unused;
@@ -163,6 +219,17 @@ sb_storage_status sb_storage_read_mounts(void *unused, sb_storage_mounts *out)
 	return rc;
 }
 
+/**
+ * @brief Tests whether a path is in strict canonical form.
+ *
+ * Rejects empty components, trailing slashes, "." and "..", control
+ * characters, DEL and backslashes. "/" is canonical only as an absolute path.
+ *
+ * @param path Path to check; may be NULL.
+ * @param absolute Nonzero to require a leading '/', 0 to forbid one.
+ * @return 1 when the path is canonical and shorter than SB_STORAGE_PATH,
+ *         0 otherwise.
+ */
 static int canonical(const char *path, int absolute)
 {
 	if (!path || !path[0] || strlen(path) >= SB_STORAGE_PATH ||
@@ -190,13 +257,34 @@ static int canonical(const char *path, int absolute)
 	return 1;
 }
 
+/**
+ * @brief Tests whether a path lies strictly below a parent directory.
+ *
+ * @param parent Canonical absolute parent path.
+ * @param path Path to test.
+ * @return Nonzero when path starts with parent followed by '/' and at least
+ *         one more character, 0 otherwise.
+ */
 static int beneath(const char *parent, const char *path)
 {
 	size_t n = strlen(parent);
 	return !strncmp(parent, path, n) && path[n] == '/' && path[n + 1];
 }
 
-/* openat/fstatat arrived before 2.6.26. No openat2/statx/O_PATH dependency. */
+/**
+ * @brief Opens a relative path component by component from a descriptor.
+ *
+ * Thin wrapper over sb_descriptor_walk(), which needs only openat/fstatat
+ * (available before Linux 2.6.26) and no openat2, statx or O_PATH.
+ *
+ * @param fd Starting directory descriptor; consumed on every path.
+ * @param relative Canonical relative path to open.
+ * @param directory Nonzero to require the final component to be a directory.
+ * @param expected Device every component must be on when enforce is set.
+ * @param enforce Nonzero to reject components on another device.
+ * @param noatime Nonzero to open components with O_NOATIME.
+ * @return New descriptor for the final component, or -1 on failure.
+ */
 static int walk(int fd,
 		const char *relative,
 		int directory,
@@ -208,6 +296,13 @@ static int walk(int fd,
 		fd, relative, directory, expected, enforce, noatime);
 }
 
+/**
+ * @brief Compares every field of two mount descriptions.
+ *
+ * @param a First mount; must not be NULL.
+ * @param b Second mount; must not be NULL.
+ * @return Nonzero when all fields are identical, 0 otherwise.
+ */
 static int same_mount(const sb_storage_mount *a, const sb_storage_mount *b)
 {
 	return a->mount_id == b->mount_id && a->major == b->major &&
@@ -216,6 +311,25 @@ static int same_mount(const sb_storage_mount *a, const sb_storage_mount *b)
 	       !strcmp(a->device, b->device) && !strcmp(a->fs, b->fs);
 }
 
+/**
+ * @brief Verifies against a fresh mount table that a root is still mounted.
+ *
+ * Requires exactly one mount at the root's mount path, identical to the
+ * recorded mount, and a reader that provides mount IDs. When relative is
+ * given, also rejects it if it reaches into a nested mount (including bind
+ * mounts on the same device).
+ *
+ * @param r Root whose mount description is checked.
+ * @param read Mount table reader to call.
+ * @param context Context passed to read.
+ * @param relative Path within the mount about to be used, or NULL.
+ * @return SB_STORAGE_OK when the mount is unchanged and relative is safe;
+ *         SB_STORAGE_LIMIT on allocation failure; SB_STORAGE_UNSUPPORTED
+ *         without mount IDs; SB_STORAGE_STALE when the mount changed;
+ *         SB_STORAGE_INVALID when relative crosses a nested mount;
+ *         SB_STORAGE_NOT_MOUNTED when not exactly one mount matches; or the
+ *         reader's error.
+ */
 static sb_storage_status present(const sb_storage_root *r,
 				 sb_storage_mount_reader read,
 				 void *context,
@@ -253,6 +367,12 @@ static sb_storage_status present(const sb_storage_root *r,
 	return rc;
 }
 
+/**
+ * @brief Tests whether a file system type is allowed for music roots.
+ *
+ * @param fs File system type name from the mount table.
+ * @return Nonzero for vfat, ext2, ext3, ntfs, fuseblk and tmpfs, 0 otherwise.
+ */
 static int supported(const char *fs)
 {
 	return !strcmp(fs, "vfat") || !strcmp(fs, "ext2") ||
@@ -260,6 +380,28 @@ static int supported(const char *fs)
 	       !strcmp(fs, "fuseblk") || !strcmp(fs, "tmpfs");
 }
 
+/**
+ * @brief Validates a mount as a music root and opens a descriptor for it.
+ *
+ * Blocking; never call on a protocol loop. The mount must be a canonical
+ * child of the approved parent with root "/", a supported file system and a
+ * /dev device (tmpfs excepted). The mount point is opened by a descriptor
+ * walk from "/", its device number checked, and the result rechecked with
+ * sb_storage_root_check(). tmpfs roots are accepted for host fixtures; the
+ * Fab4 adapter never reports them as USB/SD.
+ *
+ * @param parent Approved canonical absolute parent directory.
+ * @param mount Mount to validate, normally from a fresh mountinfo read.
+ * @param media Online media snapshot the root is bound to.
+ * @param read Mount table reader, or NULL for sb_storage_read_mounts().
+ * @param context Context passed to read.
+ * @param out Always initialized (fd -1); on success holds the open root,
+ *            which the caller closes with sb_storage_root_close().
+ * @return SB_STORAGE_OK on success; SB_STORAGE_INVALID for bad arguments or a
+ *         mount outside policy; SB_STORAGE_UNSUPPORTED for other file systems;
+ *         SB_STORAGE_IO when opening fails; SB_STORAGE_STALE when the device
+ *         or mount changed; or any error from present() or the root check.
+ */
 sb_storage_status sb_storage_validate(const char *parent,
 				      const sb_storage_mount *mount,
 				      const sb_music_media *media,
@@ -314,6 +456,22 @@ sb_storage_status sb_storage_validate(const char *parent,
 	return rc;
 }
 
+/**
+ * @brief Rechecks that an open root still refers to the same mounted medium.
+ *
+ * Confirms the media snapshot is current, the mount is unchanged in a fresh
+ * table, the device node still matches (real /proc reader, non-tmpfs; device
+ * numbers skipped for fuseblk), the descriptor is unchanged, and a fresh walk
+ * from "/" to the mount path and scope reaches the same inode.
+ *
+ * @param r Open root to check.
+ * @param current Media snapshot the caller considers current.
+ * @param read Mount table reader, or NULL for sb_storage_read_mounts().
+ * @param context Context passed to read.
+ * @return SB_STORAGE_OK when everything matches; SB_STORAGE_STALE for a
+ *         closed root, a non-current snapshot or a different device/inode;
+ *         SB_STORAGE_IO when a stat or walk fails; or the present() error.
+ */
 sb_storage_status sb_storage_root_check(const sb_storage_root *r,
 					const sb_music_media *current,
 					sb_storage_mount_reader read,
@@ -362,6 +520,26 @@ sb_storage_status sb_storage_root_check(const sb_storage_root *r,
 	return good ? SB_STORAGE_OK : SB_STORAGE_STALE;
 }
 
+/**
+ * @brief Opens a file or directory below a validated root.
+ *
+ * The root is checked before and after the open, the path may not cross a
+ * nested mount or another device, and O_NOATIME is inherited from the root
+ * descriptor.
+ *
+ * @param r Open, validated root.
+ * @param current Media snapshot the caller considers current.
+ * @param relative Canonical relative path below the root's scope.
+ * @param directory Nonzero to require a directory.
+ * @param read Mount table reader, or NULL for sb_storage_read_mounts().
+ * @param context Context passed to read.
+ * @param out Set to -1 first; on success receives a new descriptor that the
+ *            caller must close.
+ * @return SB_STORAGE_OK on success; SB_STORAGE_INVALID for a NULL out or a
+ *         non-canonical path; SB_STORAGE_LIMIT when the scoped path is too
+ *         long; SB_STORAGE_IO when dup or the walk fails; or any root check
+ *         or present() error.
+ */
 sb_storage_status sb_storage_open_relative(const sb_storage_root *r,
 					   const sb_music_media *current,
 					   const char *relative,
@@ -413,6 +591,13 @@ sb_storage_status sb_storage_open_relative(const sb_storage_root *r,
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Closes a root's descriptor and marks it closed.
+ *
+ * Safe to call more than once and with NULL.
+ *
+ * @param r Root to close; may be NULL.
+ */
 void sb_storage_root_close(sb_storage_root *r)
 {
 	if (r && r->fd >= 0) {
@@ -421,6 +606,23 @@ void sb_storage_root_close(sb_storage_root *r)
 	}
 }
 
+/**
+ * @brief Opens a subdirectory of a root as a new, narrower root.
+ *
+ * The child shares the parent's media and mount but has its own descriptor,
+ * device/inode and extended relative scope.
+ *
+ * @param r Open parent root.
+ * @param media Media snapshot the caller considers current.
+ * @param relative Canonical relative directory below r's scope.
+ * @param read Mount table reader, or NULL for sb_storage_read_mounts().
+ * @param context Context passed to read.
+ * @param out Receives the child root (fd -1 on failure); must differ from r.
+ *            The caller closes it with sb_storage_root_close().
+ * @return SB_STORAGE_OK on success; SB_STORAGE_INVALID for a NULL or aliased
+ *         out; SB_STORAGE_LIMIT when the scope is too long; SB_STORAGE_IO
+ *         when fstat fails; or any open or root check error.
+ */
 sb_storage_status sb_storage_root_child(const sb_storage_root *r,
 					const sb_music_media *media,
 					const char *relative,
@@ -461,9 +663,21 @@ sb_storage_status sb_storage_root_child(const sb_storage_root *r,
 	return status;
 }
 
-/* Old firmware persistent-storage rules supply both directories. Never use
- * volume labels or a by-path location as persistent evidence. Ambiguous aliases
- * fail closed. Missing serial/UUID deliberately gives a session identity. */
+/**
+ * @brief Finds the single alias of a block device in a udev link directory.
+ *
+ * Used with /dev/disk/by-uuid and /dev/disk/by-id, which old firmware
+ * persistent-storage rules provide. Volume labels and by-path locations are
+ * never used as persistent evidence. Multiple aliases, more than 512 entries
+ * or a name that does not fit fail closed; a missing serial or UUID
+ * deliberately yields only a session identity.
+ *
+ * @param dir Directory of symlinks to scan.
+ * @param device stat of the block device to match by st_rdev.
+ * @param out Receives the alias name, or an empty string when not found.
+ * @param cap Size of out in bytes.
+ * @return 1 when exactly one alias matched, 0 otherwise.
+ */
 static int
 link_identity(const char *dir, const struct stat *device, char *out, size_t cap)
 {
@@ -501,6 +715,17 @@ link_identity(const char *dir, const struct stat *device, char *out, size_t cap)
 	return found == 1;
 }
 
+/**
+ * @brief Reads a single-line sysfs attribute.
+ *
+ * @param base Sysfs directory.
+ * @param name Attribute file name within base.
+ * @param out Receives the value up to the first CR or LF, NUL-terminated.
+ * @param cap Size of out in bytes.
+ * @return Nonzero when a non-empty value shorter than cap was read, 0 when the
+ *         path is too long, the file cannot be read or the value is empty or
+ *         too long.
+ */
 static int
 sys_attribute(const char *base, const char *name, char *out, size_t cap)
 {
@@ -520,9 +745,22 @@ sys_attribute(const char *base, const char *name, char *out, size_t cap)
 	return out[0] != 0;
 }
 
-/* Original Fab4 udev creates by-uuid but may omit by-id. Recover only actual
- * USB serial + vendor/product + partition evidence from the trusted sysfs tree;
- * never substitute a port path, volume label or sdX allocation as identity. */
+/**
+ * @brief Builds hardware+partition evidence for a USB partition from sysfs.
+ *
+ * Fallback for original Fab4 udev, which creates by-uuid links but may omit
+ * by-id. Finds the partition under /sys/block by device number (deriving the
+ * partition number from the name when 2.6.26 omits the attribute), then walks
+ * up the device path for a USB serial, idVendor and idProduct. Never
+ * substitutes a port path, volume label or sdX allocation as identity.
+ * Rejects a serial of "0" or one with characters other than alphanumerics,
+ * '-' and '_'.
+ *
+ * @param m Mount whose device node and numbers identify the partition.
+ * @param out Receives "usb:VID:PID:SERIAL:partition:N" on success.
+ * @param cap Size of out in bytes.
+ * @return 1 when valid evidence was written, 0 otherwise.
+ */
 static int
 usb_partition_identity(const sb_storage_mount *m, char *out, size_t cap)
 {
@@ -632,6 +870,20 @@ usb_partition_identity(const sb_storage_mount *m, char *out, size_t cap)
 	return found;
 }
 
+/**
+ * @brief Collects persistent identity evidence for a mounted block device.
+ *
+ * Blocking. The UUID comes from /dev/disk/by-uuid; hardware+partition from
+ * /dev/disk/by-id, or from sysfs USB attributes when by-id is missing. Missing
+ * evidence leaves the field empty, which yields a session-only identity.
+ *
+ * @param m Mount to identify; device must be under /dev/.
+ * @param out Cleared, then filled with whatever evidence was found.
+ * @return SB_STORAGE_OK when the device was examined (even with no evidence);
+ *         SB_STORAGE_INVALID for NULL arguments; SB_STORAGE_IO when the device
+ *         is not a /dev block device; SB_STORAGE_STALE when its device number
+ *         differs from the mount (not checked for fuseblk).
+ */
 sb_storage_status sb_storage_identity_linux(const sb_storage_mount *m,
 					    sb_storage_evidence *out)
 {
@@ -668,6 +920,19 @@ struct sb_storage_worker {
 	uint64_t last;
 };
 
+/**
+ * @brief Discovery worker thread main loop.
+ *
+ * Waits for a submitted request, reads the mount table, keeps only canonical
+ * /dev mounts below the approved parent, validates each and (with the real
+ * reader) collects identity evidence. Root authorization for file use stays
+ * a separate operation. Publishes the result under the lock and writes one
+ * byte to the notification pipe. On stop, sets exited and writes a final
+ * wakeup byte.
+ *
+ * @param context The owning sb_storage_worker.
+ * @return Always NULL.
+ */
 static void *worker(void *context)
 {
 	sb_storage_worker *w = context;
@@ -739,6 +1004,18 @@ static void *worker(void *context)
 	return NULL;
 }
 
+/**
+ * @brief Creates the discovery worker and starts its thread.
+ *
+ * Allocates a nonblocking, close-on-exec notification pipe and a thread with
+ * a 256 KiB stack. No work happens until sb_storage_worker_submit().
+ *
+ * @param options Options to copy; enabled and fab4 must be set and
+ *                approved_parent canonical. A NULL reader selects
+ *                sb_storage_read_mounts().
+ * @return New worker owned by the caller, or NULL when disabled, on invalid
+ *         options or on any resource failure.
+ */
 sb_storage_worker *
 sb_storage_worker_start(const sb_storage_worker_options *options)
 {
@@ -795,11 +1072,30 @@ sb_storage_worker_start(const sb_storage_worker_options *options)
 	return w;
 }
 
+/**
+ * @brief Returns the descriptor that becomes readable when a result is ready.
+ *
+ * @param w Worker; may be NULL.
+ * @return Read end of the notification pipe (owned by the worker), or -1 when
+ *         w is NULL.
+ */
 int sb_storage_worker_fd(const sb_storage_worker *w)
 {
 	return w ? w->pipe[0] : -1;
 }
 
+/**
+ * @brief Queues a discovery request without blocking.
+ *
+ * Only one request may be outstanding, and its result must be received before
+ * the next submit.
+ *
+ * @param w Worker; may be NULL.
+ * @param id Request ID; must be nonzero and greater than the last one.
+ * @return SB_STORAGE_OK when queued; SB_STORAGE_DISABLED when w is NULL;
+ *         SB_STORAGE_BUSY when the lock is held or a request or result is
+ *         outstanding; SB_STORAGE_STALE after stop or for a non-increasing ID.
+ */
 sb_storage_status sb_storage_worker_submit(sb_storage_worker *w, uint64_t id)
 {
 	if (!w)
@@ -820,6 +1116,17 @@ sb_storage_status sb_storage_worker_submit(sb_storage_worker *w, uint64_t id)
 	return rc;
 }
 
+/**
+ * @brief Takes the completed discovery result without blocking.
+ *
+ * Consumes one byte from the notification pipe when a result is returned.
+ *
+ * @param w Worker; may be NULL.
+ * @param out Receives a copy of the result.
+ * @return SB_STORAGE_OK when a result was copied; SB_STORAGE_DISABLED when w
+ *         is NULL; SB_STORAGE_INVALID when out is NULL; SB_STORAGE_BUSY when
+ *         the lock is held or no result is ready.
+ */
 sb_storage_status sb_storage_worker_receive(sb_storage_worker *w,
 					    sb_storage_discovery *out)
 {
@@ -843,6 +1150,13 @@ sb_storage_status sb_storage_worker_receive(sb_storage_worker *w,
 	return rc;
 }
 
+/**
+ * @brief Asks the worker thread to exit without waiting for it.
+ *
+ * @param w Worker; may be NULL.
+ * @return SB_STORAGE_OK when the request was recorded; SB_STORAGE_DISABLED
+ *         when w is NULL; SB_STORAGE_BUSY when the lock is held (retry).
+ */
 sb_storage_status sb_storage_worker_stop(sb_storage_worker *w)
 {
 	if (!w)
@@ -855,6 +1169,16 @@ sb_storage_status sb_storage_worker_stop(sb_storage_worker *w)
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Joins an exited worker thread and frees all its resources.
+ *
+ * Closes both pipe descriptors. Call only after sb_storage_worker_stop(),
+ * once the thread has signalled exit.
+ *
+ * @param w Worker; may be NULL.
+ * @return SB_STORAGE_OK when freed; SB_STORAGE_DISABLED when w is NULL;
+ *         SB_STORAGE_BUSY when the lock is held or the thread has not exited.
+ */
 sb_storage_status sb_storage_worker_destroy(sb_storage_worker *w)
 {
 	if (!w)
@@ -874,8 +1198,18 @@ sb_storage_status sb_storage_worker_destroy(sb_storage_worker *w)
 	return SB_STORAGE_OK;
 }
 
-/* Explicit privileged read-only-content policy; fail closed if unsupported.
- * The flag follows dup/SCM_RIGHTS descriptors and every relative open. */
+/**
+ * @brief Enables O_NOATIME reads on a root descriptor.
+ *
+ * Explicit privileged read-only-content policy that fails closed when
+ * unsupported. The flag follows dup()/SCM_RIGHTS copies and is inherited by
+ * every relative open below the root; mounts are not changed.
+ *
+ * @param root Open root to modify.
+ * @return SB_STORAGE_OK when O_NOATIME is in effect; SB_STORAGE_INVALID for a
+ *         NULL or closed root; SB_STORAGE_IO when fcntl fails;
+ *         SB_STORAGE_UNSUPPORTED when the flag did not stick.
+ */
 sb_storage_status sb_storage_root_noatime(sb_storage_root *root)
 {
 	if (!root || root->fd < 0)

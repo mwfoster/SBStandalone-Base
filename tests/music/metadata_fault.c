@@ -1,3 +1,4 @@
+/* Host-only stand-in for sbmusic-metadata-helper; argv[0] selects a fault. */
 #define _GNU_SOURCE
 #include "music_metadata.h"
 #include <fcntl.h>
@@ -6,6 +7,21 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+/**
+ * @brief Emulates the metadata helper, optionally hanging or crashing.
+ *
+ * Core dumps are disabled first. If argv[0] contains "hang" the process
+ * sleeps forever; if it contains "crash" it raises SIGSEGV. Otherwise it
+ * runs sb_music_metadata() on fd 3 and writes the raw result struct to
+ * stdout. Unless argv[0] contains "after", it first appends "changed" to the
+ * file behind fd 3 (simulating a file modified during extraction); with
+ * "after" it skips that and sleeps forever once the result is written.
+ *
+ * @param argc Argument count; unused.
+ * @param argv argv[0] is matched for "hang", "crash" and "after".
+ * @return 0 after writing the result; 1 if raise() returns; 2 when fd 3
+ *         cannot be reopened or appended to; 3 when writing stdout fails.
+ */
 int main(int argc, char **argv)
 {
 	(void)argc;

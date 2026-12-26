@@ -1,8 +1,19 @@
+/* Host regression tests for the typed LMS JSON-RPC command parser. */
 #include "lms_command.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Wraps a request array in a JSON-RPC envelope and parses it.
+ *
+ * Produces {"data":{"request":["",ARGS]}} and passes it to
+ * sb_lms_command_parse(). Asserts that the envelope fits in 16 KiB.
+ *
+ * @param args JSON text placed after the empty player ID in the request.
+ * @param c Receives the parsed command.
+ * @return The parser result code.
+ */
 static sb_command_result parse(const char *args, sb_lms_command *c)
 {
 	char json[16384];
@@ -12,6 +23,20 @@ static sb_command_result parse(const char *args, sb_lms_command *c)
 	return sb_lms_command_parse(json, (size_t)n, c);
 }
 
+/**
+ * @brief Verifies command classification and strict JSON rejection.
+ *
+ * With one argument, parses it as a raw message and prints the error name.
+ * Otherwise checks known, unknown and unsupported commands, tag lookup,
+ * duplicate tags, malformed values (objects, booleans, leading zeros,
+ * missing and trailing commas), NUL and lone-surrogate escapes, valid
+ * surrogate pairs, duplicate JSON keys, embedded NUL bytes and the size
+ * limit.
+ *
+ * @param argc Argument count.
+ * @param argv argv[1], if present, is a raw JSON message to classify.
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(int argc, char **argv)
 {
 	sb_lms_command c;

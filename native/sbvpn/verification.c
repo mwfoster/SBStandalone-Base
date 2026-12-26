@@ -7,6 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @brief Parses a plain-text public IPv4 address response.
+ *
+ * Leading and trailing whitespace is trimmed. The address must parse as
+ * dotted IPv4 and be publicly routable according to sb_public_ipv4().
+ *
+ * @param body Response body; need not be NUL-terminated; may be NULL.
+ * @param size Length of body in bytes; bodies over 64 bytes are rejected.
+ * @param out  Receives the NUL-terminated address; untouched on failure.
+ * @return 0 on success, -1 if the body is missing, too long, contains NUL,
+ *         is not IPv4 or is not a public address.
+ */
 int vpn_verify_ip(const char *body, size_t size, char out[16])
 {
 	if (!body || size > 64)
@@ -30,6 +42,19 @@ int vpn_verify_ip(const char *body, size_t size, char out[16])
 	return 0;
 }
 
+/**
+ * @brief Copies a top-level JSON string member into a bounded buffer.
+ *
+ * @param json     JSON object to read.
+ * @param key      Top-level member name (looked up as "$.key").
+ * @param out      Receives the string; set to "" when an optional member is
+ *                 missing or null; left unspecified on other failures.
+ * @param cap      Size of out in bytes, including the terminator.
+ * @param required Nonzero if a missing or null member is an error.
+ * @return 0 on success or for an absent optional member, -1 if a required
+ *         member is missing, the value is not a string, does not fit in cap
+ *         or contains control characters.
+ */
 static int
 text(struct mg_str json, const char *key, char *out, size_t cap, int required)
 {
@@ -54,6 +79,19 @@ text(struct mg_str json, const char *key, char *out, size_t cap, int required)
 	return invalid ? -1 : 0;
 }
 
+/**
+ * @brief Parses a JSON geolocation response and checks it matches an IP.
+ *
+ * Requires "success": true, an "ip" equal to expected and a two-letter
+ * uppercase "country_code". The "country", "region" and "city" members are
+ * optional but must be valid strings when present.
+ *
+ * @param body     JSON response body; need not be NUL-terminated.
+ * @param size     Length of body; must be 1..2048 bytes.
+ * @param expected Public IPv4 address the response must report.
+ * @param out      Receives the parsed location; untouched on failure.
+ * @return 0 on success, -1 on invalid JSON, mismatch or bad fields.
+ */
 int vpn_verify_location(const char *body,
 			size_t size,
 			const char *expected,

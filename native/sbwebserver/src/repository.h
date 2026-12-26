@@ -1,3 +1,7 @@
+/*
+ * Installable applet catalog (config.json) and local ZIP package
+ * management (repository.c), shared with catalog sync and XML sources.
+ */
 #ifndef SB_REPOSITORY_H
 #define SB_REPOSITORY_H
 #include <stddef.h>

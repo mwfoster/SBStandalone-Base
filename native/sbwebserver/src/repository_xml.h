@@ -1,3 +1,7 @@
+/*
+ * Bounded parser and URL checks for extensions XML applet repositories
+ * (repository_xml.c).
+ */
 #ifndef SB_REPOSITORY_XML_H
 #define SB_REPOSITORY_XML_H
 #include "repository.h"

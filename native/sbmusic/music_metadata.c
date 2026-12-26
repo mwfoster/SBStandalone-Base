@@ -1,3 +1,7 @@
+/* Bounded, descriptor-only metadata parser for FLAC, MP3 (ID3v2/ID3v1) and
+ * Ogg Vorbis files. Reads tags and stream parameters into an sb_ml_track
+ * without decoding audio or images; meant to run in the isolated helper.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include "music_metadata.h"
 #include "../common/metadata_text.h"
@@ -16,18 +20,36 @@ typedef struct {
 	sb_metadata_result *out;
 } reader;
 
+/**
+ * @brief Reads a big-endian 32-bit unsigned integer.
+ *
+ * @param p Four readable bytes.
+ * @return The decoded value.
+ */
 static uint32_t be(const unsigned char *p)
 {
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
 	       (uint32_t)p[2] << 8 | p[3];
 }
 
+/**
+ * @brief Reads a little-endian 32-bit unsigned integer.
+ *
+ * @param p Four readable bytes.
+ * @return The decoded value.
+ */
 static uint32_t le(const unsigned char *p)
 {
 	return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 |
 	       (uint32_t)p[1] << 8 | p[0];
 }
 
+/**
+ * @brief Decodes an ID3v2 synchsafe 28-bit integer.
+ *
+ * @param p Four readable bytes, each of which must have its top bit clear.
+ * @return The decoded value, or UINT32_MAX when any byte has bit 7 set.
+ */
 static uint32_t sync32(const unsigned char *p)
 {
 	return (p[0] | p[1] | p[2] | p[3]) & 128
@@ -36,6 +58,14 @@ static uint32_t sync32(const unsigned char *p)
 				 (uint32_t)p[2] << 7 | p[3];
 }
 
+/**
+ * @brief Records a parse failure in the result.
+ *
+ * @param r Reader whose result receives the status and message.
+ * @param s Failure status to store.
+ * @param message Human-readable reason, truncated to the error buffer.
+ * @return Always 0, so callers can write "return fail(...)".
+ */
 static int fail(reader *r, sb_meta_status s, const char *message)
 {
 	r->out->status = s;
@@ -43,6 +73,20 @@ static int fail(reader *r, sb_meta_status s, const char *message)
 	return 0;
 }
 
+/**
+ * @brief Reads an exact byte range from the file within the read budget.
+ *
+ * Retries on EINTR and short reads, and counts bytes against
+ * SB_META_READ_MAX.
+ *
+ * @param r Reader holding the descriptor, file size and bytes read so far.
+ * @param at File offset to read from.
+ * @param buffer Receives bytes bytes.
+ * @param bytes Number of bytes to read.
+ * @return 1 on success; 0 after recording SB_META_INVALID when the range
+ *         exceeds the file, SB_META_LIMIT when the budget would be exceeded,
+ *         or SB_META_IO on a read error or unexpected EOF.
+ */
 static int read_at(reader *r, uint64_t at, void *buffer, size_t bytes)
 {
 	if (at > r->size || bytes > r->size - at)
@@ -64,6 +108,23 @@ static int read_at(reader *r, uint64_t at, void *buffer, size_t bytes)
 	return 1;
 }
 
+/**
+ * @brief Converts a tag text field to UTF-8 with bounds checks.
+ *
+ * Uses the shared sb_metadata_text() conversion (same replacement policy as
+ * HLS, no lossy NFC or case normalization).
+ *
+ * @param r Reader used to record failures.
+ * @param out Receives the UTF-8 text.
+ * @param cap Size of out in bytes.
+ * @param encoding ID3 text encoding: 0 Latin-1, 1 UTF-16 with BOM,
+ *                 2 UTF-16BE, 3 UTF-8.
+ * @param p Raw field bytes.
+ * @param n Length of p; at most 4096.
+ * @return 1 on success; 0 after recording SB_META_LIMIT for an unknown
+ *         encoding, an oversized field or a result that does not fit, or
+ *         SB_META_INVALID for UTF-16 without a BOM.
+ */
 static int decoded(reader *r,
 		   char *out,
 		   size_t cap,
@@ -89,6 +150,17 @@ static int decoded(reader *r,
 	return 1;
 }
 
+/**
+ * @brief Parses a "N" or "N/TOTAL" tag value.
+ *
+ * Values of 100000 or more are ignored; unparsable input leaves both outputs
+ * unchanged.
+ *
+ * @param s NUL-terminated tag text.
+ * @param value Receives N when present and in range.
+ * @param total Receives TOTAL when in range; may be NULL. Without a "/TOTAL"
+ *              part this stores 0.
+ */
 static void number(const char *s, unsigned *value, unsigned *total)
 {
 	unsigned a = 0, b = 0;
@@ -100,6 +172,12 @@ static void number(const char *s, unsigned *value, unsigned *total)
 	}
 }
 
+/**
+ * @brief Maps an ID3v1 genre number to its name.
+ *
+ * @param n Genre index (0-79 are known).
+ * @return Static genre name, or NULL for unknown indexes.
+ */
 static const char *genre(unsigned n)
 {
 	static const char *names[] = {"Blues",
@@ -185,6 +263,23 @@ static const char *genre(unsigned n)
 	return n < sizeof names / sizeof names[0] ? names[n] : NULL;
 }
 
+/**
+ * @brief Stores one tag key/value pair in the result track.
+ *
+ * Single-valued fields (title, album, album artist) keep the first value and
+ * count conflicting values as warnings. ARTIST and GENRE accumulate unique
+ * values; "(N)" genres are mapped to names. Track/disc numbers, totals,
+ * release date/year and the compilation flag are parsed. Unknown keys and
+ * empty values are ignored.
+ *
+ * @param r Reader whose result track is updated.
+ * @param key Upper-case Vorbis-style key such as "TITLE" or "TRACKNUMBER".
+ * @param p Raw value bytes.
+ * @param n Length of p.
+ * @param enc Text encoding of p (see decoded()).
+ * @return 1 on success or when ignored; 0 after recording a failure when the
+ *         value cannot be decoded or exceeds a library bound.
+ */
 static int field(reader *r,
 		 const char *key,
 		 const unsigned char *p,
@@ -272,6 +367,20 @@ static int field(reader *r,
 	return 1;
 }
 
+/**
+ * @brief Records the first embedded artwork reference found.
+ *
+ * Writes "kind:offset:length:mime:reparse|direct" to the track's artwork
+ * reference; later pictures are ignored.
+ *
+ * @param r Reader whose result track is updated.
+ * @param kind Source tag such as "flac-picture" or "id3-picture".
+ * @param offset File offset of the image data (0 for reparse-only images).
+ * @param length Length of the image data in bytes.
+ * @param mime Detected MIME type.
+ * @param reparse Nonzero when the bytes at offset are not the raw image
+ *                (unsynchronised or base64) and the tag must be reparsed.
+ */
 static void artwork(reader *r,
 		    const char *kind,
 		    uint64_t offset,
@@ -295,6 +404,13 @@ static void artwork(reader *r,
 		 reparse ? "reparse" : "direct");
 }
 
+/**
+ * @brief Detects PNG or JPEG image data by signature.
+ *
+ * @param p Image bytes.
+ * @param n Number of bytes available.
+ * @return "image/png" or "image/jpeg", or NULL for other data.
+ */
 static const char *image_type(const unsigned char *p, size_t n)
 {
 	if (n >= 8 && !memcmp(p, "\x89PNG\r\n\x1a\n", 8))
@@ -304,6 +420,14 @@ static const char *image_type(const unsigned char *p, size_t n)
 	return NULL;
 }
 
+/**
+ * @brief Finds the end of a NUL-terminated string in an encoded buffer.
+ *
+ * @param p Buffer to scan.
+ * @param n Length of p.
+ * @param encoding Text encoding; 1 and 2 use a two-byte NUL terminator.
+ * @return Offset just past the terminator, or 0 when none is found.
+ */
 static size_t terminated(const unsigned char *p, size_t n, unsigned encoding)
 {
 	size_t step = (encoding == 1 || encoding == 2) ? 2 : 1;
@@ -313,6 +437,19 @@ static size_t terminated(const unsigned char *p, size_t n, unsigned encoding)
 	return 0;
 }
 
+/**
+ * @brief Parses a FLAC-style PICTURE structure and records its artwork.
+ *
+ * Validates every length field; only PNG or JPEG data is recorded.
+ *
+ * @param r Reader used to record artwork and failures.
+ * @param p PICTURE block bytes.
+ * @param n Length of p.
+ * @param base File offset of p, added to the image offset.
+ * @param kind Artwork kind passed to artwork().
+ * @param reparse Passed to artwork().
+ * @return 1 when the structure is valid; 0 after recording SB_META_INVALID.
+ */
 static int picture(reader *r,
 		   const unsigned char *p,
 		   size_t n,
@@ -348,6 +485,22 @@ static int picture(reader *r,
 	return 1;
 }
 
+/**
+ * @brief Parses a Vorbis comment block into track fields.
+ *
+ * METADATA_BLOCK_PICTURE values are base64-decoded and parsed as pictures;
+ * since the base64 may span Ogg pages, they are recorded only as a reparse
+ * reference ("vorbis-picture:0:0:mime:reparse"), never as a byte range.
+ * At most 4096 comments are accepted; keys of 64 bytes or more are skipped.
+ *
+ * @param r Reader whose result is updated.
+ * @param p Comment block, starting at the vendor length.
+ * @param n Length of p.
+ * @param ogg Nonzero to require the Ogg framing bit after the comments.
+ * @return 1 on success; 0 after recording a failure for bad bounds, too many
+ *         comments, oversized or invalid pictures, a field error or a missing
+ *         framing bit.
+ */
 static int comments(reader *r, const unsigned char *p, size_t n, int ogg)
 {
 	if (n < 8)
@@ -485,6 +638,17 @@ static int comments(reader *r, const unsigned char *p, size_t n, int ogg)
 	return 1;
 }
 
+/**
+ * @brief Parses FLAC metadata blocks and fills stream parameters.
+ *
+ * Requires STREAMINFO as the first block; reads at most 256 blocks spanning
+ * 16 MiB. VORBIS_COMMENT and PICTURE blocks are parsed; others are skipped.
+ * Sets codec, sample rate, channels, bit depth, total samples, duration,
+ * audio offset/length and average bitrate.
+ *
+ * @param r Reader positioned on a file that starts with "fLaC".
+ * @return 1 on success, 0 after recording a failure.
+ */
 static int flac(reader *r)
 {
 	uint64_t at = 4;
@@ -569,6 +733,15 @@ static int flac(reader *r)
 	return 1;
 }
 
+/**
+ * @brief Removes ID3v2 unsynchronisation bytes in place.
+ *
+ * Drops each 0x00 that follows a 0xFF.
+ *
+ * @param p Buffer to rewrite.
+ * @param n Length of p.
+ * @return New length of the data.
+ */
 static size_t deunsync(unsigned char *p, size_t n)
 {
 	size_t j = 0;
@@ -580,6 +753,20 @@ static size_t deunsync(unsigned char *p, size_t n)
 	return j;
 }
 
+/**
+ * @brief Parses a leading ID3v2 tag into track fields.
+ *
+ * Supports v2.2-v2.4, tag and frame unsynchronisation, extended headers and
+ * v2.4 data length indicators. Compressed or encrypted frames are skipped
+ * with a warning; compressed v2.2 tags are refused. v2.4 text frames may
+ * hold several NUL-separated artists or genres. APIC/PIC frames with PNG or
+ * JPEG data are recorded as artwork.
+ *
+ * @param r Reader for the file.
+ * @param audio Receives the offset just after the tag (and footer), or 0 when
+ *              the file has no ID3v2 tag.
+ * @return 1 on success or when there is no tag; 0 after recording a failure.
+ */
 static int id3(reader *r, uint64_t *audio)
 {
 	unsigned char h[10];
@@ -744,6 +931,14 @@ typedef struct {
 	unsigned rate, kbps, channels, samples, length, version;
 } mp3_frame;
 
+/**
+ * @brief Decodes an MPEG audio Layer III frame header.
+ *
+ * @param p Four header bytes.
+ * @param f Receives version, sample rate, bitrate, channels, samples per
+ *          frame and frame length in bytes.
+ * @return 1 for a valid Layer III header, 0 otherwise (f is then unchanged).
+ */
 static int mpeg(const unsigned char *p, mp3_frame *f)
 {
 	uint32_t v = be(p);
@@ -793,6 +988,18 @@ static int mpeg(const unsigned char *p, mp3_frame *f)
 	return 1;
 }
 
+/**
+ * @brief Parses an MP3 file: tags, first frame and duration.
+ *
+ * Reads ID3v2, then fills missing fields from an ID3v1 tail tag. Locates the
+ * first frame followed by a second frame with the same sample rate within
+ * the first 64 KiB of audio. Duration comes from a Xing/Info or VBRI frame
+ * count when plausible, otherwise from a CBR estimate (counted as a warning);
+ * the whole file is never walked.
+ *
+ * @param r Reader for the file.
+ * @return 1 on success, 0 after recording a failure.
+ */
 static int mp3(reader *r)
 {
 	uint64_t at = 0;
@@ -894,6 +1101,16 @@ static int mp3(reader *r)
 	return 1;
 }
 
+/**
+ * @brief Computes the Ogg page CRC-32 with the checksum field zeroed.
+ *
+ * Uses polynomial 0x04C11DB7, no reflection, initial value 0, and treats
+ * bytes 22-25 (the stored CRC) as zero.
+ *
+ * @param p Complete Ogg page.
+ * @param n Length of the page.
+ * @return The computed CRC.
+ */
 static uint32_t crc32_ogg(const unsigned char *p, size_t n)
 {
 	uint32_t crc = 0;
@@ -906,6 +1123,19 @@ static uint32_t crc32_ogg(const unsigned char *p, size_t n)
 	return crc;
 }
 
+/**
+ * @brief Parses an Ogg Vorbis file's three header packets and duration.
+ *
+ * Validates page CRCs, continuation flags, a single serial number and
+ * sequential page numbers across at most 64 header pages. Reads channels and
+ * sample rate from the identification header and tags from the comment
+ * header. Duration is taken from the granule position of an EOS page that
+ * ends exactly at end of file within the last 64 KiB; otherwise a warning is
+ * counted. Chained or multiplexed streams are refused rather than mis-timed.
+ *
+ * @param r Reader for a file starting with "OggS".
+ * @return 1 on success, 0 after recording a failure.
+ */
 static int ogg(reader *r)
 {
 	unsigned char *packet = malloc(SB_META_MAX),
@@ -1080,6 +1310,20 @@ static int ogg(reader *r)
 	return r->out->status == SB_META_OK;
 }
 
+/**
+ * @brief Extracts metadata from an open audio file descriptor.
+ *
+ * Descriptor only: it never opens a path or decodes audio or images. Detects
+ * FLAC, Ogg or MP3 by signature. Run it in the isolated helper for untrusted
+ * files, not on the protocol loop. Reads use pread() and do not move the file
+ * offset.
+ *
+ * @param fd Open descriptor for a regular file of at least 10 bytes; not
+ *           closed.
+ * @param out Cleared, then filled with the magic, status, warnings, bytes read
+ *            and track data. status is SB_META_OK on success; otherwise error
+ *            holds the reason.
+ */
 void sb_music_metadata(int fd, sb_metadata_result *out)
 {
 	memset(out, 0, sizeof *out);

@@ -1,3 +1,6 @@
+/* Revisioned, context-fenced native Music play queue with staged edits and
+ * stream-epoch tracking of intended and audible entries. */
+
 #ifndef SB_MUSIC_QUEUE_H
 #define SB_MUSIC_QUEUE_H
 #include "../../common/music_contracts.h"

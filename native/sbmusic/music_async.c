@@ -1,3 +1,6 @@
+/* Bounded asynchronous browse queue: one worker thread runs up to
+ * SB_ASYNC_SLOTS read-only library requests and wakes the owner's event loop
+ * through a non-blocking self-pipe. Public calls never block on the lock. */
 #define _POSIX_C_SOURCE 200809L
 #include "music_async.h"
 #include <errno.h>
@@ -29,6 +32,11 @@ struct sb_music_async {
 	job jobs[SB_ASYNC_SLOTS];
 };
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary CLOCK_MONOTONIC origin.
+ */
 static uint64_t now_ms(void)
 {
 	struct timespec t;
@@ -36,6 +44,14 @@ static uint64_t now_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Consumes one readiness byte from the notification pipe.
+ *
+ * Called whenever a READY job is retired so the pipe holds one byte per
+ * unretired result. The pipe is non-blocking, so an empty pipe is ignored.
+ *
+ * @param a Async queue; caller holds a->lock.
+ */
 static void drain(sb_music_async *a)
 {
 	unsigned char byte;
@@ -43,6 +59,13 @@ static void drain(sb_music_async *a)
 	(void)n;
 }
 
+/**
+ * @brief Writes one readiness byte to the notification pipe.
+ *
+ * A full non-blocking pipe silently drops the byte.
+ *
+ * @param a Async queue whose pipe[1] is written.
+ */
 static void notify(sb_music_async *a)
 {
 	unsigned char byte = 1;
@@ -50,6 +73,20 @@ static void notify(sb_music_async *a)
 	(void)n;
 }
 
+/**
+ * @brief Runs queued jobs round-robin until the queue is stopped.
+ *
+ * Executes each WAITING job outside the lock via
+ * sb_music_library_exchange_browse(), using the job id as browse_token so it
+ * can be cancelled. Jobs that hit BUSY or CONFLICT are requeued until the
+ * deadline or 500 attempts; expired jobs complete as SB_ML_CANCELLED without
+ * calling the library. Cancelled jobs are freed silently, others become
+ * READY and notify the pipe. Sleeps 2 ms after every job to leave a gap
+ * between broker calls. Sets a->exited and notifies once on exit.
+ *
+ * @param opaque The sb_music_async queue.
+ * @return Always NULL.
+ */
 static void *worker(void *opaque)
 {
 	sb_music_async *a = opaque;
@@ -108,6 +145,20 @@ static void *worker(void *opaque)
 	return NULL;
 }
 
+/**
+ * @brief Creates the async queue and starts its worker thread.
+ *
+ * Attaches a browse connection to an already-open broker-mode library,
+ * creates a non-blocking close-on-exec pipe and a worker with a 256 KiB
+ * stack. Every failure path detaches the browse connection and frees all
+ * resources. Disabled mode allocates nothing.
+ *
+ * @param library Open library; must outlive the queue.
+ * @param enabled Zero to disable async browsing entirely.
+ * @return New queue owned by the caller (release with sb_music_async_stop()
+ *         and sb_music_async_destroy()), or NULL when disabled, when the
+ *         library is NULL or refuses the attach, or on allocation failure.
+ */
 sb_music_async *sb_music_async_start(sb_music_library *library, int enabled)
 {
 	if (!enabled || !library || !sb_music_library_browse_attach(library))
@@ -156,11 +207,36 @@ fail:
 	return NULL;
 }
 
+/**
+ * @brief Returns the descriptor that becomes readable when a result is ready.
+ *
+ * The descriptor stays owned by the queue; callers only poll it and then
+ * call sb_music_async_poll(), which consumes the readiness byte.
+ *
+ * @param a Async queue, or NULL.
+ * @return Read end of the notification pipe, or -1 when a is NULL.
+ */
 int sb_music_async_fd(const sb_music_async *a)
 {
 	return a ? a->pipe[0] : -1;
 }
 
+/**
+ * @brief Queues a read-only library request in a free slot.
+ *
+ * Only BROWSE, DETAIL, BROWSE_SUMMARY, REFRESH and SOURCE operations are
+ * accepted. The request is copied. Never blocks: a contended lock reports
+ * SB_ML_BUSY.
+ *
+ * @param a Async queue.
+ * @param request Request to copy into the slot.
+ * @param deadline Absolute monotonic deadline in milliseconds; must be in
+ *                 the future and at most 5000 ms away.
+ * @param id Receives the new non-zero job id on success.
+ * @return SB_ML_OK when queued, SB_ML_INVALID for bad arguments, an
+ *         unsupported operation or deadline, SB_ML_BUSY when the lock is
+ *         contended, every slot is in use, or the queue is stopping.
+ */
 sb_ml_status sb_music_async_submit(sb_music_async *a,
 				   const sb_ml_request *request,
 				   uint64_t deadline,
@@ -201,6 +277,22 @@ sb_ml_status sb_music_async_submit(sb_music_async *a,
 	return s;
 }
 
+/**
+ * @brief Collects the result of a job if it is finished or expired.
+ *
+ * A READY job before its deadline is copied out and its slot freed. Past the
+ * deadline a synthetic SB_ML_CANCELLED result is returned; a still-running
+ * job is marked cancelled and the library browse is interrupted outside the
+ * lock. Never blocks on the lock.
+ *
+ * @param a Async queue.
+ * @param id Job id from sb_music_async_submit().
+ * @param out Receives the result when SB_ML_OK is returned.
+ * @return SB_ML_OK when out holds a final result (possibly CANCELLED),
+ *         SB_ML_BUSY while the job is pending or the lock is contended,
+ *         SB_ML_STALE for an unknown or already-cancelled id, SB_ML_INVALID
+ *         for bad arguments.
+ */
 sb_ml_status
 sb_music_async_poll(sb_music_async *a, uint64_t id, sb_ml_result *out)
 {
@@ -245,6 +337,19 @@ sb_music_async_poll(sb_music_async *a, uint64_t id, sb_ml_result *out)
 	return s;
 }
 
+/**
+ * @brief Abandons a job so its result is never delivered.
+ *
+ * Queued or ready jobs are freed immediately. A running job is flagged so
+ * the worker frees it, and its library browse is interrupted outside the
+ * lock.
+ *
+ * @param a Async queue.
+ * @param id Job id to cancel.
+ * @return SB_ML_OK when the job was found, SB_ML_STALE when it was not,
+ *         SB_ML_BUSY when the lock is contended, SB_ML_INVALID for bad
+ *         arguments.
+ */
 sb_ml_status sb_music_async_cancel(sb_music_async *a, uint64_t id)
 {
 	if (!a || !id)
@@ -273,6 +378,18 @@ sb_ml_status sb_music_async_cancel(sb_music_async *a, uint64_t id)
 	return s;
 }
 
+/**
+ * @brief Asks the worker to exit and drops all pending jobs.
+ *
+ * Non-running slots are freed, the running job (if any) is cancelled in the
+ * library, and the worker is woken. The worker exits after its current job;
+ * poll sb_music_async_fd() and retry sb_music_async_destroy() until it
+ * succeeds.
+ *
+ * @param a Async queue.
+ * @return SB_ML_OK once stop is requested, SB_ML_BUSY when the lock is
+ *         contended (retry), SB_ML_INVALID when a is NULL.
+ */
 sb_ml_status sb_music_async_stop(sb_music_async *a)
 {
 	if (!a)
@@ -296,6 +413,16 @@ sb_ml_status sb_music_async_stop(sb_music_async *a)
 	return SB_ML_OK;
 }
 
+/**
+ * @brief Joins the exited worker and frees the queue.
+ *
+ * Closes both pipe ends and detaches the browse connection from the library.
+ * Must follow sb_music_async_stop(); a is freed only on SB_ML_OK.
+ *
+ * @param a Async queue.
+ * @return SB_ML_OK when freed, SB_ML_BUSY while the worker has not exited
+ *         or the lock is contended, SB_ML_INVALID when a is NULL.
+ */
 sb_ml_status sb_music_async_destroy(sb_music_async *a)
 {
 	if (!a)
@@ -316,6 +443,13 @@ sb_ml_status sb_music_async_destroy(sb_music_async *a)
 	return SB_ML_OK;
 }
 
+/**
+ * @brief Returns the highest number of simultaneously occupied slots.
+ *
+ * @param a Async queue, or NULL.
+ * @return Peak slot usage since start, or 0 when a is NULL or the lock is
+ *         contended.
+ */
 unsigned sb_music_async_peak(sb_music_async *a)
 {
 	if (!a || pthread_mutex_trylock(&a->lock))

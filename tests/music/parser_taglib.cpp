@@ -25,6 +25,15 @@ union Header {
 	size_t bytes;
 };
 
+/**
+ * @brief Counting replacement for global operator new.
+ *
+ * Prefixes each block with a header holding its size so that calls, live
+ * bytes and peak live bytes can be reported.
+ *
+ * @param n Requested size in bytes.
+ * @return Pointer to the usable block; throws std::bad_alloc on failure.
+ */
 void *operator new(size_t n)
 {
 	Header *p = static_cast<Header *>(std::malloc(sizeof(Header) + n));
@@ -38,6 +47,11 @@ void *operator new(size_t n)
 	return p + 1;
 }
 
+/**
+ * @brief Counting replacement for global operator delete.
+ *
+ * @param p Block from the counting operator new, or NULL.
+ */
 void operator delete(void *p) noexcept
 {
 	if (p) {
@@ -47,26 +61,55 @@ void operator delete(void *p) noexcept
 	}
 }
 
+/**
+ * @brief Routes array allocation through the counting operator new.
+ *
+ * @param n Requested size in bytes.
+ * @return Pointer to the usable block; throws std::bad_alloc on failure.
+ */
 void *operator new[](size_t n)
 {
 	return ::operator new(n);
 }
 
+/**
+ * @brief Routes array deallocation through the counting operator delete.
+ *
+ * @param p Block to free, or NULL.
+ */
 void operator delete[](void *p) noexcept
 {
 	::operator delete(p);
 }
 
+/**
+ * @brief Sized delete; ignores the size and uses the counting delete.
+ *
+ * @param p Block to free, or NULL.
+ */
 void operator delete(void *p, size_t) noexcept
 {
 	::operator delete(p);
 }
 
+/**
+ * @brief Sized array delete; ignores the size and uses the counting delete.
+ *
+ * @param p Block to free, or NULL.
+ */
 void operator delete[](void *p, size_t) noexcept
 {
 	::operator delete(p);
 }
 
+/**
+ * @brief Prints a string as a JSON string literal on stdout.
+ *
+ * Escapes quotes and backslashes and writes control characters as \u00XX.
+ * Bytes >= 0x80 are copied unchanged.
+ *
+ * @param s Text to print.
+ */
 static void quoted(const std::string &s)
 {
 	std::putchar('"');
@@ -81,6 +124,20 @@ static void quoted(const std::string &s)
 	std::putchar('"');
 }
 
+/**
+ * @brief Benchmarks TagLib tag and property extraction on one file.
+ *
+ * Caps the address space at 64 MiB, refuses files over 2 MiB, reads tags,
+ * audio properties and first artwork size (MP3 APIC, FLAC or Vorbis
+ * pictures) the requested number of times, and prints one JSON line with
+ * the results, CPU time per file, peak RSS and C++ heap statistics.
+ *
+ * @param argc Argument count; must be 3.
+ * @param argv argv[1] is the audio file; argv[2] the iteration count
+ *             (1 to 10000).
+ * @return 0 on success; 2 on bad usage; 3 when the file is missing or too
+ *         large; 4 when allocation fails under the memory cap.
+ */
 int main(int argc, char **argv)
 {
 	if (argc != 3)

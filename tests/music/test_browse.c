@@ -1,3 +1,8 @@
+/*
+ * Tests for the native browselibrary broker (music_browse): paging limits,
+ * concurrency caps, cancellation, staleness, media generations, and browsing
+ * while a scan runs. Also provides a query latency benchmark mode.
+ */
 #define _GNU_SOURCE
 #include "music_browse.h"
 #include "nowplaying.h"
@@ -13,12 +18,26 @@
 static int long_names;
 static sb_music_media media = {{{1}}, 1, 1};
 
+/**
+ * @brief Sleeps the calling thread for the given number of milliseconds.
+ *
+ * @param ms Sleep duration in milliseconds.
+ */
 static void rest(unsigned ms)
 {
 	struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Waits until the library worker posts its first (open) result.
+ *
+ * Polls the library descriptor with a 5 s timeout per wait and asserts that
+ * each poll becomes readable.
+ *
+ * @param h Library handle that was just started.
+ * @return The open result received from the worker.
+ */
 static sb_ml_result wait_open(sb_music_library *h)
 {
 	sb_ml_result r;
@@ -29,6 +48,14 @@ static sb_ml_result wait_open(sb_music_library *h)
 	return r;
 }
 
+/**
+ * @brief Runs one synchronous request against the library and asserts it
+ *        was delivered.
+ *
+ * @param h Library handle.
+ * @param q Request to send; not modified by this helper.
+ * @return The worker's result for the request.
+ */
 static sb_ml_result exchange(sb_music_library *h, sb_ml_request *q)
 {
 	sb_ml_result r;
@@ -37,6 +64,16 @@ static sb_ml_result exchange(sb_music_library *h, sb_ml_request *q)
 	return r;
 }
 
+/**
+ * @brief Starts a library on a database file and registers the test media.
+ *
+ * Uses a 20 ms busy timeout, waits for the open to succeed and sends an
+ * SB_ML_SOURCE request for the global test media. Asserts on any failure.
+ *
+ * @param path Database file path.
+ * @param create Non-zero to create the database if it does not exist.
+ * @return Open library handle; never NULL. Release with close_db().
+ */
 static sb_music_library *open_db(const char *path, int create)
 {
 	sb_ml_options o = {0};
@@ -53,6 +90,11 @@ static sb_music_library *open_db(const char *path, int create)
 	return h;
 }
 
+/**
+ * @brief Closes the database and destroys the library handle.
+ *
+ * @param h Library handle from open_db(); invalid after the call.
+ */
 static void close_db(sb_music_library *h)
 {
 	sb_ml_request q = {0};
@@ -61,6 +103,18 @@ static void close_db(sb_music_library *h)
 	assert(sb_music_library_destroy(h) == SB_ML_OK);
 }
 
+/**
+ * @brief Fills a deterministic synthetic track record for index i.
+ *
+ * Ten tracks form an album over two discs; every third album is a
+ * compilation by "Various Artists", every 31st title is "Duplicate", index 7
+ * has a UTF-8 title and index 8 contains a quote and backslash. When the
+ * global long_names flag is set, album and album artist get 200 extra
+ * characters to exercise long-name handling.
+ *
+ * @param t Track record to overwrite completely.
+ * @param i Track index that determines all field values.
+ */
 static void fixture(sb_ml_track *t, unsigned i)
 {
 	memset(t, 0, sizeof *t);
@@ -117,6 +171,12 @@ static void fixture(sb_ml_track *t, unsigned i)
 	snprintf(t->fingerprint, sizeof t->fingerprint, "fixture-%u", i);
 }
 
+/**
+ * @brief Inserts n fixture tracks in a single transaction.
+ *
+ * @param h Library handle.
+ * @param n Number of tracks to upsert (indices 0 to n - 1).
+ */
 static void populate(sb_music_library *h, unsigned n)
 {
 	sb_ml_request q = {0};
@@ -132,6 +192,14 @@ static void populate(sb_music_library *h, unsigned n)
 	exchange(h, &q);
 }
 
+/**
+ * @brief Builds a "browselibrary items" LMS command for the test player.
+ *
+ * @param mode Browse mode placed in the "mode:" tag (e.g. "albums").
+ * @param offset Start index of the requested page.
+ * @param quantity Number of items requested.
+ * @return The command by value, with menu:1 set.
+ */
 static sb_lms_command
 command(const char *mode, unsigned offset, unsigned quantity)
 {
@@ -147,6 +215,16 @@ command(const char *mode, unsigned offset, unsigned quantity)
 	return c;
 }
 
+/**
+ * @brief Starts a browse call and polls it until it completes.
+ *
+ * Gives the call a 5 s deadline and asserts completion within 6 s.
+ *
+ * @param b Browse broker.
+ * @param cmd Command to run.
+ * @return The completed call; the caller must release it with
+ *         sb_browse_cancel().
+ */
 static sb_browse_call *browse(sb_browse *b, const sb_lms_command *cmd)
 {
 	sb_browse_call *c = sb_browse_begin(b, cmd, np_monotonic_ms() + 5000);
@@ -164,6 +242,15 @@ typedef struct {
 	sb_music_library *library;
 } writer_args;
 
+/**
+ * @brief Thread body that holds a write transaction open while a browse runs.
+ *
+ * Begins transaction 112, waits 40 ms, upserts fixture track 1000 and
+ * commits, all through the shared library mailbox.
+ *
+ * @param opaque Pointer to a writer_args with the library handle.
+ * @return Always NULL.
+ */
 static void *writer(void *opaque)
 {
 	writer_args *args = opaque;
@@ -180,6 +267,13 @@ static void *writer(void *opaque)
 	return NULL;
 }
 
+/**
+ * @brief Stops and destroys a browse broker, retrying while it is busy.
+ *
+ * Asserts that destruction finishes within 5 s.
+ *
+ * @param b Browse broker; invalid after the call.
+ */
 static void stop(sb_browse *b)
 {
 	while (sb_browse_stop(b) == SB_ML_BUSY)
@@ -191,6 +285,20 @@ static void stop(sb_browse *b)
 	}
 }
 
+/**
+ * @brief Verifies the native browse broker end to end on a populated library.
+ *
+ * Checks that zero limits are rejected and that a second async worker cannot
+ * start; that every mode succeeds without play actions or file:// URLs;
+ * that oversize pages, negative offsets and unsupported modes fail and that
+ * an offset past the end yields an empty item_loop; that at most eight calls
+ * may be pending; that a browse completes while another thread holds a write
+ * transaction; that a write during paging reports "stale"; that media going
+ * offline reports "media_changed"; that a new media generation becomes
+ * available again; and that an expired deadline fails the call.
+ *
+ * @param h Library populated by populate().
+ */
 static void native_tests(sb_music_library *h)
 {
 	assert(!sb_browse_start(h, &media, 0, 1));
@@ -310,6 +418,11 @@ static void native_tests(sb_music_library *h)
 	     "passed");
 }
 
+/**
+ * @brief Reads the process peak resident set size.
+ *
+ * @return VmHWM from /proc/self/status in KiB, or 0 if the line is absent.
+ */
 static unsigned rss(void)
 {
 	FILE *f = fopen("/proc/self/status", "r");
@@ -323,6 +436,14 @@ static unsigned rss(void)
 	return value;
 }
 
+/**
+ * @brief Times 120 direct browse queries and prints the results as JSON.
+ *
+ * Rotates through artists, albums and album-1 tracks with a 50-row limit and
+ * prints per-query milliseconds, peak RSS and the result struct size.
+ *
+ * @param h Populated library handle.
+ */
 static void benchmark(sb_music_library *h)
 {
 	printf("{\"query_ms\":[");
@@ -350,6 +471,19 @@ static void benchmark(sb_music_library *h)
 	       sizeof(sb_ml_result));
 }
 
+/**
+ * @brief Verifies that browsing keeps working while a full scan runs.
+ *
+ * Builds a storage root for a directory under /dev/shm, starts a scanner with
+ * the given helper and repeatedly browses tracks until the scan completes.
+ * Failed calls must be retryable ("stale", "conflict" or "timeout") and the
+ * browse version must not change while the media is marked as scanning.
+ * Prints query counts, latency, scan time and peak RSS as JSON.
+ *
+ * @param h Library handle; receives the scanned tracks.
+ * @param directory Directory to scan; must start with "/dev/shm/".
+ * @param helper Path of the metadata parser helper executable.
+ */
 static void
 scan_browse(sb_music_library *h, const char *directory, const char *helper)
 {
@@ -436,6 +570,18 @@ scan_browse(sb_music_library *h, const char *directory, const char *helper)
 	sb_storage_root_close(&root);
 }
 
+/**
+ * @brief Runs the browse test mode selected on the command line.
+ *
+ * Usage: MODE DB [N|DIR] [long|HELPER]. "create" and "native" create and
+ * populate DB with N tracks (default 1000, "long" for long names); "native"
+ * then runs native_tests(); "bench" benchmarks an existing DB; "scan"
+ * creates DB and runs scan_browse() on DIR with HELPER.
+ *
+ * @param argc Argument count; at least 3 (5 for "scan").
+ * @param argv Argument vector as described above.
+ * @return 0 when all assertions pass.
+ */
 int main(int argc, char **argv)
 {
 	assert(argc >= 3);

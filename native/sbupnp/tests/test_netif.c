@@ -1,9 +1,22 @@
+/* Host test for sbupnp interface selection and presence-failure accounting;
+ * also prints the interface that would be chosen on this machine. */
 #define _GNU_SOURCE
 #include "netif.h"
 #include <assert.h>
 #include <net/if.h>
 #include <stdio.h>
 
+/**
+ * @brief Checks the interface rules and failure counter, then picks an
+ *        interface.
+ *
+ * Fixed cases are checked with assert(). Afterwards the real interfaces are
+ * scanned and the chosen name is printed to stdout.
+ *
+ * @param argc Number of command-line arguments.
+ * @param argv argv[1], when given, names the interface to require.
+ * @return 0 when an eligible interface was found and printed, 1 otherwise.
+ */
 int main(int argc, char **argv)
 {
 	unsigned up = IFF_UP | IFF_MULTICAST;

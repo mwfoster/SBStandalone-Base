@@ -29,9 +29,11 @@ static const char *states[] = {"idle",
 			       "complete"};
 
 /**
- * @brief Handle state index.
- * @param state Input text for state.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Looks up the position of a migration state name.
+ *
+ * @param state State name to find.
+ * @return Index into states[] (0 for "idle" up to 10 for "complete"), or
+ *         -1 for an unknown name.
  */
 static int state_index(const char *state)
 {
@@ -43,11 +45,16 @@ static int state_index(const char *state)
 }
 
 /**
- * @brief Read state.
- * @param path Filesystem path to process.
- * @param state Mutable text buffer for state.
- * @param size Size of the supplied buffer or object.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads and validates a migration state file.
+ *
+ * The file holds "key=value" lines; "schema=1" and a "state=" line naming a
+ * known state are required. When several state lines exist the last wins.
+ *
+ * @param path State file to read.
+ * @param state Receives the state name (truncated to size).
+ * @param size Size of state in bytes.
+ * @return 0 when the file is valid, -1 when it cannot be opened, has the
+ *         wrong schema or lacks a known state.
  */
 static int read_state(const char *path, char *state, size_t size)
 {
@@ -72,10 +79,15 @@ static int read_state(const char *path, char *state, size_t size)
 }
 
 /**
- * @brief Write state.
- * @param path Filesystem path to process.
- * @param state Input text for state.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Atomically replaces a migration state file.
+ *
+ * Writes "schema=1" and the state to "<path>.tmp", fsyncs it and renames it
+ * over path. The temporary is removed on failure. The directory is not
+ * fsynced.
+ *
+ * @param path State file to replace.
+ * @param state State name to record.
+ * @return 0 on success, -1 on failure (errno set by the failing call).
  */
 static int write_state(const char *path, const char *state)
 {
@@ -100,10 +112,18 @@ static int write_state(const char *path, const char *state)
 }
 
 /**
- * @brief Handle plan.
- * @param argc Number of command-line arguments.
- * @param argv Command-line argument vector.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Implements "plan": prints an offline UBI allocation budget.
+ *
+ * The maximum target size is the LEBs that would be freed by removing the
+ * production and current backup volumes plus the available LEBs, minus the
+ * new backup and the reserve. The result is printed as "key=value" lines in
+ * LEBs and bytes; nothing on the device is changed.
+ *
+ * @param argc Argument count; must be 8.
+ * @param argv argv[2..7]: TOTAL AVAILABLE PRODUCTION CURRENT_BACKUP
+ *             TARGET_BACKUP RESERVE, all in LEBs.
+ * @return 0 when a positive target fits within TOTAL, 2 when it does not,
+ *         64 for a wrong argument count, 65 for out-of-range values.
  */
 static int plan(int argc, char **argv)
 {
@@ -146,10 +166,21 @@ static int plan(int argc, char **argv)
 }
 
 /**
- * @brief Run the program entry point.
- * @param argc Number of command-line arguments.
- * @param argv Command-line argument vector.
- * @return Process exit status.
+ * @brief Entry point of sb-storage-updater.
+ *
+ * Commands: "plan" (see plan()), "status FILE" (prints the validated
+ * state), "advance FILE EXPECTED NEXT" (moves exactly one state forward,
+ * only when SB_STORAGE_SIMULATION is set) and "execute"/"install", which
+ * are permanently refused because physical migration is disabled pending an
+ * approved early-boot environment.
+ *
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @return 0 on success; 2 for an invalid state file or plan that does not
+ *         fit; 3 when the current state differs from EXPECTED; 4 when NEXT
+ *         is not the following state; 64 for usage errors; 65 for bad plan
+ *         values; 74 when the state cannot be written; 78 when the
+ *         operation is disabled.
  */
 int main(int argc, char **argv)
 {

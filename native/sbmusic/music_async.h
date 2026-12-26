@@ -1,3 +1,5 @@
+/* Asynchronous request slots in front of a broker-mode music library,
+ * signalled to the caller's event loop through a pollable descriptor. */
 #ifndef SB_MUSIC_ASYNC_H
 #define SB_MUSIC_ASYNC_H
 #include "music_library.h"

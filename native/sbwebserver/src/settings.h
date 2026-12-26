@@ -1,3 +1,6 @@
+/*
+ * Management webserver settings and their persistence (settings.c).
+ */
 #ifndef SB_SETTINGS_H
 #define SB_SETTINGS_H
 

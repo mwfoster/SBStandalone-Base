@@ -1,3 +1,8 @@
+/*
+ * Test driver for the asynchronous SQLite music library worker. The first
+ * argument selects a mode: correctness, benchmark, integrity, allocator
+ * limit, injected I/O fault, crash mid-transaction, open probe or count.
+ */
 #define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L
 #include "music_library.h"
@@ -15,6 +20,11 @@
 static uint64_t serial = 1;
 static sb_music_media media = {{{1, 2, 3, 4}}, 1, 1};
 
+/**
+ * @brief Reads the monotonic clock.
+ *
+ * @return Current monotonic time in seconds.
+ */
 static double now(void)
 {
 	struct timespec t;
@@ -22,6 +32,15 @@ static double now(void)
 	return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+/**
+ * @brief Waits for the next result from the library worker.
+ *
+ * Polls the library descriptor for up to 10 s per attempt and asserts on
+ * timeout or any receive status other than OK or BUSY.
+ *
+ * @param h Running library handle.
+ * @return The received result, whatever its status.
+ */
 static sb_ml_result wait_result(sb_music_library *h)
 {
 	sb_ml_result result;
@@ -35,6 +54,16 @@ static sb_ml_result wait_result(sb_music_library *h)
 	}
 }
 
+/**
+ * @brief Submits a request and waits for its matching result.
+ *
+ * Assigns the next serial request ID, retries every 100 us while the
+ * submission queue is busy, and asserts that the result has the same ID.
+ *
+ * @param h Running library handle.
+ * @param r Request to submit; its request_id field is overwritten.
+ * @return The result for this request, whatever its status.
+ */
 static sb_ml_result call(sb_music_library *h, sb_ml_request *r)
 {
 	r->request_id = serial++;
@@ -51,6 +80,16 @@ static sb_ml_result call(sb_music_library *h, sb_ml_request *r)
 	return result;
 }
 
+/**
+ * @brief Runs a request through call() and aborts unless it succeeds.
+ *
+ * On failure prints the operation, status, SQLite code and error text to
+ * stderr before calling abort().
+ *
+ * @param h Running library handle.
+ * @param r Request to submit; its request_id field is overwritten.
+ * @return The successful result.
+ */
 static sb_ml_result checked(sb_music_library *h, sb_ml_request *r)
 {
 	sb_ml_result result = call(h, r);
@@ -66,6 +105,19 @@ static sb_ml_result checked(sb_music_library *h, sb_ml_request *r)
 	return result;
 }
 
+/**
+ * @brief Starts a library worker on a database and waits for it to open.
+ *
+ * Uses a 50 ms busy timeout and a 5 s query limit, and checks that the
+ * handle cannot be destroyed while the open is still pending. Aborts with
+ * a message on stderr when the open fails.
+ *
+ * @param path Database file path.
+ * @param create Non-zero to create the database when missing.
+ * @param readonly Non-zero to open read-only.
+ * @param wal Non-zero for WAL journaling, zero for DELETE journaling.
+ * @return The opened handle; release it with close_library().
+ */
 static sb_music_library *
 open_library(const char *path, int create, int readonly, int wal)
 {
@@ -92,6 +144,11 @@ open_library(const char *path, int create, int readonly, int wal)
 	return h;
 }
 
+/**
+ * @brief Closes the database through the worker and destroys the handle.
+ *
+ * @param h Handle from open_library(); invalid after the call.
+ */
 static void close_library(sb_music_library *h)
 {
 	sb_ml_request r = {0};
@@ -100,6 +157,11 @@ static void close_library(sb_music_library *h)
 	assert(sb_music_library_destroy(h) == SB_ML_OK);
 }
 
+/**
+ * @brief Publishes the current file-scope media state to the library.
+ *
+ * @param h Running library handle.
+ */
 static void source(sb_music_library *h)
 {
 	sb_ml_request r = {0};
@@ -108,6 +170,13 @@ static void source(sb_music_library *h)
 	checked(h, &r);
 }
 
+/**
+ * @brief Sends a transaction control request and requires it to succeed.
+ *
+ * @param h Running library handle.
+ * @param operation SB_ML_BEGIN, SB_ML_COMMIT or SB_ML_ROLLBACK.
+ * @param id Caller-chosen transaction token.
+ */
 static void
 transaction(sb_music_library *h, sb_ml_operation operation, uint64_t id)
 {
@@ -117,6 +186,18 @@ transaction(sb_music_library *h, sb_ml_operation operation, uint64_t id)
 	checked(h, &r);
 }
 
+/**
+ * @brief Fills a synthetic track record derived from its index.
+ *
+ * Ten tracks form one album folder with two discs of five tracks; every
+ * third album is a "Various" compilation. Some indices get a duplicate
+ * title, a UTF-8 title (i == 7), a guest artist or a second genre. Sizes
+ * and offsets exceed 32 bits to test 64-bit handling. The track belongs to
+ * the current file-scope media.
+ *
+ * @param t Track record to overwrite completely.
+ * @param i Track index that determines every field.
+ */
 static void fixture(sb_ml_track *t, unsigned i)
 {
 	memset(t, 0, sizeof *t);
@@ -173,6 +254,12 @@ static void fixture(sb_ml_track *t, unsigned i)
 	strcpy(t->artwork_ref, "covers/front.jpg");
 }
 
+/**
+ * @brief Builds a query request of a given kind for the current media.
+ *
+ * @param kind Kind of rows to query.
+ * @return Request with a page limit of 50 and no filters.
+ */
 static sb_ml_request query_request(sb_music_query_kind kind)
 {
 	sb_ml_request r = {0};
@@ -183,6 +270,13 @@ static sb_ml_request query_request(sb_music_query_kind kind)
 	return r;
 }
 
+/**
+ * @brief Fetches the full record of one track and requires success.
+ *
+ * @param h Running library handle.
+ * @param id Track ID within the current media source.
+ * @return The detail result containing the track.
+ */
 static sb_ml_result detail(sb_music_library *h, uint64_t id)
 {
 	sb_ml_request r = {0};
@@ -192,6 +286,15 @@ static sb_ml_result detail(sb_music_library *h, uint64_t id)
 	return checked(h, &r);
 }
 
+/**
+ * @brief Compares two names, folding ASCII letters to lower case only.
+ *
+ * Mirrors the library's sort order so the test can check page ordering.
+ *
+ * @param a First NUL-terminated name.
+ * @param b Second NUL-terminated name.
+ * @return Negative, zero or positive as a sorts before, equal to or after b.
+ */
 static int compare_names(const char *a, const char *b)
 {
 	for (; *a && *b; a++, b++) {
@@ -206,6 +309,11 @@ static int compare_names(const char *a, const char *b)
 	return (unsigned char)*a - (unsigned char)*b;
 }
 
+/**
+ * @brief Counts the open file descriptors of this process.
+ *
+ * @return Entries in /proc/self/fd, excluding the enumeration descriptor.
+ */
 static unsigned descriptors(void)
 {
 	DIR *d = opendir("/proc/self/fd");
@@ -219,6 +327,14 @@ static unsigned descriptors(void)
 	return n - 1; /* exclude this enumeration descriptor itself */
 }
 
+/**
+ * @brief Executes SQL on a direct connection and aborts on error.
+ *
+ * Used to create lock contention from outside the library worker.
+ *
+ * @param db Open SQLite connection.
+ * @param sql SQL statement text.
+ */
 static void raw(sqlite3 *db, const char *sql)
 {
 	char *error = NULL;
@@ -230,11 +346,33 @@ static void raw(sqlite3 *db, const char *sql)
 	sqlite3_free(error);
 }
 
+/**
+ * @brief Empty thread body used to establish the descriptor baseline.
+ *
+ * @param unused Ignored thread argument.
+ * @return The argument unchanged.
+ */
 static void *descriptor_warmup(void *unused)
 {
 	return unused;
 }
 
+/**
+ * @brief Tests library behaviour on a freshly created database.
+ *
+ * Imports n tracks in one transaction (queries during it conflict) and then
+ * verifies stable paging and sort order, artist, album, genre and folder
+ * relationships and filters, UTF-8 and injection-safe search, 64-bit sizes,
+ * identity-preserving updates, revision staleness, rollback, revocation of
+ * a pending transaction on media removal, offline and stale media, track
+ * deletion, long paths and titles, reopen persistence, bounded lock
+ * contention, read-only mode, revisions seen across two handles and source
+ * isolation. Asserts no descriptor leaks after every close.
+ *
+ * @param path Database file to create.
+ * @param n Number of synthetic tracks; the expected counts assume n >= 40.
+ * @param wal Non-zero to use WAL journaling.
+ */
 static void correctness(const char *path, unsigned n, int wal)
 {
 	/* Linux-user QEMU lazily creates a host event descriptor for its first
@@ -558,12 +696,30 @@ static void correctness(const char *path, unsigned n, int wal)
 	       wal ? "wal" : "delete");
 }
 
+/**
+ * @brief qsort() comparator for doubles in ascending order.
+ *
+ * @param a Pointer to the first double.
+ * @param b Pointer to the second double.
+ * @return -1, 0 or 1.
+ */
 static int compare_double(const void *a, const void *b)
 {
 	double x = *(const double *)a, y = *(const double *)b;
 	return (x > y) - (x < y);
 }
 
+/**
+ * @brief Measures import, query, incremental update and memory costs.
+ *
+ * Imports n tracks in batches of 1000, times first and 100 warm queries for
+ * artists, albums, tracks and a track search, checks that repeated queries
+ * leak neither descriptors nor more than 64 KiB of SQLite memory, and
+ * prints all figures plus query plans as one JSON line.
+ *
+ * @param path Database file to create.
+ * @param n Number of synthetic tracks to import.
+ */
 static void benchmark(const char *path, unsigned n)
 {
 	sb_music_library *h = open_library(path, 1, 0, 0);
@@ -703,6 +859,14 @@ static void benchmark(const char *path, unsigned n)
 	close_library(h);
 }
 
+/**
+ * @brief Replacement for write() installed into the SQLite VFS that fails.
+ *
+ * @param fd Ignored.
+ * @param buffer Ignored.
+ * @param count Ignored.
+ * @return Always -1 with errno set to EIO.
+ */
 static ssize_t fail_write(int fd, const void *buffer, size_t count)
 {
 	(void)fd;
@@ -712,6 +876,15 @@ static ssize_t fail_write(int fd, const void *buffer, size_t count)
 	return -1;
 }
 
+/**
+ * @brief Replacement for pwrite() installed into the SQLite VFS that fails.
+ *
+ * @param fd Ignored.
+ * @param buffer Ignored.
+ * @param count Ignored.
+ * @param offset Ignored.
+ * @return Always -1 with errno set to EIO.
+ */
 static ssize_t
 fail_pwrite(int fd, const void *buffer, size_t count, off_t offset)
 {
@@ -719,6 +892,21 @@ fail_pwrite(int fd, const void *buffer, size_t count, off_t offset)
 	return fail_write(fd, buffer, count);
 }
 
+/**
+ * @brief Dispatches to the test mode named by the first argument.
+ *
+ * Modes: "integrity" (integrity check, conflict inside a transaction, then
+ * deletes the database), "bench", "correct", "limit" (open under a 1-byte
+ * SQLite heap limit reports SB_ML_LIMIT), "iofault" (write EIO revokes the
+ * source), "crash" (exits mid-transaction for a recovery test), "probe"
+ * (prints the open status) and "count" (prints the track total).
+ *
+ * @param argc Argument count; at least 3.
+ * @param argv argv[1] mode, argv[2] database path, optional argv[3] track
+ *             count (default 1000) or, for "probe", the read-only flag,
+ *             and optional argv[4] the WAL flag for "correct".
+ * @return 0 on success, 2 for an unknown mode; failures abort.
+ */
 int main(int argc, char **argv)
 {
 	assert(argc >= 3);

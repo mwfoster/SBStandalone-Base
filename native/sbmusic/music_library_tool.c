@@ -22,6 +22,14 @@
 static volatile sig_atomic_t cancelled;
 static int job_status = -1, job_result = 2, job_directory = -1;
 
+/**
+ * @brief Writes the detached job's exit code receipt and releases the job
+ *        directory (atexit handler).
+ *
+ * In a detached scan child it flushes stdio, fsync()s stdout (result.json),
+ * writes "<job_result>\n" to the job's exit file, fsync()s and closes it.
+ * Does nothing for non-detached runs.
+ */
 static void finish_job(void)
 {
 	if (job_status >= 0) {
@@ -44,6 +52,20 @@ static void finish_job(void)
 		close(job_directory);
 }
 
+/**
+ * @brief Forks the scan into a detached session with its output redirected
+ *        into a fresh tmpfs job directory.
+ *
+ * Creates /dev/sbmusic-library-job (or /dev/shm/... in test builds) with
+ * result.json, scan.log and exit files, all created exclusively. The parent
+ * prints {"pid":N,"detached":true} and returns. The child calls setsid(),
+ * ignores SIGHUP, redirects stdin from /dev/null, stdout to result.json and
+ * stderr to scan.log, and registers finish_job() to write the exit receipt.
+ * The directory must not already exist, so only one job runs at a time.
+ *
+ * @return 0 in the parent after a successful fork, 2 on any setup failure,
+ *         -1 in the detached child, which continues with the scan.
+ */
 static int detach_scan(void)
 {
 #ifdef SB_MUSIC_LIBRARY_TESTING
@@ -106,12 +128,22 @@ static int detach_scan(void)
 	return -1;
 }
 
+/**
+ * @brief Requests cooperative cancellation (SIGTERM/SIGINT handler).
+ *
+ * @param sig Signal number (unused).
+ */
 static void cancel(int sig)
 {
 	(void)sig;
 	cancelled = 1;
 }
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point (CLOCK_MONOTONIC).
+ */
 static uint64_t clock_ms(void)
 {
 	struct timespec t;
@@ -119,18 +151,34 @@ static uint64_t clock_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Sleeps for 10 ms between polls.
+ */
 static void pause_ms(void)
 {
 	struct timespec t = {0, 10000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Writes untrusted text to stderr with control characters and DEL
+ *        replaced by '?'.
+ *
+ * @param text NUL-terminated text to log.
+ */
 static void log_text(const char *text)
 {
 	for (const unsigned char *p = (const unsigned char *)text; *p; p++)
 		fputc(*p >= 32 && *p != 127 ? *p : '?', stderr);
 }
 
+/**
+ * @brief Reads the process's peak resident set size from /proc/self/status.
+ *
+ * @param fallback Value returned when the file or the VmHWM line is
+ *                 unavailable (getrusage() ru_maxrss).
+ * @return Peak RSS in KiB (VmHWM), or @p fallback.
+ */
 static long resident_peak(long fallback)
 {
 	FILE *file = fopen("/proc/self/status", "r");
@@ -145,6 +193,14 @@ static long resident_peak(long fallback)
 	return value;
 }
 
+/**
+ * @brief Runs one synchronous library request and logs a failure to stderr.
+ *
+ * @param h Library handle used through sb_music_library_exchange().
+ * @param r Request to run; its request_id is assigned by the broker.
+ * @param v Receives the result.
+ * @return 1 when both the exchange and the request succeeded, 0 otherwise.
+ */
 static int exchange(sb_music_library *h, sb_ml_request *r, sb_ml_result *v)
 {
 	sb_ml_status got = sb_music_library_exchange(h, r, v);
@@ -158,6 +214,26 @@ static int exchange(sb_music_library *h, sb_ml_request *r, sb_ml_result *v)
 	return 1;
 }
 
+/**
+ * @brief Runs one offline library maintenance command on a mounted volume.
+ *
+ * Commands: init, open, integrity, scan, scan-detached, backup, restore,
+ * recover, migrate, rebuild and probe. Resolves the mount and its stable
+ * identity, opens the snapshot directory, restores the newest (restore: the
+ * previous) snapshot into a private tmpfs work database, optionally scans
+ * the volume, checks integrity, walks every browse list, and publishes a new
+ * snapshot only when content, schema or the command requires it. A JSON
+ * summary is printed to stdout on success. The work directory is removed on
+ * every path; persistent snapshots are never discarded. Mutating commands
+ * are refused outside Fab4 and test builds.
+ *
+ * @param argc Argument count; must be 6.
+ * @param argv argv[1] command, argv[2] mount path, argv[3] snapshot
+ *             directory name (.standalone-music*), argv[4] metadata helper
+ *             path, argv[5] maximum database size in MiB (1..64).
+ * @return 0 on success (or in the parent of a detached scan), 2 on usage
+ *         error or any failure.
+ */
 int main(int argc, char **argv)
 {
 	if (argc != 6) {

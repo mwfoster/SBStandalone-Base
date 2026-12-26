@@ -1,3 +1,4 @@
+/* Linux framebuffer capture and layout validation for the Virtual Radio. */
 #ifndef SB_REMOTE_FRAMEBUFFER_H
 #define SB_REMOTE_FRAMEBUFFER_H
 

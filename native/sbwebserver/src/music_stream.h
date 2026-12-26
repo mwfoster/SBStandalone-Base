@@ -1,3 +1,7 @@
+/*
+ * Music stream capability registry (music_stream.c): descriptors registered
+ * by sbbase over private IPC, read asynchronously on a worker thread.
+ */
 #ifndef SB_WEB_MUSIC_STREAM_H
 #define SB_WEB_MUSIC_STREAM_H
 #include "../../common/music_resource_ipc.h"
@@ -9,7 +13,7 @@ sb_stream_registry *sb_stream_registry_start(int enabled, int ipc);
 /* Called by existing web event loop; at most eight bounded messages per tick.
  * Peer loss revokes everything; no music listener or filesystem paths. */
 int sb_stream_registry_tick(sb_stream_registry *, uint64_t now);
-/* 200 admitted, 404 unknown, 410 revoked/expired, 503 busy. */
+/* 200 active, 404 unknown/reserved, 405 bad method, 410 revoked/expired. */
 int sb_stream_info(sb_stream_registry *,
 		   const unsigned char token[32],
 		   unsigned method,
@@ -21,7 +25,7 @@ uint64_t sb_stream_read(sb_stream_registry *,
 			uint64_t offset,
 			unsigned length,
 			uint64_t now);
-/* 0 pending, 1 ready; status200 or410/503/500. Data copied to caller. */
+/* 0 pending, 1 ready; status 200, 410, 500 or 503. Data copied to caller. */
 int sb_stream_result(sb_stream_registry *,
 		     uint64_t job,
 		     uint64_t now,

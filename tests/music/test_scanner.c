@@ -1,3 +1,8 @@
+/*
+ * Music scanner test driver: probes metadata of a single file, or runs a full
+ * scan of a /dev/shm directory into a library under a chosen fault scenario
+ * and prints scan, resource and query-latency statistics as JSON.
+ */
 #define _GNU_SOURCE
 #include "music_metadata.h"
 #include "music_scanner.h"
@@ -15,6 +20,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return CLOCK_MONOTONIC time in milliseconds.
+ */
 static uint64_t clock_ms(void)
 {
 	struct timespec t;
@@ -22,6 +32,12 @@ static uint64_t clock_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Counts the open file descriptors of this process.
+ *
+ * @return Number of entries in /proc/self/fd, excluding the descriptor used
+ *         by opendir() itself.
+ */
 static unsigned fd_count(void)
 {
 	DIR *dir = opendir("/proc/self/fd");
@@ -35,6 +51,11 @@ static unsigned fd_count(void)
 	return n - 1;
 }
 
+/**
+ * @brief Reads the process peak resident set size.
+ *
+ * @return VmHWM from /proc/self/status in KiB, or 0 if the line is absent.
+ */
 static unsigned peak_rss(void)
 {
 	FILE *f = fopen("/proc/self/status", "r");
@@ -48,6 +69,16 @@ static unsigned peak_rss(void)
 	return n;
 }
 
+/**
+ * @brief Mount reader that reports /dev/shm as mounted read-only.
+ *
+ * Reads the real mount table and sets read_only on the /dev/shm row; used
+ * by the "readonly-media" scenario.
+ *
+ * @param context Unused reader context.
+ * @param table Mount table filled by sb_storage_read_mounts().
+ * @return Status of sb_storage_read_mounts().
+ */
 static sb_storage_status readonly_mounts(void *context,
 					 sb_storage_mounts *table)
 {
@@ -60,6 +91,11 @@ static sb_storage_status readonly_mounts(void *context,
 	return status;
 }
 
+/**
+ * @brief Reads the number of bytes this process caused to be written.
+ *
+ * @return write_bytes from /proc/self/io, or 0 if it cannot be read.
+ */
 static uint64_t write_bytes(void)
 {
 	FILE *f = fopen("/proc/self/io", "r");
@@ -74,6 +110,14 @@ static uint64_t write_bytes(void)
 	return n;
 }
 
+/**
+ * @brief SQLite VFS write() replacement that always fails with EIO.
+ *
+ * @param fd Ignored.
+ * @param data Ignored.
+ * @param n Ignored.
+ * @return Always -1 with errno set to EIO.
+ */
 static ssize_t fail_write(int fd, const void *data, size_t n)
 {
 	(void)fd;
@@ -83,18 +127,41 @@ static ssize_t fail_write(int fd, const void *data, size_t n)
 	return -1;
 }
 
+/**
+ * @brief SQLite VFS pwrite()/pwrite64() replacement that always fails.
+ *
+ * @param fd Ignored.
+ * @param data Ignored.
+ * @param n Ignored.
+ * @param at Ignored.
+ * @return Always -1 with errno set to EIO.
+ */
 static ssize_t fail_pwrite(int fd, const void *data, size_t n, off_t at)
 {
 	(void)at;
 	return fail_write(fd, data, n);
 }
 
+/**
+ * @brief Sleeps the calling thread for the given number of milliseconds.
+ *
+ * @param ms Sleep duration in milliseconds.
+ */
 static void pause_ms(unsigned ms)
 {
 	struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Requests a scan, retrying every millisecond while the scanner is
+ *        busy.
+ *
+ * @param s Scanner handle.
+ * @param id Scan request identifier.
+ * @param initial Non-zero for an initial (full) scan.
+ * @return First non-busy result of sb_music_scan_request().
+ */
 static sb_scan_code request_scan(sb_music_scanner *s, uint64_t id, int initial)
 {
 	sb_scan_code code;
@@ -103,6 +170,13 @@ static sb_scan_code request_scan(sb_music_scanner *s, uint64_t id, int initial)
 	return code;
 }
 
+/**
+ * @brief Writes a string to stdout as a quoted JSON string.
+ *
+ * Escapes quotes and backslashes and silently drops control characters.
+ *
+ * @param s NUL-terminated string to print.
+ */
 static void json(const char *s)
 {
 	putchar('"');
@@ -116,6 +190,12 @@ static void json(const char *s)
 	putchar('"');
 }
 
+/**
+ * @brief Waits for the next library result, polling with a 10 s timeout.
+ *
+ * @param h Library handle.
+ * @return The received result (typically the open result).
+ */
 static sb_ml_result wait_db(sb_music_library *h)
 {
 	sb_ml_result r;
@@ -129,6 +209,15 @@ static sb_ml_result wait_db(sb_music_library *h)
 	}
 }
 
+/**
+ * @brief Runs one synchronous library request, retrying while busy.
+ *
+ * Asserts that the exchange status matches the result status.
+ *
+ * @param h Library handle.
+ * @param r Request to send.
+ * @return The worker's result; may carry an error status.
+ */
 static sb_ml_result exchange(sb_music_library *h, sb_ml_request *r)
 {
 	sb_ml_result result = {0};
@@ -150,6 +239,16 @@ typedef struct {
 	double samples[4096];
 } query_loop;
 
+/**
+ * @brief Thread body that issues one-row track queries every 10 ms.
+ *
+ * Runs until q->stop is set under q->lock. Successful query latencies are
+ * kept in a 4096-entry reservoir sample; conflicts are counted. Any status
+ * other than OK, CONFLICT, CANCELLED or OFFLINE fails an assertion.
+ *
+ * @param context Pointer to the shared query_loop state.
+ * @return Always NULL.
+ */
 static void *queries(void *context)
 {
 	query_loop *q = context;
@@ -191,12 +290,37 @@ static void *queries(void *context)
 	return NULL;
 }
 
+/**
+ * @brief qsort() comparator for ascending doubles.
+ *
+ * @param a Pointer to the first double.
+ * @param b Pointer to the second double.
+ * @return Negative, zero or positive as *a is less than, equal to or
+ *         greater than *b.
+ */
 static int compare(const void *a, const void *b)
 {
 	double x = *(const double *)a, y = *(const double *)b;
 	return x < y ? -1 : x > y;
 }
 
+/**
+ * @brief Runs the scanner scenario selected on the command line.
+ *
+ * "probe FILE" parses one file and prints its metadata as JSON. Otherwise the
+ * usage is MODE DIR DB HELPER INITIAL [ACTION]: DIR must be under /dev/shm.
+ * MODE "generation2", "readonly-media", "readonly-db", "db-fail" (SQLite
+ * writes fail with EIO) and "stale" (a stale media snapshot must not undo
+ * revocation) alter the setup. ACTION "queries" runs concurrent queries;
+ * "cancel", "remove" and "stop" act on the scan after 20 ms; "twice" runs
+ * a second incremental scan. Also verifies that disabled or unapproved
+ * scanners are refused, that only one request is accepted at a time, and
+ * that no descriptors leak. Prints statistics as JSON.
+ *
+ * @param argc Argument count; at least 3, or 6 for scan modes.
+ * @param argv Argument vector as described above.
+ * @return 0 when all assertions pass.
+ */
 int main(int argc, char **argv)
 {
 	assert(argc >= 3);

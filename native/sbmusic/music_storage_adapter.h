@@ -1,3 +1,6 @@
+/* Public interface of the Fab4 storage adapter, which turns hotplug hints
+ * and discovery results into storage model updates.
+ */
 #ifndef SB_MUSIC_STORAGE_ADAPTER_H
 #define SB_MUSIC_STORAGE_ADAPTER_H
 #include "music_storage.h"

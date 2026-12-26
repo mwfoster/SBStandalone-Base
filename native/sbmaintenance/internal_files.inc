@@ -3,6 +3,13 @@
 #include "../common/descriptor_walk.h"
 #include "../common/sha256.h"
 
+/**
+ * @brief Returns the staging directory for files to install.
+ *
+ * Test builds honour SB_TEST_INSTALL_STAGE.
+ *
+ * @return Pointer to a static or environment string; never NULL.
+ */
 static const char *internal_stage(void)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -13,6 +20,16 @@ static const char *internal_stage(void)
 	return "/mnt/storage/standalonebase/wp4a2b-backup";
 }
 
+/**
+ * @brief Tests whether a path is a whitelisted install target.
+ *
+ * Accepts the fixed list of init scripts, applet files and helper binaries
+ * (prefixed by SB_TEST_INSTALL_TARGET in test builds), plus any service role
+ * binary under the applet generations/ directory.
+ *
+ * @param path Absolute path to test.
+ * @return 1 when path may be installed or removed, else 0.
+ */
 static int internal_target(const char *path)
 {
 	static const char *targets[] = {
@@ -79,8 +96,18 @@ static int internal_target(const char *path)
 	return 0;
 }
 
-/* Never replace an executable path that a live process still names. An
- * unreadable proc entry is not proof of absence. No service is signalled. */
+/**
+ * @brief Tests whether any live process runs the given executable path.
+ *
+ * Never replace an executable path that a live process still names. An
+ * unreadable /proc entry is not proof of absence, so it counts as active
+ * unless the process is gone or is a kernel thread (empty maps file). No
+ * service is signalled.
+ *
+ * @param target Executable path to look for (also matched with a
+ *               " (deleted)" suffix).
+ * @return 1 when the path is (or may be) in use, 0 when provably unused.
+ */
 static int internal_active_target(const char *target)
 {
 	DIR *dir = opendir("/proc");
@@ -150,6 +177,15 @@ static int internal_active_target(const char *target)
 	return active;
 }
 
+/**
+ * @brief Validates the syntax of an absolute path.
+ *
+ * Rejects relative paths, paths of 900 bytes or more, empty, "." or ".."
+ * components, a trailing slash, backslashes and control characters.
+ *
+ * @param path Path to check; may be NULL.
+ * @return 1 when the path is acceptable, else 0.
+ */
 static int internal_syntax(const char *path)
 {
 	if (!path || path[0] != '/' || strlen(path) >= 900 ||
@@ -165,6 +201,14 @@ static int internal_syntax(const char *path)
 	return 1;
 }
 
+/**
+ * @brief Tests whether a path lies within an allowed staging directory.
+ *
+ * Production builds also accept the wp4a3b-backup music staging directory.
+ *
+ * @param path Absolute path to test.
+ * @return 1 when path is the staging directory or below it, else 0.
+ */
 static int internal_staged(const char *path)
 {
 	size_t n = strlen(internal_stage());
@@ -179,6 +223,16 @@ static int internal_staged(const char *path)
 #endif
 }
 
+/**
+ * @brief Opens a path component by component without following symlinks.
+ *
+ * Production builds first require the root filesystem to be the expected
+ * unionfs overlay. The walk stays on the root's device.
+ *
+ * @param path Absolute path accepted by internal_syntax().
+ * @param directory Nonzero to require a directory, zero for a file.
+ * @return Open descriptor owned by the caller, or -1 on failure.
+ */
 static int internal_open(const char *path, int directory)
 {
 	if (!internal_syntax(path))
@@ -201,6 +255,14 @@ static int internal_open(const char *path, int directory)
 	return sb_descriptor_walk(root, path + 1, directory, st.st_dev, 1, 0);
 }
 
+/**
+ * @brief Tests whether an open file is owned by the effective user and not
+ * group/world writable.
+ *
+ * @param fd Descriptor to check.
+ * @param directory Nonzero to require a directory, zero for a regular file.
+ * @return 1 when trusted, else 0.
+ */
 static int internal_trusted(int fd, int directory)
 {
 	struct stat st;
@@ -209,6 +271,14 @@ static int internal_trusted(int fd, int directory)
 	       (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
 }
 
+/**
+ * @brief Opens the trusted parent directory of a path.
+ *
+ * @param path Absolute path accepted by internal_syntax().
+ * @param leaf Receives the final path component (less than 256 bytes).
+ * @return Directory descriptor owned by the caller, or -1 on failure or when
+ *         the parent is untrusted.
+ */
 static int internal_parent(const char *path, char leaf[256])
 {
 	if (!internal_syntax(path))
@@ -228,6 +298,15 @@ static int internal_parent(const char *path, char leaf[256])
 	return fd;
 }
 
+/**
+ * @brief Implements "sync-internal": fsyncs one whitelisted file or directory.
+ *
+ * Allowed paths are staged paths, install targets and a fixed set of parent
+ * directories. Never calls a global sync().
+ *
+ * @param path Absolute path to fsync.
+ * @return 0 on success, 2 when not allowed, untrusted or fsync fails.
+ */
 static int internal_sync(const char *path)
 {
 	if (!internal_syntax(path))
@@ -266,6 +345,16 @@ static int internal_sync(const char *path)
 	return ok ? 0 : 2;
 }
 
+/**
+ * @brief Computes the SHA-256 of an open trusted regular file.
+ *
+ * Reads from the current offset to EOF and fails if the size or mtime changed
+ * while reading. Files larger than 2 MiB are rejected.
+ *
+ * @param fd Open file descriptor; its offset is advanced.
+ * @param digest Receives 64 lowercase hex digits and a NUL.
+ * @return 1 on success, 0 on failure.
+ */
 static int internal_digest_fd(int fd, char digest[65])
 {
 	struct stat before, after;
@@ -298,6 +387,15 @@ static int internal_digest_fd(int fd, char digest[65])
 	return 1;
 }
 
+/**
+ * @brief Tests whether two stat results describe the same unchanged file.
+ *
+ * Compares device, inode, size, mode, owner, group, mtime and ctime.
+ *
+ * @param a First stat result.
+ * @param b Second stat result.
+ * @return 1 when all compared fields are equal, else 0.
+ */
 static int internal_unchanged(const struct stat *a, const struct stat *b)
 {
 	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
@@ -309,6 +407,23 @@ static int internal_unchanged(const struct stat *a, const struct stat *b)
 	       a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+/**
+ * @brief Implements "install-file": atomically installs a staged file.
+ *
+ * Copies a trusted staged source (at most 2 MiB) to a mkstemp() temporary in
+ * the target's trusted parent directory, sets the source owner, the given
+ * mode and the source timestamps, fsyncs it, and renameat()s it over the
+ * target, then fsyncs the parent. Refuses when the target is in use, is not
+ * a trusted regular file, already exists under generations/, changed during
+ * the copy, or does not match the expected digest.
+ *
+ * @param source Staged source path.
+ * @param target Whitelisted destination path.
+ * @param mode Permission bits for the installed file (at most 0777).
+ * @param expected Optional precondition: "absent", a 64-hex-digit SHA-256 of
+ *                 the current target, or NULL for none.
+ * @return 0 on success, 2 on any refusal or failure.
+ */
 static int internal_copy(const char *source,
 			 const char *target,
 			 uint64_t mode,
@@ -460,6 +575,15 @@ static int internal_copy(const char *source,
 	return ok ? 0 : 2;
 }
 
+/**
+ * @brief Implements "remove-file": unlinks a whitelisted target.
+ *
+ * Refuses when the target is in use or is not a trusted regular file. The
+ * parent directory is fsynced before and after the unlink.
+ *
+ * @param target Whitelisted path to remove.
+ * @return 0 on success or when already absent, 2 otherwise.
+ */
 static int internal_remove(const char *target)
 {
 	if (!internal_target(target))
@@ -486,6 +610,12 @@ static int internal_remove(const char *target)
 	return ok ? 0 : 2;
 }
 
+/**
+ * @brief Tests whether a path is on the read-only audit hash list.
+ *
+ * @param path Absolute path to test.
+ * @return 1 when the path may be hashed for audit, else 0.
+ */
 static int internal_audit(const char *path)
 {
 	const char *paths[] = {
@@ -511,6 +641,12 @@ static int internal_audit(const char *path)
 	return 0;
 }
 
+/**
+ * @brief Implements "sha256-internal": prints the SHA-256 of an allowed file.
+ *
+ * @param path Staged, install-target or audit path to hash.
+ * @return 0 after printing the hex digest, 2 on refusal or failure.
+ */
 static int internal_sha256(const char *path)
 {
 	if (!internal_staged(path) && !internal_target(path) &&

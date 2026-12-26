@@ -17,8 +17,13 @@
 #include <direct.h>
 #endif
 /**
- * @brief Handle dir.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the directory that holds the webserver configuration files.
+ *
+ * Uses SBWEBSERVER_CONFIG_DIR when set and non-empty, otherwise
+ * /mnt/storage/sbwebserver when /mnt/storage is writable, otherwise
+ * /tmp/sbwebserver. The directory is not created here.
+ *
+ * @return Pointer to the environment value or a string literal; never NULL.
  */
 static const char *dir(void)
 {
@@ -31,8 +36,16 @@ static const char *dir(void)
 }
 
 /**
- * @brief Handle settings load.
- * @param s Object referenced by s.
+ * @brief Loads the webserver settings from settings.conf, applying defaults.
+ *
+ * Resets every field to its default first (port 80, enabled, autostart, name
+ * "Squeezebox Radio", external artwork fallback enabled with a 3 s timeout and
+ * 512 KiB limit, 300 s terminal idle timeout, catalog sync off), then overrides
+ * them from key=value lines when the file exists. Out-of-range values for the
+ * idle timeout, artwork timeout, artwork size limit and port are replaced by
+ * their defaults. A missing file leaves the defaults.
+ *
+ * @param s Settings structure to fill; must not be NULL.
  */
 void settings_load(Settings *s)
 {
@@ -103,9 +116,17 @@ void settings_load(Settings *s)
 }
 
 /**
- * @brief Handle settings save.
- * @param s Object referenced by s.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Writes the settings atomically to settings.conf.
+ *
+ * Creates the configuration directory if needed, writes and fsyncs
+ * settings.conf.tmp, then renames it over settings.conf. Catalog sync is stored
+ * as an explicit opt-in flag because unsigned remote catalogs can carry
+ * executable updates (SB-001). Rejects a name containing CR or LF so it cannot
+ * inject extra keys.
+ *
+ * @param s Settings to store; must not be NULL.
+ * @return 0 on success, -1 when the name is invalid, the temporary file cannot
+ *         be written or closed, or the rename fails.
  */
 int settings_save(const Settings *s)
 {

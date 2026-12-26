@@ -1,5 +1,3 @@
-#include "auth.h"
-#include "../../common/run_dir.h"
 /*
  * Virtual Radio sessions, remote input queues and capture coordination.
  *
@@ -7,6 +5,9 @@
  * delivers controls to the real interface. Uses remote_framebuffer.c for LCD
  * capture and auth.c to protect access and suppress protected PIN screens.
  */
+
+#include "auth.h"
+#include "../../common/run_dir.h"
 
 #define _POSIX_C_SOURCE 200809L
 #include "remote.h"
@@ -61,10 +62,11 @@ static struct {
 } R;
 
 /**
- * @brief Handle eq.
- * @param a Input value for a.
- * @param b Input text for b.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Compares a Mongoose string with a C string for exact equality.
+ *
+ * @param a Length-delimited string to test.
+ * @param b NUL-terminated string to compare against.
+ * @return 1 when equal, 0 otherwise.
  */
 static int eq(struct mg_str a, const char *b)
 {
@@ -72,10 +74,11 @@ static int eq(struct mg_str a, const char *b)
 }
 
 /**
- * @brief Handle json reply.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param b Input text for b.
+ * @brief Sends a JSON reply with no-store and Connection: close headers.
+ *
+ * @param c Connection to reply on.
+ * @param code HTTP status code.
+ * @param b JSON body, sent verbatim.
  */
 static void json_reply(struct mg_connection *c, int code, const char *b)
 {
@@ -90,10 +93,14 @@ static void json_reply(struct mg_connection *c, int code, const char *b)
 }
 
 /**
- * @brief Handle json error.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param m Input text for m.
+ * @brief Sends a JSON error reply {"error":"m"}.
+ *
+ * Escapes quotes and backslashes, drops control characters and truncates
+ * the message to fit a 500-byte body.
+ *
+ * @param c Connection to reply on.
+ * @param code HTTP status code.
+ * @param m Error message.
  */
 static void json_error(struct mg_connection *c, int code, const char *m)
 {
@@ -110,11 +117,13 @@ static void json_error(struct mg_connection *c, int code, const char *m)
 }
 
 /**
- * @brief Handle field.
- * @param b Input value for b.
- * @param k Input text for k.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Copies a top-level string member of a JSON body into a buffer.
+ *
+ * @param b JSON document.
+ * @param k Member name without the "$." prefix.
+ * @param out Receives the value, truncated to fit, or an empty string when
+ *            the member is missing or not a string.
+ * @param n Size of @p out in bytes.
  */
 static void field(struct mg_str b, const char *k, char *out, size_t n)
 {
@@ -129,9 +138,11 @@ static void field(struct mg_str b, const char *k, char *out, size_t n)
 }
 
 /**
- * @brief Handle origin ok.
- * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks that the request is same-origin; wraps auth_origin_ok().
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 when same-origin or without Origin, 0 otherwise.
  */
 static int origin_ok(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -139,9 +150,10 @@ static int origin_ok(struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle loopback.
- * @param c Mongoose connection handling the request.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether the peer is exactly 127.0.0.1 or ::1.
+ *
+ * @param c Connection to inspect.
+ * @return 1 for a loopback peer, 0 otherwise.
  */
 static int loopback(struct mg_connection *c)
 {
@@ -153,9 +165,10 @@ static int loopback(struct mg_connection *c)
 }
 
 /**
- * @brief Handle capability ok.
- * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks the X-Remote-Capability header against the stored secret.
+ *
+ * @param m Parsed HTTP request.
+ * @return 1 when the header equals the capability, 0 otherwise.
  */
 static int capability_ok(struct mg_http_message *m)
 {
@@ -165,10 +178,14 @@ static int capability_ok(struct mg_http_message *m)
 }
 
 /**
- * @brief Handle remote internal authorized.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether a request comes from the trusted Jive applet.
+ *
+ * The caller must connect over loopback and present the capability token
+ * from remote.capability.
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 when trusted, 0 otherwise.
  */
 int remote_internal_authorized(struct mg_connection *c,
 			       struct mg_http_message *m)
@@ -177,9 +194,10 @@ int remote_internal_authorized(struct mg_connection *c,
 }
 
 /**
- * @brief Validate id.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks a Virtual Radio client identifier.
+ *
+ * @param s Identifier to check.
+ * @return 1 when it is 8-48 characters of [A-Za-z0-9_-], 0 otherwise.
  */
 static int valid_id(const char *s)
 {
@@ -193,10 +211,14 @@ static int valid_id(const char *s)
 }
 
 /**
- * @brief Handle lease.
- * @param id Identifier of the requested item.
- * @param create Numeric value for create.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds, or optionally creates, the lease for a client identifier.
+ *
+ * Expired leases are cleared while scanning.
+ *
+ * @param id Client identifier.
+ * @param create Nonzero to claim a free slot when no lease exists.
+ * @return Pointer into the static lease table, or NULL when not found and
+ *         either @p create is zero or all REMOTE_CLIENTS slots are in use.
  */
 static Lease *lease(const char *id, int create)
 {
@@ -221,8 +243,9 @@ static Lease *lease(const char *id, int create)
 }
 
 /**
- * @brief Handle active leases.
- * @return Value produced by the operation.
+ * @brief Counts unexpired Virtual Radio leases.
+ *
+ * @return Number of active leases (0 to REMOTE_CLIENTS).
  */
 static unsigned active_leases(void)
 {
@@ -235,8 +258,10 @@ static unsigned active_leases(void)
 }
 
 /**
- * @brief Handle bmp requested.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether any active client needs the BMP fallback frame.
+ *
+ * @return 1 when a client uses the "bmp" source, or "auto" during a
+ *         framebuffer fallback window, 0 otherwise.
  */
 static int bmp_requested(void)
 {
@@ -251,7 +276,11 @@ static int bmp_requested(void)
 }
 
 /**
- * @brief Handle marker.
+ * @brief Updates the run-directory files that tell Jive to serve the remote.
+ *
+ * Creates the remote-active marker while leases exist. Removes it and the
+ * BMP fallback file when no lease is active or a pairing PIN is on screen, so
+ * protected screens are never exported.
  */
 static void marker(void)
 {
@@ -280,8 +309,11 @@ static void marker(void)
 }
 
 /**
- * @brief Handle random token.
- * @param out Destination buffer for the result.
+ * @brief Generates a 64-character hex capability token from /dev/urandom.
+ *
+ * Falls back to "unavailable-<time>" when /dev/urandom cannot be read.
+ *
+ * @param out Receives the NUL-terminated token.
  */
 static void random_token(char out[65])
 {
@@ -299,8 +331,14 @@ static void random_token(char out[65])
 }
 
 /**
- * @brief Initialize remote.
- * @param dir Input text for dir.
+ * @brief Initializes Virtual Radio state and loads or creates the capability.
+ *
+ * Reads remote.capability from @p dir; when it is missing or shorter than 32
+ * characters, a new token is generated and written with mode 0600. Stale
+ * marker and BMP files are removed.
+ *
+ * @param dir Configuration directory, or NULL/empty for
+ *            /mnt/storage/standalonebase.
  */
 void remote_init(const char *dir)
 {
@@ -333,7 +371,7 @@ void remote_init(const char *dir)
 }
 
 /**
- * @brief Release resources owned by remote.
+ * @brief Frees capture buffers and removes the marker and BMP files.
  */
 void remote_free(void)
 {
@@ -343,7 +381,7 @@ void remote_free(void)
 }
 
 /**
- * @brief Handle remote tick.
+ * @brief Periodic hook that refreshes the remote-active marker.
  */
 void remote_tick(void)
 {
@@ -351,10 +389,14 @@ void remote_tick(void)
 }
 
 /**
- * @brief Handle session id.
- * @param m HTTP request message.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reads the client identifier from the JSON body or query string.
+ *
+ * The body member "client" is preferred; the "client" query variable is the
+ * fallback.
+ *
+ * @param m Parsed HTTP request.
+ * @param out Receives the identifier (possibly truncated).
+ * @return 1 when the identifier is valid per valid_id(), 0 otherwise.
  */
 static int session_id(struct mg_http_message *m, char out[49])
 {
@@ -370,10 +412,15 @@ static int session_id(struct mg_http_message *m, char out[49])
 }
 
 /**
- * @brief Handle session.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param readonly Numeric value for readonly.
+ * @brief Handles POST /api/remote/session: creates or renews a lease.
+ *
+ * The lease lasts LEASE_SECONDS and records the requested capture source
+ * ("auto", "fb0", "fb1" or "bmp"; anything else becomes "auto").
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request.
+ * @param readonly Nonzero when management is read-only; reported to the
+ *                 client only.
  */
 static void
 handle_session(struct mg_connection *c, struct mg_http_message *m, int readonly)
@@ -410,10 +457,15 @@ handle_session(struct mg_connection *c, struct mg_http_message *m, int readonly)
 }
 
 /**
- * @brief Validate control.
- * @param c Input text for c.
- * @param p Input text for p.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a control name and press phase form an allowed event.
+ *
+ * Buttons accept "short", volume keys also "repeat", and all but the encoder
+ * rotations accept "long". Fab4 builds also accept touch_X_Y within 480x272
+ * with phase down, drag, up, tap or hold.
+ *
+ * @param c Control name.
+ * @param p Phase name.
+ * @return 1 when allowed, 0 otherwise.
  */
 static int valid_control(const char *c, const char *p)
 {
@@ -461,9 +513,11 @@ static int valid_control(const char *c, const char *p)
 }
 
 /**
- * @brief Validate source.
- * @param s Input text for s.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks a capture source name from the frame query string.
+ *
+ * @param s Source name.
+ * @return 1 for auto, fb0, fb1, fb0p0, fb0p1, fb1p0, fb1p1 or bmp,
+ *         0 otherwise.
  */
 static int valid_source(const char *s)
 {
@@ -473,10 +527,17 @@ static int valid_source(const char *s)
 }
 
 /**
- * @brief Handle input.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param readonly Numeric value for readonly.
+ * @brief Handles POST /api/remote/input: queues one remote-control event.
+ *
+ * Rejects the event while firmware authorization locks remote controls
+ * (also flushing the queue), in read-only mode, for cross-origin requests and
+ * without an active lease. Sequence numbers at or below the last accepted one
+ * are acknowledged as duplicates. Limited to 30 events per second per client
+ * and REMOTE_QUEUE - 1 queued events.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed request with JSON {client, control, phase, sequence}.
+ * @param readonly Nonzero when management is read-only.
  */
 static void
 handle_input(struct mg_connection *c, struct mg_http_message *m, int readonly)
@@ -546,9 +607,13 @@ handle_input(struct mg_connection *c, struct mg_http_message *m, int readonly)
 }
 
 /**
- * @brief Handle raw frame.
- * @param c Mongoose connection handling the request.
- * @param f Open stream to process.
+ * @brief Sends a captured frame as raw pixels with describing headers.
+ *
+ * Headers carry size, format (RGB565 or BGRX8888), orientation, sequence,
+ * timestamp and capture time. The connection is closed after sending.
+ *
+ * @param c Connection to reply on.
+ * @param f Captured frame; f->pixels must hold f->length bytes.
  */
 static void raw_frame(struct mg_connection *c, RemoteFrame *f)
 {
@@ -582,11 +647,16 @@ static void raw_frame(struct mg_connection *c, RemoteFrame *f)
 }
 
 /**
- * @brief Serve bmp.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param after Numeric value for after.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Serves the Jive-written BMP fallback screenshot.
+ *
+ * The sequence number advances whenever the file's mtime or size changes.
+ * Replies 204 when the client already has the current sequence.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request.
+ * @param after Sequence number the client already displays.
+ * @return 0 when a reply was sent, -1 when no usable BMP exists (the reason is
+ *         stored in R.last_error and nothing is sent).
  */
 static int serve_bmp(struct mg_connection *c,
 		     struct mg_http_message *m,
@@ -627,9 +697,15 @@ static int serve_bmp(struct mg_connection *c,
 }
 
 /**
- * @brief Handle frame.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
+ * @brief Handles GET /api/remote/frame: returns the current LCD frame.
+ *
+ * Requires an active lease and refuses (423) while a pairing PIN is shown.
+ * For source "auto", a failed framebuffer capture falls back to the BMP file
+ * and keeps preferring it for 5 seconds. Replies 204 when the frame sequence
+ * equals the client's "after" value.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed request with client, source and after query variables.
  */
 static void handle_frame(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -685,8 +761,13 @@ static void handle_frame(struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle status.
- * @param c Mongoose connection handling the request.
+ * @brief Sends the Virtual Radio status JSON.
+ *
+ * Reports platform, active clients, BMP demand, whether the Jive bridge
+ * heartbeat is younger than 4 seconds, frame sequence, queue depth and the
+ * last capture error.
+ *
+ * @param c Connection to reply on.
  */
 static void status(struct mg_connection *c)
 {
@@ -715,8 +796,14 @@ static void status(struct mg_connection *c)
 }
 
 /**
- * @brief Handle actions.
- * @param c Mongoose connection handling the request.
+ * @brief Drains queued remote-control events for the Jive bridge.
+ *
+ * Replies text/plain with "@bmp" and "@protected" status lines followed by
+ * one "control<TAB>phase<TAB>sequence" line per event, as many as fit in
+ * 4 KiB. The queue is flushed first while firmware authorization locks remote
+ * controls.
+ *
+ * @param c Connection to reply on.
  */
 static void actions(struct mg_connection *c)
 {
@@ -749,11 +836,16 @@ static void actions(struct mg_connection *c)
 }
 
 /**
- * @brief Handle remote handle.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param readonly Numeric value for readonly.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Dispatches a Virtual Radio API request and sends the reply.
+ *
+ * /api/remote/actions is reserved for the trusted Jive bridge. Other
+ * /api/remote/ endpoints are session (POST), input (POST), frame (GET) and
+ * status (GET); bodies over 512 bytes are rejected with 413.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request.
+ * @param readonly Nonzero when management is read-only.
+ * @return 1 when the URI is a remote endpoint and was answered, 0 otherwise.
  */
 int remote_handle(struct mg_connection *c,
 		  struct mg_http_message *m,

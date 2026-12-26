@@ -1,4 +1,7 @@
-/* Explicit production test-session bootstrap. Never registers mock adapters. */
+/* Music runtime bootstrap for main.c: command-line flags, validated media and
+ * database roots, library open/scan, browse and playback construction, network
+ * music mode, and periodic media/TinySC revocation checks. Explicit production
+ * test-session bootstrap. Never registers mock adapters. */
 #include "music_scanner.h"
 #include "music_snapshot.h"
 #include "music_snapshot_view.h"
@@ -26,6 +29,22 @@ static struct {
 } music_runtime = {
 	.resource_fd = -1, .media_root = {.fd = -1}, .db_root = {.fd = -1}};
 
+/**
+ * @brief Parses one --music-* command-line option.
+ *
+ * Boolean flags (--music-network, --music-open-check, --music-open,
+ * --music-init, --music-idle-only, --music-browse-only, --music-scan-only,
+ * --music-scan) may appear once. Path options (--music-root,
+ * --music-database, --music-helper, --music-store, --music-source-id) take a
+ * non-empty value once. Numeric options take --music-db-limit-mib (1..64),
+ * --music-resource-fd (>= 3) and --music-http-port (1..65535).
+ *
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param index Index of the option; advanced past a consumed value.
+ * @return 1 when the option was consumed, 0 when it is not a music option,
+ *         -1 when it is repeated, missing its value or the value is invalid.
+ */
 static int music_runtime_argument(int argc, char **argv, int *index)
 {
 	const char *flag = argv[*index];
@@ -118,6 +137,16 @@ static int music_runtime_argument(int argc, char **argv, int *index)
 	return 1;
 }
 
+/**
+ * @brief Blocks up to 5 seconds for the next library result.
+ *
+ * Polls every millisecond and gives up early when the daemon stops running.
+ * Startup only; never call from the event loop.
+ *
+ * @param result Receives the library result.
+ * @return 1 when a result arrived with SB_ML_OK status, 0 on timeout,
+ *         shutdown or failure.
+ */
 static int runtime_wait(sb_ml_result *result)
 {
 	uint64_t until = np_monotonic_ms() + 5000;
@@ -132,6 +161,21 @@ static int runtime_wait(sb_ml_result *result)
 	return received == SB_ML_OK && result->status == SB_ML_OK;
 }
 
+/**
+ * @brief Prepares the persistent snapshot store for browse-only or idle mode.
+ *
+ * Snapshots serve browse-only catalogues and idle-gated playback; idle-only
+ * constructs the playback controller without scanning or autoplay. Validates
+ * the mount at the music root, opens the snapshot from the store directory,
+ * extracts it into a fresh private directory on the /dev tmpfs and rejects a
+ * damaged store (explicit recovery comes first). On success the extracted
+ * database is opened read-only via music_runtime.database. Browse-only closes
+ * the media root because it never opens media files.
+ *
+ * @return 1 when the store is ready, 0 when the mode or options do not allow a
+ *         store or any validation or extraction step fails (temporary files
+ *         are removed).
+ */
 static int runtime_store_roots(void)
 {
 	/* Snapshots serve browse-only catalogues and idle-gated playback.
@@ -246,6 +290,21 @@ static int runtime_store_roots(void)
 	return 1;
 }
 
+/**
+ * @brief Validates the media scope and the private RAM database location.
+ *
+ * Delegates to runtime_store_roots() when --music-store is given. Otherwise
+ * the database must be one of the fixed test paths under
+ * /dev/standalone-music-test (an existing private file for --music-open, or
+ * absent for creation; an existing database is never replaced), its parent a
+ * 0700 tmpfs directory of at most 8 MiB, and the root a directory under a
+ * /media mount. The media is registered in a fresh storage model, scoped to
+ * the selected directory and, with --music-source-id, pinned to its recorded
+ * source identity (never guessed from names or tags). The scan helper must be
+ * a safe executable when scanning.
+ *
+ * @return 1 when roots are validated and stored in music_runtime, 0 otherwise.
+ */
 static int runtime_roots(void)
 {
 	if (music_runtime.store)
@@ -394,8 +453,17 @@ static int runtime_roots(void)
 	return 1;
 }
 
-/* Startup-only evidence. Not decoder proof, not a disappearance shortcut.
- * GUI/service restart fencing must independently precede idle acknowledgement.
+/**
+ * @brief Detects which native streaming daemons are absent at startup.
+ *
+ * Startup-only evidence: not decoder proof and not a disappearance shortcut.
+ * GUI or service restart fencing must independently precede idle
+ * acknowledgement. Scans /proc for Spotify (spotify-super*, librespot,
+ * ogg-http-bridge*) and Qobuz (qobuzconnect*) process names.
+ *
+ * @return Mask of SB_OWNER_SPOTIFY and SB_OWNER_QOBUZ bits whose daemons were
+ *         not found; 0 when /proc cannot be read reliably or has over 4096
+ *         entries.
  */
 static unsigned runtime_native_absence(void)
 {
@@ -444,7 +512,16 @@ static unsigned runtime_native_absence(void)
 	return absent;
 }
 
-/* Shared by serving startup and the listener-free recovery qualification. */
+/**
+ * @brief Starts the library worker on the configured database and source.
+ *
+ * Shared by serving startup and the listener-free recovery qualification.
+ * Opens read-only for existing databases (with snapshot refresh for stores)
+ * and registers music_media_snapshot as the single source. Blocks up to 5
+ * seconds for startup.
+ *
+ * @return 1 when the library is open and the source accepted, 0 otherwise.
+ */
 static int runtime_open_library(void)
 {
 	sb_ml_options options = {0};
@@ -478,6 +555,16 @@ static int runtime_open_library(void)
 	       result.status == SB_ML_OK;
 }
 
+/**
+ * @brief Runs the read-only existing-library qualification
+ * (--music-open-check).
+ *
+ * Validates the roots, opens the library, runs an integrity check and a
+ * summary, closes and destroys the library, and prints a JSON result line to
+ * stdout. No scan and no listeners are started.
+ *
+ * @return 1 when every step passed, 0 otherwise (a failure is logged).
+ */
 static int runtime_open_check(void)
 {
 	music_runtime.open_existing = 1;
@@ -540,6 +627,16 @@ static int runtime_open_check(void)
 	return ok;
 }
 
+/**
+ * @brief Reports whether music playback is admitted on this device right now.
+ *
+ * In network-only mode on generic targets this requires a verified board and
+ * firmware profile; on RG35XXH there is no on-device TinySC to arbitrate with,
+ * so network mode is always allowed (decoder and ownership admission stay
+ * mandatory). Otherwise the TinySC lifecycle must allow music.
+ *
+ * @return Nonzero when allowed, 0 otherwise.
+ */
 static int music_safety_allowed(void)
 {
 #if !defined(SB_TARGET_FAB4) && !defined(SB_TARGET_RG35XXH)
@@ -555,6 +652,18 @@ static int music_safety_allowed(void)
 	return sb_ts_music_allowed(tinysc_lifecycle);
 }
 
+/**
+ * @brief Starts network-only Music playback (no SQLite, no local media).
+ *
+ * Requires the ownership bridge, an HTTP port and no local-library options.
+ * Verifies the board and firmware profile where applicable, obtains a resource
+ * socket from the webserver rendezvous when none was inherited, creates the
+ * network-only playback controller, starts the resource probe, binds it to the
+ * ownership bridge and sets idle-only admission with the external adapters
+ * marked unavailable.
+ *
+ * @return 1 when network music is ready, 0 otherwise.
+ */
 static int network_runtime_start(void)
 {
 	if (!ownership_bridge.enabled || music_runtime.root ||
@@ -625,6 +734,22 @@ static int network_runtime_start(void)
 	return 1;
 }
 
+/**
+ * @brief Brings up the music runtime selected by the command-line flags.
+ *
+ * Normal browse startup opens the existing catalogue and never implies a scan.
+ * TinySC arbitration is verified before roots, database opening, scan and
+ * resource adoption, and rechecked between stages. Without an inherited
+ * resource descriptor the separately supervised webserver is reached by
+ * rendezvous; its absence fails startup so the supervisor degrades to the
+ * plain core instead of a half-wired controller. Optionally runs a bounded
+ * blocking scan (2 minutes), verifies integrity in browse or idle mode, then
+ * creates the browser, the playback controller (bound to the ownership
+ * bridge) and the storage discovery worker.
+ *
+ * @return 1 when the runtime is ready (or a scan-only run succeeded), 0 on any
+ *         validation or startup failure.
+ */
 static int music_runtime_start(void)
 {
 	if (music_runtime.network_only)
@@ -867,6 +992,16 @@ static int music_runtime_start(void)
 	return 1;
 }
 
+/**
+ * @brief Periodically re-validates TinySC admission and the media mount.
+ *
+ * In network mode a lost admission holds ownership and stops playback. In
+ * store mode it inhibits browsing. Otherwise a lost admission, or a discovery
+ * pass that no longer finds the validated media mount, marks the media
+ * offline, holds ownership, removes it from playback and browse, and never
+ * resumes automatically. Discovery runs every second while playing or
+ * buffering and every 30 seconds otherwise.
+ */
 static void music_runtime_tick(void)
 {
 	if (music_runtime.network_only) {
@@ -950,6 +1085,13 @@ static void music_runtime_tick(void)
 			       : 30000);
 }
 
+/**
+ * @brief Releases runtime resources at shutdown.
+ *
+ * Stops and destroys the storage worker (blocking until it exits), closes the
+ * media and database roots, frees the model and discovery buffers and removes
+ * the extracted snapshot directory.
+ */
 static void music_runtime_stop(void)
 {
 	if (music_runtime.worker) {

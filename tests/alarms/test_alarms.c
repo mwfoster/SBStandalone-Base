@@ -11,7 +11,16 @@
 static const char *player = "00:04:20:00:00:01";
 static char reply[18000];
 
-/** Execute one LMS command array against a synthetic clock. */
+/**
+ * @brief Runs one LMS command for the test player against a synthetic clock.
+ *
+ * Asserts that sb_alarms_request() handled the command.
+ *
+ * @param a Alarm store under test.
+ * @param args JSON array items placed inside the request command array.
+ * @param now Wall-clock time to evaluate the command at.
+ * @return The shared static reply buffer, overwritten by the next call.
+ */
 static const char *request(sb_alarms *a, const char *args, time_t now)
 {
 	char input[4096];
@@ -25,7 +34,15 @@ static const char *request(sb_alarms *a, const char *args, time_t now)
 	return reply;
 }
 
-/** Return playerstatus fields without touching a live player. */
+/**
+ * @brief Returns the alarm fields merged into an empty playerstatus object.
+ *
+ * No live player is involved; asserts that sb_alarms_status() succeeded.
+ *
+ * @param a Alarm store under test.
+ * @param now Wall-clock time to evaluate the status at.
+ * @return The shared static reply buffer, overwritten by the next call.
+ */
 static const char *status(sb_alarms *a, time_t now)
 {
 	strcpy(reply, "{}");
@@ -33,7 +50,18 @@ static const char *status(sb_alarms *a, time_t now)
 	return reply;
 }
 
-/** Stable local calendar test fixture, including explicit TZ/DST rules. */
+/**
+ * @brief Converts a local calendar time to time_t under the current TZ.
+ *
+ * DST is left for mktime() to decide, so explicit TZ rules apply.
+ *
+ * @param year Full year, such as 2026.
+ * @param month Month, 1 to 12.
+ * @param day Day of month.
+ * @param hour Hour, 0 to 23.
+ * @param minute Minute, 0 to 59.
+ * @return The corresponding time_t, or -1 if mktime() fails.
+ */
 static time_t civil(int year, int month, int day, int hour, int minute)
 {
 	struct tm t = {.tm_year = year - 1900,
@@ -45,6 +73,20 @@ static time_t civil(int year, int month, int day, int hour, int minute)
 	return mktime(&t);
 }
 
+/**
+ * @brief Verifies alarm protocol, scheduling, snooze, clocks and persistence.
+ *
+ * Checks add/update/settings commands and validation, firing exactly once,
+ * snooze and re-ring after nine minutes, dismiss, no second ring after a
+ * backward wall-clock step, one-shot alarms disabling themselves, the fixed
+ * capacity refusing an add that reuses an ID, refusal to truncate status
+ * output, persistence of active and snoozed state across restarts, refusal
+ * to overwrite a corrupt or unwritable file, an active-alarm timeout driven
+ * by the monotonic clock rather than NTP steps, and DST-aware next-alarm
+ * calculation in a named timezone.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	setenv("TZ", "UTC0", 1);

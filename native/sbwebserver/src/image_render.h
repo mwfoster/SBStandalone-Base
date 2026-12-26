@@ -1,3 +1,7 @@
+/*
+ * SVG/raster artwork rendering endpoint (image_render.c) and the bounded
+ * public HTTP(S) transport it shares with the firmware download worker.
+ */
 #ifndef SB_IMAGE_RENDER_H
 #define SB_IMAGE_RENDER_H
 #include "mongoose.h"

@@ -1,3 +1,8 @@
+/*
+ * Snapshot-backed refresh provider for the music library worker: restores a
+ * verified snapshot generation from the configured volume into an inactive
+ * private-RAM database file.
+ */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -10,6 +15,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point (CLOCK_MONOTONIC).
+ */
 static uint64_t view_clock(void)
 {
 	struct timespec now;
@@ -17,6 +27,33 @@ static uint64_t view_clock(void)
 	return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Refreshes the library from the volume's snapshot store when a newer
+ *        or different generation is available (sb_ml_refresh_fn).
+ *
+ * Runs on the database worker. It first settles the previous candidate: if
+ * the worker adopted it (it is now @p active) the view records its sequence
+ * and generation, otherwise the generation is marked corrupt for 60 s. It
+ * then re-reads the mount table, checks that the mount still has the
+ * configured source identity, revalidates the root (and relative child),
+ * opens the snapshot directory read-only and compares the header hint with
+ * the adopted state. A newer generation is restored into whichever of
+ * <work>/library.db and <work>/library.next is not active. The active file
+ * is never written. Any failure other than BUSY, LIMIT or CANCELLED marks
+ * the view offline, which forces a new media generation on the next success.
+ *
+ * @param context The sb_music_snapshot_view; updated in place.
+ * @param active Path of the database file the worker currently uses; must be
+ *               one of the two work files.
+ * @param out Zeroed, then receives the media identity and, when a new
+ *            candidate was restored, its path and changed=1.
+ * @return SB_ML_OK when current or a candidate was restored; SB_ML_INVALID
+ *         for bad arguments or an unknown active path; SB_ML_OFFLINE when
+ *         the volume is missing, changed or invalid; SB_ML_BUSY when the
+ *         snapshot directory is locked; SB_ML_CORRUPT for an unusable or
+ *         recently rejected generation; SB_ML_LIMIT on memory, space or
+ *         path-length limits; SB_ML_IO when the candidate cannot be created.
+ */
 sb_ml_status
 sb_music_snapshot_refresh(void *context, const char *active, sb_ml_refresh *out)
 {

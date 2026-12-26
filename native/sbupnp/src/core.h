@@ -1,3 +1,5 @@
+/* sbupnp core interfaces: URL policy, bounded XML helpers, description and
+ * DIDL-Lite parsing, search criteria and the media server registry. */
 #ifndef SBUPNP_CORE_H
 #define SBUPNP_CORE_H
 #include <stddef.h>

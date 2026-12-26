@@ -14,8 +14,18 @@ typedef struct {
 	size_t limit;
 } probe_state;
 
-/** Discard stream data and stop once the requested diagnostic byte limit is
- * met. */
+/**
+ * @brief Counts and discards response bytes, stopping at the byte limit.
+ *
+ * Returning less than the chunk length makes curl abort the transfer with
+ * CURLE_WRITE_ERROR once the diagnostic limit is reached.
+ *
+ * @param data Received bytes; ignored.
+ * @param size Element size reported by curl.
+ * @param count Number of elements.
+ * @param opaque Pointer to the probe_state that tracks bytes and limit.
+ * @return The chunk length to continue, or 0 once limit (if nonzero) is met.
+ */
 static size_t discard_body(char *data, size_t size, size_t count, void *opaque)
 {
 	probe_state *state = opaque;
@@ -25,8 +35,19 @@ static size_t discard_body(char *data, size_t size, size_t count, void *opaque)
 	return state->limit && state->bytes >= state->limit ? 0 : length;
 }
 
-/** Emit curl's textual connection diagnostics, never headers, bodies or TLS
- * records. */
+/**
+ * @brief Prints curl's informational text to stderr with a TLS_PROBE prefix.
+ *
+ * Only CURLINFO_TEXT is printed; headers, bodies and TLS records are never
+ * emitted.
+ *
+ * @param curl Easy handle; unused.
+ * @param type Kind of debug data.
+ * @param data Debug text, not NUL-terminated.
+ * @param length Length of data in bytes.
+ * @param opaque User pointer; unused.
+ * @return Always 0.
+ */
 static int trace_text(
 	CURL *curl, curl_infotype type, char *data, size_t length, void *opaque)
 {
@@ -37,8 +58,21 @@ static int trace_text(
 	return 0;
 }
 
-/** Run one bounded GET/HEAD; optional flags change this probe only, not
- * sbproxy. */
+/**
+ * @brief Runs one bounded GET or HEAD with sbproxy's TLS settings.
+ *
+ * Refuses URLs containing '?', '@' or '#'. Peer verification is disabled
+ * and IPv4 is forced; options can override the TLS version, curves,
+ * ciphers, resolution, HTTP version, ALPN and timeout for this probe
+ * only. Without --seconds the body is cut off at 64 KiB; with it the
+ * transfer runs for up to N seconds. Prints the libcurl version and a
+ * summary line with result, status, bytes and peer.
+ *
+ * @param argc Argument count; at least 2.
+ * @param argv argv[1] is the public URL; the rest are probe options.
+ * @return 0 when curl succeeded or a 200 response delivered data; 1 on
+ *         transfer failure; 2 on bad usage or curl initialisation failure.
+ */
 int main(int argc, char **argv)
 {
 	CURL *curl;

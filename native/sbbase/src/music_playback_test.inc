@@ -1,4 +1,21 @@
-/* Fixture-only root setup and mock routes. */
+/* Fixture-only root setup and mock routes for native Music playback tests,
+ * included into main.c. Never used by production startup. */
+
+/**
+ * @brief Creates the playback controller on a disposable test fixture root.
+ *
+ * The directory must be canonical, under /dev/shm/sb-music-playback-, and
+ * contain a regular WP4_TEST_FIXTURE file holding exactly
+ * "WP4 disposable fixture\n". The /dev/shm mount is validated and scoped to
+ * the directory, the local owner is initialised with all four adapters
+ * registered, and local_music is created on the browse dispatcher.
+ *
+ * @param directory Absolute fixture directory path.
+ * @param ipc Resource IPC socket passed to sb_playback_create().
+ * @param port HTTP port the player streams from.
+ * @return 1 when local_music was created, 0 when the fixture or any setup step
+ *         is invalid.
+ */
 static int playback_start(const char *directory, int ipc, unsigned port)
 {
 	char canonical[4096], marker[4096], proof[32] = {0};
@@ -65,6 +82,20 @@ static int playback_start(const char *directory, int ipc, unsigned port)
 	return local_music != NULL;
 }
 
+/**
+ * @brief Serves the mock adapter routes under /test/music/.
+ *
+ * Only active with local_mock_adapters. /test/music/adapter/idle submits an
+ * idle proof, .../yield/accept and .../yield/refuse acknowledge the pending
+ * yield for the current owner, .../owner/<radio|spotify|qobuz> requests
+ * ownership for that adapter, and /test/music/owner only reports state. Every
+ * handled route replies with a JSON snapshot of owner and queue state.
+ *
+ * @param c Client that sent the request.
+ * @param path Request path.
+ * @return 1 when the route was handled and a reply sent, 0 when the path is
+ *         not a mock route or mock adapters are disabled.
+ */
 static int playback_test_route(client *c, const char *path)
 {
 	if (strncmp(path, "/test/music/adapter/", 20) &&

@@ -1,3 +1,7 @@
+/* SQLite schema of the sbmusic library database (application ID, tables
+ * and indexes). sb_ml_schema creates a new version 4 database; the
+ * rejected_files table alone is also added when migrating version 3.
+ */
 #ifndef SB_MUSIC_SCHEMA_H
 #define SB_MUSIC_SCHEMA_H
 #define SB_ML_APPLICATION_ID 1396854101

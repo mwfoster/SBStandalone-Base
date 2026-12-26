@@ -1,3 +1,6 @@
+/*
+ * Installed Jive applet discovery for the management overview (applets.c).
+ */
 #ifndef SB_APPLETS_H
 #define SB_APPLETS_H
 #include <stddef.h>

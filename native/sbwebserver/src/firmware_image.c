@@ -14,20 +14,40 @@
 #include <sys/stat.h>
 #include <zlib.h>
 
-/** Decode an unsigned little-endian 16-bit ZIP field at p. */
+/**
+ * @brief Decodes an unsigned little-endian 16-bit ZIP field.
+ *
+ * @param p Pointer to at least two readable bytes.
+ * @return The decoded value (0-65535).
+ */
 static unsigned le16(const unsigned char *p)
 {
 	return (unsigned)p[0] | (unsigned)p[1] << 8;
 }
 
-/** Decode an unsigned little-endian 32-bit ZIP field at p. */
+/**
+ * @brief Decodes an unsigned little-endian 32-bit ZIP field.
+ *
+ * @param p Pointer to at least four readable bytes.
+ * @return The decoded value.
+ */
 static uint32_t le32(const unsigned char *p)
 {
 	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
 	       (uint32_t)p[3] << 24;
 }
 
-/** Parse strict release/revision text into four bounded numeric fields. */
+/**
+ * @brief Parses a SqueezeOS version string of the form "A.B.C rD".
+ *
+ * Each of the four fields must contain 1 to 9 decimal digits; nothing may
+ * precede or follow the pattern.
+ *
+ * @param text NUL-terminated version text, such as "7.7.3 r16676".
+ * @param out Array that receives the four numeric fields; contents are
+ *            undefined on failure.
+ * @return 1 when the text matches exactly, otherwise 0.
+ */
 static int version_tuple(const char *text, unsigned long out[4])
 {
 	const char *p = text;
@@ -52,7 +72,18 @@ static int version_tuple(const char *text, unsigned long out[4])
 	return *p == '\0';
 }
 
-/** Compare complete numeric release/revision values; return zero if malformed.
+/**
+ * @brief Compares two complete SqueezeOS version strings numerically.
+ *
+ * Both strings must have the strict "A.B.C rD" form; fields are compared from
+ * release major to revision. Passing the same string twice is a convenient way
+ * to validate one version.
+ *
+ * @param candidate Version of the firmware candidate.
+ * @param installed Version currently installed on the device.
+ * @param result Receives 1 if candidate is newer, -1 if older and 0 if equal;
+ *               untouched when either string is malformed.
+ * @return 1 when both versions are well formed, 0 when either is malformed.
  */
 int firmware_version_compare(const char *candidate,
 			     const char *installed,
@@ -71,7 +102,14 @@ int firmware_version_compare(const char *candidate,
 	return 1;
 }
 
-/** Write lowercase hex for a digest; out needs twice length plus one bytes. */
+/**
+ * @brief Encodes a binary digest as lowercase hexadecimal text.
+ *
+ * @param out Buffer of at least 2 * length + 1 bytes; receives the
+ *            NUL-terminated hex string.
+ * @param bytes Digest bytes to encode.
+ * @param length Number of bytes in the digest.
+ */
 static void digest_hex(char *out, const unsigned char *bytes, size_t length)
 {
 	static const char hex[] = "0123456789abcdef";
@@ -82,7 +120,14 @@ static void digest_hex(char *out, const unsigned char *bytes, size_t length)
 	out[2 * length] = 0;
 }
 
-/** Validate a lowercase, fixed-length hex string without accepting suffixes. */
+/**
+ * @brief Checks that a string is exactly the given number of lowercase hex
+ * digits.
+ *
+ * @param value NUL-terminated string to check.
+ * @param length Required string length.
+ * @return 1 when value has that length and only 0-9 or a-f, otherwise 0.
+ */
 static int valid_hex(const char *value, size_t length)
 {
 	if (strlen(value) != length)
@@ -94,7 +139,15 @@ static int valid_hex(const char *value, size_t length)
 	return 1;
 }
 
-/** Accept exactly SHA-1/SHA-256 hex, normalizing case without guessing bytes.
+/**
+ * @brief Validates a SHA-1 or SHA-256 hex checksum and lowercases it.
+ *
+ * input and output may be the same buffer. On failure output may already hold a
+ * partially lowercased prefix and is not NUL-terminated at the new length.
+ *
+ * @param input NUL-terminated checksum text in any letter case.
+ * @param output Buffer of 65 bytes that receives the lowercase checksum.
+ * @return 1 when input is exactly 40 or 64 hexadecimal characters, otherwise 0.
  */
 int firmware_checksum_normalize(const char *input, char output[65])
 {
@@ -112,7 +165,17 @@ int firmware_checksum_normalize(const char *input, char output[65])
 	return 1;
 }
 
-/** Skip bounded ZIP extras, rejecting ZIP64 and malformed TLV lengths. */
+/**
+ * @brief Reads and checks a ZIP extra field block, discarding its contents.
+ *
+ * Rejects blocks longer than 256 bytes, ZIP64 records (header ID 1) and records
+ * whose declared size overruns the block.
+ *
+ * @param file Stream positioned at the start of the extra block; advanced past
+ *             it on success.
+ * @param length Declared length of the extra block in bytes.
+ * @return 1 when the block was read and is well formed, otherwise 0.
+ */
 static int skip_extra(FILE *file, unsigned length)
 {
 	unsigned char extra[256];
@@ -130,7 +193,17 @@ static int skip_extra(FILE *file, unsigned length)
 	return 1;
 }
 
-/** Check the entire board list and require this numeric baby revision. */
+/**
+ * @brief Checks board.version for an entry matching this device's board
+ * revision.
+ *
+ * Every line must have the form "baby:<number>" (number at most 1000000) and at
+ * most 64 lines are allowed; any other line rejects the whole list.
+ *
+ * @param text NUL-terminated board.version contents; modified by strtok_r().
+ * @param board Board revision reported by the device hardware.
+ * @return 1 when the list is well formed and contains board, otherwise 0.
+ */
 static int board_allowed(char *text, unsigned board)
 {
 	char *save = NULL;
@@ -152,10 +225,33 @@ static int board_allowed(char *text, unsigned board)
 	return matched;
 }
 
-/** Verify a firmware file and its metadata. Returns 1 only on full success.
- * path is a staged regular file; expected_checksum is supplied SHA-1/SHA-256;
- * board_revision comes from the authenticated local hardware identity.
- * image receives validated sizes/version; error receives a bounded reason.
+/**
+ * @brief Fully validates a native Squeezebox Radio firmware image without
+ * extracting it.
+ *
+ * Hashes the whole file (SHA-1 and SHA-256) and compares the hash matching the
+ * supplied checksum length. Then streams the ZIP, which must contain exactly
+ * jive.version, board.version, upgrade.md5, zImage and root.cramfs in that
+ * order, stored or deflated, without ZIP64 or unsupported flags, within
+ * per-entry size limits. Each entry is inflated in bounded buffers and its
+ * CRC-32 and length are checked. The central directory and end record must
+ * match the local headers exactly with no trailing data. Finally it requires a
+ * well-formed version, a board.version entry for board_revision, and
+ * upgrade.md5 lines that match the MD5 of zImage and root.cramfs. Never writes,
+ * mounts or executes anything.
+ *
+ * @param path Staged firmware file; must be a regular file of 22 bytes to
+ *             FW_IMAGE_LIMIT.
+ * @param expected_checksum Expected SHA-1 or SHA-256 of the whole file as hex
+ *                          text in any letter case.
+ * @param board_revision Board revision from the authenticated local hardware
+ *                       identity.
+ * @param image Receives the hashes and size (whenever hashing completed) and
+ *              the version and kernel/root sizes (on success); zeroed first.
+ * @param error Buffer that receives the empty string on success or a short
+ *              failure reason; may be NULL only when capacity is 0.
+ * @param capacity Size of error in bytes.
+ * @return 1 when every check passes, otherwise 0.
  */
 int firmware_image_validate(const char *path,
 			    const char *expected_checksum,

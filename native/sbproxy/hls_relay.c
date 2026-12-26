@@ -38,8 +38,13 @@ typedef struct {
 static pthread_mutex_t hls_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned hls_active;
 
-/** Read monotonic milliseconds for startup and starvation deadlines.
- * @return Milliseconds independent of wall-clock/NTP changes.
+/**
+ * @brief Returns CLOCK_MONOTONIC time in milliseconds.
+ *
+ * Used for startup, starvation and send deadlines; unaffected by wall-clock
+ * or NTP changes.
+ *
+ * @return Milliseconds since an arbitrary fixed point.
  */
 static uint64_t milliseconds(void)
 {
@@ -48,8 +53,15 @@ static uint64_t milliseconds(void)
 	return (uint64_t)now.tv_sec * 1000 + (unsigned)now.tv_nsec / 1000000;
 }
 
-/** Test whether the downstream socket is alive without blocking.
- * @param r Relay context. Returns 1 while client remains connected.
+/**
+ * @brief Checks without blocking whether the local client is still connected.
+ *
+ * Peeks one byte with MSG_DONTWAIT. End of file, a socket error and also any
+ * unread input from the client set r->cancelled; the client is expected to
+ * stay silent after its request. Once cancelled, the relay stays cancelled.
+ *
+ * @param r Relay context; r->cancelled may be set.
+ * @return 1 while the client is connected, 0 once the relay is cancelled.
  */
 static int alive(relay *r)
 {
@@ -62,8 +74,17 @@ static int alive(relay *r)
 	return !r->cancelled;
 }
 
-/** Send all bounded output with existing socket backpressure/timeouts.
- * @param r Relay; data/size bytes. Returns zero or -1 on client failure.
+/**
+ * @brief Sends a whole buffer to the local client with a stall deadline.
+ *
+ * Uses non-blocking sends and waits in 100 ms poll() steps under socket
+ * backpressure. The 15-second deadline restarts after every successful send.
+ * On disconnect, stall or error r->cancelled is set.
+ *
+ * @param r Relay context.
+ * @param data Bytes to send.
+ * @param size Number of bytes in data.
+ * @return 0 when everything was sent, -1 when the client failed or stalled.
  */
 static int send_bytes(relay *r, const void *data, size_t size)
 {
@@ -99,9 +120,20 @@ static int send_bytes(relay *r, const void *data, size_t size)
 	return 0;
 }
 
-/** Emit a validated complete frame, creating the local response lazily.
- * @param opaque Relay; frame/size encoded audio; codec AAC or MP3.
- * @return Zero, or -1 to stop on HEAD completion/client cancellation.
+/**
+ * @brief Sends one validated audio frame, writing the response header first.
+ *
+ * Framing callback for hls_audio. The 200 response header is sent lazily with
+ * the first frame, so its Content-Type matches the detected codec and an
+ * X-SB-HLS-Session header names the metadata session, if any. For a HEAD
+ * request the header alone completes the response (r->head_done is set).
+ *
+ * @param opaque The relay context.
+ * @param frame Complete encoded frame.
+ * @param size Number of bytes in frame.
+ * @param codec HLS_AAC or HLS_MP3.
+ * @return 0 to continue, -1 to stop: codec differs from the probed codec,
+ *         HEAD completed, or the client send failed.
  */
 static int
 output(void *opaque, const unsigned char *frame, size_t size, int codec)
@@ -142,9 +174,20 @@ output(void *opaque, const unsigned char *frame, size_t size, int codec)
 	return 0;
 }
 
-/** CURL progress hook; cancels slow upstream activity when Jive disconnects.
- * @param opaque Relay; remaining parameters are libcurl transfer counters.
- * @return Nonzero to abort a cancelled stream.
+/**
+ * @brief libcurl transfer-info callback that enforces relay deadlines.
+ *
+ * Aborts with status 504 when no audio was sent within 20 seconds of the
+ * start, or when audio has been idle for longer than r->idle_ms. Also aborts
+ * when the local client has disconnected. Also called directly by
+ * pause_stream() with zero counters.
+ *
+ * @param opaque The relay context.
+ * @param total Expected download size; unused.
+ * @param received Bytes downloaded so far; unused.
+ * @param upload_total Expected upload size; unused.
+ * @param uploaded Bytes uploaded so far; unused.
+ * @return 0 to continue, non-zero to abort the transfer.
  */
 static int progress(void *opaque,
 		    curl_off_t total,
@@ -168,8 +211,20 @@ static int progress(void *opaque,
 	return !alive(r);
 }
 
-/** Collect response status and validate range-resume headers before any body.
- * @param data/size/count Header bytes; opaque relay. Returns consumed bytes.
+/**
+ * @brief libcurl header callback that records status and resume validity.
+ *
+ * Parses the status code from each status line (redirects included) and
+ * traces headers. For a ranged resume, the response is accepted only if
+ * Content-Range starts exactly at the resume offset and keeps the known
+ * total. For a full 200 segment response, Content-Length is kept as the
+ * expected total so truncation can be detected.
+ *
+ * @param data Header line bytes; not NUL-terminated.
+ * @param size Item size in bytes.
+ * @param count Number of items.
+ * @param opaque The relay context.
+ * @return size * count, so the transfer always continues.
  */
 static size_t header(char *data, size_t size, size_t count, void *opaque)
 {
@@ -212,8 +267,18 @@ static size_t header(char *data, size_t size, size_t count, void *opaque)
 	return n;
 }
 
-/** Accumulate only bounded manifests; redirect/error bodies are discarded.
- * @param data/size/count Input chunk; opaque relay. Returns consumed bytes.
+/**
+ * @brief libcurl write callback that collects a playlist body.
+ *
+ * Bodies of non-200 responses (redirects, errors) are discarded. The
+ * manifest is kept NUL-terminated in r->manifest.
+ *
+ * @param data Body bytes.
+ * @param size Item size in bytes.
+ * @param count Number of items.
+ * @param opaque The relay context.
+ * @return size * count to continue, or 0 to abort (with r->bad and r->error
+ *         set) when the manifest exceeds HLS_MANIFEST or contains a NUL.
  */
 static size_t manifest_body(char *data, size_t size, size_t count, void *opaque)
 {
@@ -232,8 +297,20 @@ static size_t manifest_body(char *data, size_t size, size_t count, void *opaque)
 	return n;
 }
 
-/** Stream segment bytes through container detection and incremental framing.
- * @param data/size/count Input chunk; opaque relay. Returns consumed bytes.
+/**
+ * @brief libcurl write callback that streams segment bytes into the framer.
+ *
+ * Bodies of responses other than 200/206 are discarded. The first byte
+ * selects the container (0x47 means MPEG-TS, otherwise elementary audio),
+ * which must stay the same for the whole stream. A resumed transfer must be
+ * a validated 206; a fresh one must be 200. Segments are limited to 16 MiB.
+ *
+ * @param data Body bytes.
+ * @param size Item size in bytes.
+ * @param count Number of items.
+ * @param opaque The relay context; r->offset advances on success.
+ * @return size * count to continue, or 0 to abort the transfer. r->bad is
+ *         set unless the stop was a completed HEAD or a client cancellation.
  */
 static size_t segment_body(char *data, size_t size, size_t count, void *opaque)
 {
@@ -277,9 +354,21 @@ static size_t segment_body(char *data, size_t size, size_t count, void *opaque)
 	return n;
 }
 
-/** Configure one bounded transfer using sbproxy's existing TLS/socket policy.
- * @param r Relay; url validated source; manifest selects body handling.
- * @return libcurl result; status and parser failures remain in r.
+/**
+ * @brief Performs one GET of a playlist or segment on the shared curl handle.
+ *
+ * Keeps sbproxy's TLS and socket policy already set on the handle, and sets
+ * per-request options: callbacks, identity encoding, timeouts (8 s for a
+ * playlist, r->segment_seconds for a segment), a low-speed limit, the size
+ * limit and, for a segment with r->resume set, a byte range. The request is
+ * traced as a child of r->trace_parent.
+ *
+ * @param r Relay context; status, error and parser state are updated.
+ * @param url Validated absolute URL to fetch.
+ * @param manifest Non-zero to fetch a playlist into r->manifest, zero to
+ *                 stream a segment.
+ * @return The libcurl result code; HTTP status and parser failures are left
+ *         in r->status, r->bad and r->error.
  */
 static CURLcode fetch(relay *r, const char *url, int manifest)
 {
@@ -343,8 +432,14 @@ static CURLcode fetch(relay *r, const char *url, int manifest)
 	return result;
 }
 
-/** Wait in cancellation-aware 100ms intervals without background polling.
- * @param r Relay; milliseconds bounded delay. Returns zero or -1 cancelled.
+/**
+ * @brief Sleeps in 100 ms steps while watching for cancellation.
+ *
+ * Each step checks the client connection and the progress() deadlines.
+ *
+ * @param r Relay context.
+ * @param milliseconds Total delay in milliseconds.
+ * @return 0 after the full delay, -1 when cancelled or a deadline expired.
  */
 static int pause_stream(relay *r, unsigned milliseconds)
 {
@@ -360,9 +455,19 @@ static int pause_stream(relay *r, unsigned milliseconds)
 	return alive(r) ? 0 : -1;
 }
 
-/** Fetch one manifest with a bounded transient retry and effective URL base.
- * @param r Relay; url initial URL; effective final redirect URL output.
- * @return Zero or -1; does not overwrite an already set parser error.
+/**
+ * @brief Fetches a playlist with one retry and returns its final URL.
+ *
+ * Retries once after 500 ms unless the client is gone, the body was
+ * rejected or the origin answered a 4xx other than 429. The effective URL
+ * after redirects is validated and becomes the base for relative URIs.
+ * On success r->failure_status is reset to 415.
+ *
+ * @param r Relay context; the manifest is left in r->manifest.
+ * @param url Validated playlist URL.
+ * @param effective Receives the validated final URL after redirects.
+ * @return 0 on success, -1 on failure with r->error and r->failure_status
+ *         set (an existing r->error is kept).
  */
 static int playlist_fetch(relay *r, const char *url, char effective[HLS_URL])
 {
@@ -398,8 +503,20 @@ static int playlist_fetch(relay *r, const char *url, char effective[HLS_URL])
 	return -1;
 }
 
-/** Fetch a segment, resuming exact offsets on interrupted transfers.
- * @param r Relay; url segment source. Returns 0 success, 1 expired, -1 fatal.
+/**
+ * @brief Downloads one segment, resuming at the exact offset after errors.
+ *
+ * Up to three attempts; each retry requests a byte range from the bytes
+ * already passed to the framer and waits 300 ms first. TS continuity
+ * counters are reset per segment, while PES and audio framing state carry
+ * over so frames spanning segments survive. A segment is complete when the
+ * transfer succeeds and the byte count matches the expected total, if known.
+ *
+ * @param r Relay context.
+ * @param url Validated segment URL.
+ * @return 0 when the segment was relayed (or HEAD completed), 1 when the
+ *         origin answered 404/410 before any byte (expired live segment), -1
+ *         on a fatal error with r->error set.
  */
 static int segment_fetch(relay *r, const char *url)
 {
@@ -445,11 +562,17 @@ static int segment_fetch(relay *r, const char *url)
 	return -1;
 }
 
-/** Execute bounded manifest refresh and sequential segment selection.
- * @param r Relay; initial URL. Returns on ENDLIST, cancellation or error.
- */
-/** Report query structure, never arbitrary query values or source URLs.
- * @param url Validated fetch URL; stage fixed diagnostic label.
+/**
+ * @brief Logs the structure of a URL's query string when diagnostics are on.
+ *
+ * Only active when SB_HLS_DIAGNOSTICS is exactly "1". Prints the query
+ * length, whether "&amp;" or encoded ampersands occur, and for up to 16
+ * parameters their key class (bitrate, station or other) and value length.
+ * Only a purely numeric bitrate value is printed; no other query values or
+ * source URLs are logged.
+ *
+ * @param url Validated fetch URL.
+ * @param stage Fixed diagnostic label.
  */
 static void query_diagnostic(const char *url, const char *stage)
 {
@@ -494,6 +617,20 @@ static void query_diagnostic(const char *url, const char *stage)
 	}
 }
 
+/**
+ * @brief Follows an HLS URL and relays its segments until the stream ends.
+ *
+ * Resolves master playlists (at most four levels, with cycle detection),
+ * then repeatedly refreshes the media playlist and fetches new segments in
+ * sequence order. A live stream starts three segments from the end. When the
+ * live window has moved past the next segment, or a segment has expired,
+ * framing and metadata state are reset and the gap is counted as skipped.
+ * Refreshes wait half the target duration (at least 500 ms) and give up
+ * after more than ten refreshes without a new segment.
+ *
+ * @param r Relay context; r->error is set when the stream ends abnormally.
+ * @param initial Source URL as requested by the client.
+ */
 static void run(relay *r, const char *initial)
 {
 	char url[HLS_URL], effective[HLS_URL], next[HLS_URL];
@@ -645,11 +782,15 @@ static void run(relay *r, const char *initial)
 	}
 }
 
-/** Serve one HLS stream using an existing public-policy curl handle.
- * @param curl Existing transport handle; fd local client; url source; head
- * probe; expected_codec optional first-frame codec lock (zero auto-detects).
+/**
+ * @brief Publishes ID3 metadata found in elementary audio.
+ *
+ * The event is stamped with the current audio position. It does not claim
+ * Now Playing; the Lua applet applies it when that audio is played.
+ *
+ * @param opaque The relay context.
+ * @param event Decoded metadata; copied by hls_metadata_publish().
  */
-/** Publish without claiming Now Playing; Lua applies at consumed audio time. */
 static void metadata_event(void *opaque, const hls_metadata *event)
 {
 	relay *r = opaque;
@@ -657,7 +798,18 @@ static void metadata_event(void *opaque, const hls_metadata *event)
 		r->metadata_session, event, r->audio.elapsed_us / 1000);
 }
 
-/** Align separate ID3 PID events to audio PES with wrap-safe PTS. */
+/**
+ * @brief Publishes timed ID3 metadata from a TS metadata PID.
+ *
+ * When the metadata PES carried a PTS, it is stored as the event timestamp
+ * and, if an audio PTS is known, the position is aligned to the audio
+ * timeline using the wrap-safe 33-bit PTS difference. Differences of more
+ * than 120 seconds are treated as broken clocks and the current audio
+ * position is used instead.
+ *
+ * @param opaque The relay context.
+ * @param event Decoded metadata; copied by hls_metadata_publish().
+ */
 static void ts_metadata_event(void *opaque, const hls_metadata *event)
 {
 	relay *r = opaque;
@@ -686,6 +838,27 @@ static void ts_metadata_event(void *opaque, const hls_metadata *event)
 	hls_metadata_publish(r->metadata_session, event, position);
 }
 
+/**
+ * @brief Serves one HLS stream as a plain AAC/MP3 HTTP response on fd.
+ *
+ * Called inside an existing sbproxy worker. At most two relays run at once;
+ * others get 503. Allocates the relay state and a manifest buffer, opens a
+ * metadata session for GET requests and runs the relay. When no audio was
+ * sent, an error response with X-SB-HLS-Error is written instead. Logs a
+ * summary line. Before returning it removes all callbacks it set on curl.
+ * A cleanly ended session is kept for late metadata reads; otherwise it is
+ * closed. Neither curl nor fd is owned or closed; no thread, process or
+ * disk write is created.
+ *
+ * @param curl Easy handle already configured with sbproxy's public-only
+ *             transport policy.
+ * @param fd Connected local client socket.
+ * @param url Source playlist URL.
+ * @param head Non-zero for a HEAD request (probe): stops after the header.
+ * @param expected_codec HLS_AAC or HLS_MP3 to require the probed codec, or 0
+ *                       to accept the first detected codec.
+ * @param trace_parent Trace id of the parent request, used to link traces.
+ */
 void hls_relay(CURL *curl,
 	       int fd,
 	       const char *url,

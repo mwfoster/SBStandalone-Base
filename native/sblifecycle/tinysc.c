@@ -1,3 +1,6 @@
+/* TinySC arbitration: identifies stock Squeezebox Server (TinySC) processes
+ * in /proc, guards the stock init service behind a lease and quarantine
+ * latch, and runs the sbbase worker that stops TinySC and reports status. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -35,6 +38,13 @@ struct sb_tinysc {
 	unsigned close_limit;
 };
 
+/**
+ * @brief Returns the TinySC installation root used for path matching.
+ *
+ * Test builds may override it with SB_TS_TEST_ROOT.
+ *
+ * @return "/usr/squeezecenter" or the test override; never NULL.
+ */
 static const char *tiny_root(void)
 {
 #ifdef SB_TINYSC_TEST
@@ -45,6 +55,13 @@ static const char *tiny_root(void)
 	return "/usr/squeezecenter";
 }
 
+/**
+ * @brief Returns the path of the stock (unguarded) TinySC init script.
+ *
+ * Test builds may override it with SB_TS_TEST_SERVICE.
+ *
+ * @return "/etc/init.d/squeezecenter.stock" or the test override; never NULL.
+ */
 static const char *stock_path(void)
 {
 #ifdef SB_TINYSC_TEST
@@ -55,6 +72,11 @@ static const char *stock_path(void)
 	return "/etc/init.d/squeezecenter.stock";
 }
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary CLOCK_MONOTONIC origin.
+ */
 uint64_t sb_ts_clock(void)
 {
 	struct timespec t;
@@ -62,6 +84,12 @@ uint64_t sb_ts_clock(void)
 	return (uint64_t)t.tv_sec * 1000 + (unsigned)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Maps an arbitration state to its upper-case name.
+ *
+ * @param state State value; out-of-range values map to "FAILED".
+ * @return Pointer to a static string; never NULL.
+ */
 const char *sb_ts_state_name(sb_ts_state state)
 {
 	static const char *names[] = {"UNKNOWN",
@@ -73,6 +101,13 @@ const char *sb_ts_state_name(sb_ts_state state)
 	return (unsigned)state <= SB_TS_FAILED ? names[state] : "FAILED";
 }
 
+/**
+ * @brief Maps a TinySC script leaf name to its process role.
+ *
+ * @param name Script file name without directory.
+ * @return 1 for slimserver.pl, 2 for scanner.pl, 3 for gdresized.pl,
+ *         0 for anything else.
+ */
 static unsigned role_name(const char *name)
 {
 	return !strcmp(name, "slimserver.pl")  ? 1
@@ -81,6 +116,15 @@ static unsigned role_name(const char *name)
 					       : 0;
 }
 
+/**
+ * @brief Tests whether a path lies strictly below the TinySC root.
+ *
+ * Rejects paths containing "/../" or "/./" so a crafted path cannot escape
+ * the root while still matching its prefix.
+ *
+ * @param path Absolute path to test.
+ * @return Non-zero when path is under tiny_root(), 0 otherwise.
+ */
 static int inside(const char *path)
 {
 	size_t n = strlen(tiny_root());
@@ -88,6 +132,23 @@ static int inside(const char *path)
 	       !strstr(path, "/../") && !strstr(path, "/./");
 }
 
+/**
+ * @brief Determines the TinySC role of a process from /proc exe and cmdline.
+ *
+ * Recognises the scripts run directly or via perl, via "nice -n N" (also
+ * through BusyBox), and stock init-script shells ("sh squeezecenter.stock
+ * start|startresizer|restart|rescan") that may still exec TinySC. A process
+ * whose exe or cmdline is under the TinySC root but has no known script is
+ * treated as an owned helper. When /proc data is unreadable for a process
+ * that looks like TinySC, *uncertain is set.
+ *
+ * @param id Process identity from process_stat().
+ * @param uncertain Set to 1 when the role cannot be decided safely; left
+ *                  unchanged otherwise.
+ * @return 0 for unrelated processes, 1 server, 2 scanner, 3 resizer, 4 other
+ *         owned TinySC process or restart shell, 5 uncertain TinySC-like
+ *         process.
+ */
 static unsigned classify(const identity *id, int *uncertain)
 {
 	char path[128], exe[512], args[4096];
@@ -190,18 +251,49 @@ static unsigned classify(const identity *id, int *uncertain)
 	return own ? 4 : 0;
 }
 
+/**
+ * @brief Orders process rows by PID for qsort() and bsearch().
+ *
+ * @param a First row.
+ * @param b Second row.
+ * @return Negative, zero or positive as a's PID is below, equal to or above
+ *         b's.
+ */
 static int row_compare(const void *a, const void *b)
 {
 	const row *x = a, *y = b;
 	return (x->pid > y->pid) - (x->pid < y->pid);
 }
 
+/**
+ * @brief Finds a row by PID in a PID-sorted table.
+ *
+ * @param rows Table sorted with row_compare().
+ * @param count Number of rows in the table.
+ * @param pid PID to look up.
+ * @return Matching row, or NULL when absent.
+ */
 static row *find_row(row *rows, unsigned count, pid_t pid)
 {
 	row key = {.pid = pid};
 	return bsearch(&key, rows, count, sizeof *rows, row_compare);
 }
 
+/**
+ * @brief Scans /proc for TinySC processes and all their descendants.
+ *
+ * Classifies every live process, treats processes from previous (same PID
+ * and start time) as still owned, then propagates ownership to children for
+ * up to 16 generations. Unreadable but existing PIDs and uncertain roles
+ * increment out->uncertain. Allocates a temporary TS_TABLE_MAX row table.
+ *
+ * @param out Receives the owned processes and the uncertainty count.
+ * @param previous Earlier scan or journal whose processes stay owned, or
+ *                 NULL.
+ * @return 1 when the scan is complete, 0 on allocation or /proc failure,
+ *         table overflow, more than SB_TS_MAX_PROCESSES owned processes, or
+ *         an owned ancestry deeper than the propagation limit.
+ */
 static int detect(sb_ts_scan *out, const sb_ts_scan *previous)
 {
 	memset(out, 0, sizeof *out);
@@ -296,11 +388,26 @@ static int detect(sb_ts_scan *out, const sb_ts_scan *previous)
 	return ok;
 }
 
+/**
+ * @brief Performs a standalone TinySC process scan without prior identities.
+ *
+ * Walks all of /proc; run it on a worker, never on a protocol loop.
+ *
+ * @param scan Receives the result; may be NULL (then 0 is returned).
+ * @return 1 when the scan is complete (check scan->uncertain), 0 on failure.
+ */
 int sb_ts_detect(sb_ts_scan *scan)
 {
 	return scan && detect(scan, NULL);
 }
 
+/**
+ * @brief Checks that a path is a real directory private to the effective user.
+ *
+ * @param path Directory path; symlinks are rejected.
+ * @return Non-zero when it is a directory owned by the euid with no group or
+ *         other permissions, 0 otherwise.
+ */
 static int trusted_directory(const char *path)
 {
 	struct stat st;
@@ -308,11 +415,28 @@ static int trusted_directory(const char *path)
 	       st.st_uid == geteuid() && !(st.st_mode & 0077);
 }
 
+/**
+ * @brief Formats "dir/leaf" into a fixed buffer.
+ *
+ * @param out Destination buffer.
+ * @param size Size of out in bytes.
+ * @param dir Directory part.
+ * @param leaf File name part.
+ * @return Non-zero when the path fit, 0 when it was truncated.
+ */
 static int join(char *out, size_t size, const char *dir, const char *leaf)
 {
 	return snprintf(out, size, "%s/%s", dir, leaf) < (int)size;
 }
 
+/**
+ * @brief Reads the arbitration policy from the presence of its marker file.
+ *
+ * @param o Options holding policy_path.
+ * @return 1 when the marker is a regular file owned by the euid and not group
+ *         or world writable, 0 when it does not exist, -1 when it is unsafe
+ *         or cannot be checked.
+ */
 static int policy_enabled(const sb_ts_options *o)
 {
 	struct stat st;
@@ -324,6 +448,15 @@ static int policy_enabled(const sb_ts_options *o)
 		       : -1;
 }
 
+/**
+ * @brief Opens the tinysc.lock lease file in the private run directory.
+ *
+ * Creates the file with mode 0600 if needed, refuses symlinks and verifies
+ * ownership and permissions after opening. No lock is taken here.
+ *
+ * @param o Options holding run_dir.
+ * @return Close-on-exec descriptor owned by the caller, or -1 on failure.
+ */
 static int lock_open(const sb_ts_options *o)
 {
 	if (!trusted_directory(o->run_dir))
@@ -343,6 +476,12 @@ static int lock_open(const sb_ts_options *o)
 	return fd;
 }
 
+/**
+ * @brief Checks whether the same-boot quarantine latch exists.
+ *
+ * @param o Options holding run_dir.
+ * @return 1 when tinysc.latch exists, 0 when it does not, -1 on error.
+ */
 static int has_latch(const sb_ts_options *o)
 {
 	char path[600];
@@ -354,6 +493,17 @@ static int has_latch(const sb_ts_options *o)
 	return errno == ENOENT ? 0 : -1;
 }
 
+/**
+ * @brief Runs the stock init script with one action and waits for it.
+ *
+ * The script must be a regular file owned by the euid and not group or world
+ * writable; it is executed as "/bin/sh SCRIPT ACTION".
+ *
+ * @param o Options holding original_service.
+ * @param action Init action passed as the script's argument.
+ * @return The script's exit status, or 77 when the script is unsafe, fork or
+ *         wait fails, or it was killed by a signal.
+ */
 static int original(const sb_ts_options *o, const char *action)
 {
 	struct stat st;
@@ -379,6 +529,12 @@ static int original(const sb_ts_options *o, const char *action)
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 77;
 }
 
+/**
+ * @brief Returns the stock PID file name for a TinySC role.
+ *
+ * @param role 1 server, 2 scanner; any other value means resizer.
+ * @return Pointer to a static file name; never NULL.
+ */
 static const char *pid_name(unsigned role)
 {
 	return role == 1   ? "squeezecenter.pid"
@@ -386,6 +542,20 @@ static const char *pid_name(unsigned role)
 			   : "gdresized.pid";
 }
 
+/**
+ * @brief Stops one identified TinySC process through the stock init script.
+ *
+ * Re-verifies the process identity, then atomically rewrites the stock PID
+ * file under /var/run with its PID (refusing a PID file that is unsafe or
+ * names a different live process of another role) so the stock stop action
+ * targets exactly this process, and runs stopserver, stopscan or stopresizer.
+ *
+ * @param o Options holding original_service.
+ * @param p Process from a detection scan, with role 1, 2 or 3.
+ * @return 1 when the process is already gone or the stop action succeeded,
+ *         0 on identity mismatch, unsafe PID file, write failure or a failed
+ *         stop action.
+ */
 static int stop_process(const sb_ts_options *o, const sb_ts_process *p)
 {
 	identity id;
@@ -447,6 +617,20 @@ static int stop_process(const sb_ts_options *o, const sb_ts_process *p)
 	return original(o, action) == 0;
 }
 
+/**
+ * @brief Implements the guarded TinySC init service entry point.
+ *
+ * With the policy disabled and no latch, every action is delegated to the
+ * stock script unchanged. Stop actions detect TinySC processes and stop
+ * them in scanner, server, resizer order, failing on any uncertainty. Other
+ * actions run only while a shared lease can be taken and no quarantine
+ * latch exists, so they are refused while sbbase holds the exclusive lease.
+ *
+ * @param o Options with policy_path, run_dir and original_service set.
+ * @param action Init action name, already validated by the caller.
+ * @return 0 on a successful stop, the stock script's exit status for
+ *         delegated or start actions, 77 on refusal or any failure.
+ */
 int sb_ts_service(const sb_ts_options *o, const char *action)
 {
 	if (!o || !action || !o->policy_path || !o->run_dir ||
@@ -506,6 +690,15 @@ int sb_ts_service(const sb_ts_options *o, const char *action)
 	return result;
 }
 
+/**
+ * @brief Checks that no Standalone Base music process is running.
+ *
+ * Looks for sbbase_music, sbwebserver_music, sbmusic-session,
+ * sbmusic-metadata-helper and sbbase started with a "--music-" option.
+ *
+ * @return 1 when none were found, 0 when one is running or /proc could not
+ *         be scanned completely.
+ */
 static int music_absent(void)
 {
 	DIR *dir = opendir("/proc");
@@ -571,6 +764,16 @@ static int music_absent(void)
 	return ok;
 }
 
+/**
+ * @brief Performs explicit owner recovery so TinySC may run again.
+ *
+ * Requires the policy to be off, the exclusive lease to be free and no music
+ * process to be running. Writes heartbeat.stop ("disabled") atomically and
+ * removes the quarantine latch. The identity journal is kept until reboot.
+ *
+ * @param o Options with run_dir and policy_path set.
+ * @return 0 on success, 77 when any precondition or file operation fails.
+ */
 int sb_ts_release(const sb_ts_options *o)
 {
 	if (!o || !o->run_dir || !o->policy_path || policy_enabled(o) != 0)
@@ -610,6 +813,13 @@ int sb_ts_release(const sb_ts_options *o)
 	return ok ? 0 : 77;
 }
 
+/**
+ * @brief Signals the owner's event loop that the status changed.
+ *
+ * Writes one byte to the non-blocking pipe; a full pipe drops it.
+ *
+ * @param a Arbitration context.
+ */
 static void notify(sb_tinysc *a)
 {
 	char byte = 1;
@@ -617,6 +827,17 @@ static void notify(sb_tinysc *a)
 	(void)n;
 }
 
+/**
+ * @brief Stores a new state, process list and error under the lock.
+ *
+ * Always refreshes observed_ms and ready. The revision is incremented and the
+ * pipe notified only when the state, process count or error text changed.
+ *
+ * @param a Arbitration context.
+ * @param state New arbitration state.
+ * @param scan Current process scan; copied into the status.
+ * @param error Error text, or NULL for none.
+ */
 static void publish(sb_tinysc *a,
 		    sb_ts_state state,
 		    const sb_ts_scan *scan,
@@ -642,6 +863,15 @@ static void publish(sb_tinysc *a,
 		notify(a);
 }
 
+/**
+ * @brief Writes the fail-closed quarantine latch for this boot.
+ *
+ * The latch records the boot id, sbbase PID and start time and blocks stock
+ * starts until sb_ts_release(). It deliberately survives sbbase exit.
+ *
+ * @param a Arbitration context with run and boot set.
+ * @return 1 on success, 0 on failure (the temporary file is removed).
+ */
 static int make_latch(sb_tinysc *a)
 {
 	char path[600], tmp[640];
@@ -674,6 +904,17 @@ static int make_latch(sb_tinysc *a)
 	return 1;
 }
 
+/**
+ * @brief Loads TinySC identities persisted earlier in this boot.
+ *
+ * Validates the file's ownership and mode, the "SBTS1 BOOT" header against
+ * the current boot id and every "PID START ROLE" line.
+ *
+ * @param a Arbitration context with run and boot set.
+ * @param scan Receives the stored identities; must start empty.
+ * @return 1 when the journal is absent or fully valid, 0 when it is unsafe,
+ *         from another boot, malformed, too long or unreadable.
+ */
 static int journal_read(sb_tinysc *a, sb_ts_scan *scan)
 {
 	char path[600];
@@ -726,6 +967,16 @@ done:
 	return ok;
 }
 
+/**
+ * @brief Atomically replaces the identity journal with the current scan.
+ *
+ * The journal lives in the private run directory, so it survives an sbbase
+ * crash but not a reboot.
+ *
+ * @param a Arbitration context with run and boot set.
+ * @param scan Owned processes to persist.
+ * @return 1 on success, 0 on failure (the temporary file is removed).
+ */
 static int journal_write(sb_tinysc *a, const sb_ts_scan *scan)
 {
 	char path[600], tmp[640];
@@ -761,6 +1012,12 @@ static int journal_write(sb_tinysc *a, const sb_ts_scan *scan)
 	return 1;
 }
 
+/**
+ * @brief Reads the stop flag under the lock.
+ *
+ * @param a Arbitration context.
+ * @return Non-zero once sb_ts_close() has requested shutdown.
+ */
 static int stopped(sb_tinysc *a)
 {
 	pthread_mutex_lock(&a->lock);
@@ -769,6 +1026,14 @@ static int stopped(sb_tinysc *a)
 	return result;
 }
 
+/**
+ * @brief Sleeps on the condition variable until a timeout or shutdown.
+ *
+ * Returns immediately if shutdown was already requested.
+ *
+ * @param a Arbitration context.
+ * @param ms Maximum wait in milliseconds.
+ */
 static void pause_worker(sb_tinysc *a, unsigned ms)
 {
 	struct timespec until;
@@ -785,6 +1050,14 @@ static void pause_worker(sb_tinysc *a, unsigned ms)
 	pthread_mutex_unlock(&a->lock);
 }
 
+/**
+ * @brief Terminates an outstanding firmware stop request during shutdown.
+ *
+ * Sends SIGTERM to the request's process group (or the process itself),
+ * waits 200 ms, sends SIGKILL and makes one non-blocking reap attempt.
+ *
+ * @param child PID of the forked "service stop" request.
+ */
 static void reap_request(pid_t child)
 {
 	/* The request is a private process group, never the daemon's group.
@@ -807,6 +1080,20 @@ static void reap_request(pid_t child)
 	(void)waitpid(child, NULL, WNOHANG);
 }
 
+/**
+ * @brief Runs the arbitration state machine until shutdown or failure.
+ *
+ * Writes the quarantine latch, takes the exclusive lease (waiting up to
+ * stop_timeout_ms for stock service calls to finish), loads the identity
+ * journal and then polls /proc. When TinySC processes appear it forks
+ * "control_path service stop" in a new session and waits for them to
+ * vanish within stop_timeout_ms; two consecutive empty scans publish
+ * STOPPED_VERIFIED. A process seen after readiness increments conflicts.
+ * Any failure publishes FAILED and ends the thread, leaving the lease held.
+ *
+ * @param context The sb_tinysc context.
+ * @return Always NULL.
+ */
 static void *worker(void *context)
 {
 	sb_tinysc *a = context;
@@ -954,6 +1241,14 @@ static void *worker(void *context)
 	return NULL;
 }
 
+/**
+ * @brief Copies an absolute path option into fixed storage.
+ *
+ * @param to Destination buffer.
+ * @param cap Size of to in bytes.
+ * @param from Source path; must be non-NULL and start with '/'.
+ * @return 1 when copied, 0 when from is NULL, relative or too long.
+ */
 static int copy_option(char *to, size_t cap, const char *from)
 {
 	if (!from || from[0] != '/' || strlen(from) >= cap)
@@ -962,6 +1257,19 @@ static int copy_option(char *to, size_t cap, const char *from)
 	return 1;
 }
 
+/**
+ * @brief Starts TinySC arbitration on a supported device.
+ *
+ * Production builds only run as root on a Logitech Fab4 (Squeezebox Touch)
+ * with SqueezeOS 7.7.3 r16676. Copies the path options, requires a private
+ * run directory and an enabled policy, defaults poll_ms to 500 (50-1000) and
+ * stop_timeout_ms to 15000 (100-30000), creates the notification pipe and
+ * starts the worker thread.
+ *
+ * @param o Options; enabled must be non-zero and all paths absolute.
+ * @return New context owned by the caller (free with sb_ts_close()), or NULL
+ *         when disabled, unsupported, misconfigured or out of resources.
+ */
 sb_tinysc *sb_ts_start(const sb_ts_options *o)
 {
 	if (!o || !o->enabled)
@@ -1071,6 +1379,13 @@ fail:
 	return NULL;
 }
 
+/**
+ * @brief Copies the current status under the lock.
+ *
+ * @param a Arbitration context, or NULL.
+ * @param s Receives the status.
+ * @return 1 on success, 0 when a or s is NULL.
+ */
 int sb_ts_snapshot(sb_tinysc *a, sb_ts_status *s)
 {
 	if (!a || !s)
@@ -1081,6 +1396,13 @@ int sb_ts_snapshot(sb_tinysc *a, sb_ts_status *s)
 	return 1;
 }
 
+/**
+ * @brief Reports whether TinySC is verified stopped by a fresh observation.
+ *
+ * @param a Arbitration context, or NULL.
+ * @return Non-zero when the state is STOPPED_VERIFIED and was observed within
+ *         the last 1250 ms, 0 otherwise.
+ */
 int sb_ts_ready(sb_tinysc *a)
 {
 	sb_ts_status s;
@@ -1088,6 +1410,15 @@ int sb_ts_ready(sb_tinysc *a)
 	       sb_ts_clock() - s.observed_ms <= 1250;
 }
 
+/**
+ * @brief Reports whether music services may start alongside arbitration.
+ *
+ * Like sb_ts_ready(), but also refuses once TinySC has reappeared after
+ * readiness (conflicts is non-zero).
+ *
+ * @param a Arbitration context, or NULL.
+ * @return Non-zero when music is allowed, 0 otherwise.
+ */
 int sb_ts_music_allowed(sb_tinysc *a)
 {
 	sb_ts_status s;
@@ -1095,6 +1426,14 @@ int sb_ts_music_allowed(sb_tinysc *a)
 	       sb_ts_clock() - s.observed_ms <= 1250;
 }
 
+/**
+ * @brief Records whether sbbase considers itself operational.
+ *
+ * Always increments the revision but does not notify the pipe.
+ *
+ * @param a Arbitration context, or NULL (ignored).
+ * @param value Non-zero for operational.
+ */
 void sb_ts_operational(sb_tinysc *a, int value)
 {
 	if (!a)
@@ -1105,11 +1444,24 @@ void sb_ts_operational(sb_tinysc *a, int value)
 	pthread_mutex_unlock(&a->lock);
 }
 
+/**
+ * @brief Returns the descriptor that becomes readable on status changes.
+ *
+ * The descriptor remains owned by the context; drain it with sb_ts_drain().
+ *
+ * @param a Arbitration context, or NULL.
+ * @return Read end of the notification pipe, or -1 when a is NULL.
+ */
 int sb_ts_fd(sb_tinysc *a)
 {
 	return a ? a->fd[0] : -1;
 }
 
+/**
+ * @brief Discards all pending notification bytes.
+ *
+ * @param a Arbitration context, or NULL (ignored).
+ */
 void sb_ts_drain(sb_tinysc *a)
 {
 	if (a) {
@@ -1119,6 +1471,14 @@ void sb_ts_drain(sb_tinysc *a)
 	}
 }
 
+/**
+ * @brief Stops the worker and frees the context.
+ *
+ * Blocks until the worker thread exits, then closes the lease and pipe. The
+ * quarantine latch deliberately survives sbbase exit within this boot.
+ *
+ * @param a Arbitration context, or NULL (ignored).
+ */
 void sb_ts_close(sb_tinysc *a)
 {
 	if (!a)
@@ -1138,6 +1498,20 @@ void sb_ts_close(sb_tinysc *a)
 	/* Quarantine latch deliberately survives Base exit within this boot. */
 }
 
+/**
+ * @brief Formats the arbitration status as a JSON object.
+ *
+ * Includes at most 8 processes and sets "truncated" when more exist. Note
+ * the field mapping: "initialized" is the operational flag, "operational"
+ * means operational, ready and fresh. The error text is not escaped; it is
+ * always one of the fixed messages in this file.
+ *
+ * @param a Arbitration context, or NULL to emit a disabled status.
+ * @param out Destination buffer.
+ * @param cap Size of out in bytes.
+ * @return 1 when the complete JSON fit, 0 when out is NULL, cap is 0 or the
+ *         output was truncated.
+ */
 int sb_ts_json(sb_tinysc *a, char *out, unsigned cap)
 {
 	if (!out || !cap)

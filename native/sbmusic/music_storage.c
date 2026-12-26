@@ -1,12 +1,31 @@
+/* Removable-storage state model for sbmusic: tracks USB/SD media slots,
+ * assigns per-insertion generations and source identities, and decides when
+ * previously published media snapshots must be revoked. Pure logic, no I/O.
+ */
 #include "music_storage.h"
 #include <string.h>
 #include <limits.h>
 
+/**
+ * @brief Tests whether a fixed-size field holds a NUL-terminated string.
+ *
+ * @param s Field to inspect; must be readable for n bytes.
+ * @param n Size of the field in bytes.
+ * @return Nonzero when a NUL byte occurs within the first n bytes, 0 otherwise.
+ */
 static int text(const char *s, size_t n)
 {
 	return memchr(s, 0, n) != NULL;
 }
 
+/**
+ * @brief Compares two identity evidence records for exact equality.
+ *
+ * @param a First evidence record; must not be NULL.
+ * @param b Second evidence record; must not be NULL.
+ * @return Nonzero when both the UUID and hardware+partition strings match,
+ *         0 otherwise.
+ */
 static int same_evidence(const sb_storage_evidence *a,
 			 const sb_storage_evidence *b)
 {
@@ -14,11 +33,26 @@ static int same_evidence(const sb_storage_evidence *a,
 	       !strcmp(a->hardware_partition, b->hardware_partition);
 }
 
+/**
+ * @brief Tests whether evidence is strong enough for persistent association.
+ *
+ * @param e Evidence record to test; must not be NULL.
+ * @return Nonzero when both the UUID and hardware+partition identity are
+ *         non-empty, 0 otherwise.
+ */
 static int reliable(const sb_storage_evidence *e)
 {
 	return e->uuid[0] && e->hardware_partition[0];
 }
 
+/**
+ * @brief Compares every field of two mount descriptions.
+ *
+ * @param a First mount; must not be NULL.
+ * @param b Second mount; must not be NULL.
+ * @return Nonzero when mount ID, device numbers, path, root, device, file
+ *         system type and read-only flag all match, 0 otherwise.
+ */
 static int mount_equal(const sb_storage_mount *a, const sb_storage_mount *b)
 {
 	return a->mount_id == b->mount_id && a->major == b->major &&
@@ -27,6 +61,18 @@ static int mount_equal(const sb_storage_mount *a, const sb_storage_mount *b)
 	       !strcmp(a->fs, b->fs) && a->read_only == b->read_only;
 }
 
+/**
+ * @brief Resets a storage model to an empty state.
+ *
+ * Clears all slots and the identity registry. The model performs no work
+ * unless both enabled and fab4 are nonzero.
+ *
+ * @param m Model to initialize; must not be NULL.
+ * @param enabled Nonzero to enable the storage feature.
+ * @param fab4 Nonzero when the device has removable storage (Touch/Fab4).
+ * @param incarnation Random per-process value embedded in generated source
+ *                    IDs; 0 makes every later source allocation fail.
+ */
 void sb_storage_init(sb_storage_model *m,
 		     int enabled,
 		     int fab4,
@@ -38,6 +84,18 @@ void sb_storage_init(sb_storage_model *m,
 	m->incarnation = incarnation;
 }
 
+/**
+ * @brief Allocates a fresh, collision-free source ID for a medium.
+ *
+ * The ID combines the model incarnation (first 8 bytes) with an incrementing
+ * counter (last 8 bytes). Retries up to 2 * SB_STORAGE_MAX + 1 times when the
+ * candidate collides with a registered identity or an existing slot.
+ *
+ * @param m Model that owns the identity counter; next_identity is advanced.
+ * @param id Receives the new source ID; may be partly written on failure.
+ * @return 1 on success, 0 when the incarnation is zero, the counter is
+ *         exhausted or every attempt collided.
+ */
 static int new_source(sb_storage_model *m, sb_music_source_id *id)
 {
 	for (unsigned attempt = 0; attempt < SB_STORAGE_MAX * 2 + 1;
@@ -63,6 +121,18 @@ static int new_source(sb_storage_model *m, sb_music_source_id *id)
 	return 0;
 }
 
+/**
+ * @brief Registers a persisted medium identity supplied by a trusted caller.
+ *
+ * @param m Model to add the identity to.
+ * @param id Identity to copy in; its evidence must be reliable and its source
+ *           ID nonzero.
+ * @return SB_STORAGE_OK on success; SB_STORAGE_DISABLED when m or id is NULL
+ *         or storage is disabled; SB_STORAGE_INVALID for unterminated or
+ *         incomplete evidence or a zero source; SB_STORAGE_AMBIGUOUS when the
+ *         evidence or source is already registered; SB_STORAGE_LIMIT when the
+ *         registry is full.
+ */
 sb_storage_status sb_storage_import_identity(sb_storage_model *m,
 					     const sb_storage_identity *id)
 {
@@ -85,6 +155,16 @@ sb_storage_status sb_storage_import_identity(sb_storage_model *m,
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Tests whether a media snapshot still matches an available slot.
+ *
+ * @param m Model to query; may be NULL.
+ * @param slot Slot index to check.
+ * @param media Snapshot previously published for the slot; may be NULL.
+ * @return Nonzero when storage is enabled, the slot exists and is AVAILABLE,
+ *         and its media has the same source and generation and is online;
+ *         0 otherwise.
+ */
 int sb_storage_current(const sb_storage_model *m,
 		       unsigned slot,
 		       const sb_music_media *media)
@@ -94,6 +174,19 @@ int sb_storage_current(const sb_storage_model *m,
 	       sb_music_media_current(&m->media[slot].media, media);
 }
 
+/**
+ * @brief Records the library ID for a current medium and its identity.
+ *
+ * Updates the slot and every registered identity with the same source, so the
+ * association survives later reinsertions of the medium.
+ *
+ * @param m Model to update.
+ * @param slot Slot index holding the medium.
+ * @param media Snapshot the caller believes is current.
+ * @param library_id Library ID to associate.
+ * @return SB_STORAGE_OK on success, SB_STORAGE_STALE when the snapshot is no
+ *         longer current for the slot.
+ */
 sb_storage_status sb_storage_associate_library(sb_storage_model *m,
 					       unsigned slot,
 					       const sb_music_media *media,
@@ -109,6 +202,21 @@ sb_storage_status sb_storage_associate_library(sb_storage_model *m,
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Assigns a source ID to a newly inserted medium from its evidence.
+ *
+ * With reliable evidence, reuses the registered source and library ID of a
+ * matching untainted identity, or registers a new identity. A tainted match
+ * (a detected clone) gets a fresh non-persistent source. Unreliable evidence
+ * always gets a fresh non-persistent source.
+ *
+ * @param m Model holding the identity registry; may gain a new identity.
+ * @param s Slot record to fill; evidence, source, library_id and
+ *          persistent_identity are written.
+ * @param e Evidence reported for the inserted medium.
+ * @return SB_STORAGE_OK on success, SB_STORAGE_LIMIT when the registry is
+ *         full or no source ID could be allocated.
+ */
 static sb_storage_status identity(sb_storage_model *m,
 				  sb_storage_medium *s,
 				  const sb_storage_evidence *e)
@@ -145,6 +253,29 @@ static sb_storage_status identity(sb_storage_model *m,
 					       : SB_STORAGE_LIMIT;
 }
 
+/**
+ * @brief Applies one storage event to the model and reports the change.
+ *
+ * Events are ordered per slot by sequence; an INSERT creates a new
+ * generation (or only refreshes the sequence when the same mount and evidence
+ * are already pending/available), other events must name the current
+ * generation. When an insert's persistent identity is already online in
+ * another slot, that slot is forced offline with SB_STORAGE_AMBIGUOUS, the
+ * identity is tainted and the new medium gets a fresh source; the caller must
+ * then reconcile all slots to publish revocations.
+ *
+ * @param m Model to update.
+ * @param e Event to apply; all strings must be NUL-terminated within their
+ *          fields and slot may be at most the current count.
+ * @param change Always cleared first; on success receives the previous and
+ *               current snapshot, changed=1 and whether the previous snapshot
+ *               is revoked. Left cleared when an INSERT matches existing state.
+ * @return SB_STORAGE_OK on success; SB_STORAGE_INVALID for NULL arguments or a
+ *         malformed event; SB_STORAGE_DISABLED when storage is off;
+ *         SB_STORAGE_STALE for an old sequence, wrong generation, unknown slot
+ *         or a validation that does not match the pending mount;
+ *         SB_STORAGE_LIMIT when generations or source IDs run out.
+ */
 sb_storage_status sb_storage_apply(sb_storage_model *m,
 				   const sb_storage_event *e,
 				   sb_storage_change *change)

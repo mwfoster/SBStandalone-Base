@@ -14,14 +14,15 @@
 #include <time.h>
 
 /**
- * @brief Handle call.
- * @param m Object referenced by m.
- * @param path Filesystem path to process.
- * @param json Input text for json.
- * @param changed Object referenced by changed.
- * @param reply Mutable text buffer for reply.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief POSTs a JSON body to a Now Playing API path.
+ *
+ * @param m Now Playing manager under test.
+ * @param path API path, such as "/api/nowplaying/claim".
+ * @param json NUL-terminated request body.
+ * @param changed Receives the NP_CHANGE_* flags caused by the request.
+ * @param reply Receives the JSON response body.
+ * @param cap Size of reply in bytes.
+ * @return HTTP status code returned by np_api() (e.g. 200, 201, 409).
  */
 static int call(np_manager *m,
 		const char *path,
@@ -34,10 +35,13 @@ static int call(np_manager *m,
 }
 
 /**
- * @brief Run the program entry point.
- * @return Process exit status.
+ * @brief Verifies stock NowPlaying mode fields across the radio lifecycle.
+ *
+ * Claims a radio session and walks it through buffering, playing, paused
+ * and stopped, checking that playerstatus reports mode stop, play, pause and
+ * stop respectively and always includes repeat and shuffle 0, including
+ * after release.
  */
-/** Verify stock NowPlaying mode fields across the full radio lifecycle. */
 static void test_status_modes(void)
 {
 	np_manager *m = np_create(30, 8);
@@ -90,6 +94,19 @@ static void test_status_modes(void)
 	np_destroy(m);
 }
 
+/**
+ * @brief Verifies Now Playing ownership, change flags, status and expiry.
+ *
+ * Checks that an empty playerstatus still reports count 0 (required by
+ * SlimBrowser.DB), that a claim sets the owner, that a new track bumps the
+ * playlist revision, that the status reports one radio track and refuses to
+ * truncate into a small buffer, that an exact repeat update changes nothing,
+ * that artwork-only and playback-only updates do not change identity, that
+ * a new track clears the old title, and that an expired lease deactivates
+ * the session and rejects further updates with 409.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	np_manager *m = np_create(1, 8);

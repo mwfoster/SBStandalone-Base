@@ -31,15 +31,30 @@ static const char *names[FILES] = {
 	"settings", "alarms", "stations", "radioPreferences"};
 static int preserve_lock;
 
-/** Return the existing Base configuration root, including internal-flash
- * fallback. */
+/**
+ * @brief Returns the Standalone Base configuration directory.
+ *
+ * Uses SBWEBSERVER_CONFIG_DIR when set and non-empty (which may point at the
+ * internal-flash fallback), otherwise /mnt/storage/standalonebase.
+ * backup_apply() temporarily changes that variable while merging settings.
+ *
+ * @return Pointer to the environment string or a string literal; never NULL.
+ */
 static const char *config_root(void)
 {
 	const char *value = getenv("SBWEBSERVER_CONFIG_DIR");
 	return value && *value ? value : "/mnt/storage/standalonebase";
 }
 
-/** A bounded lock serializes restores and blocks other configuration writes. */
+/**
+ * @brief Reports whether a restore is pending or in progress.
+ *
+ * The lock file .backup-restore.lock in the configuration root serializes
+ * restores; http_server.c and terminal.c use this to refuse other
+ * configuration writes while it exists.
+ *
+ * @return 1 when the lock file exists, 0 otherwise.
+ */
 int backup_busy(void)
 {
 	char path[800];
@@ -47,8 +62,16 @@ int backup_busy(void)
 	return access(path, F_OK) == 0;
 }
 
-/** Record completion atomically so the browser reports failures, not just
- * acceptance. */
+/**
+ * @brief Atomically writes backup-result.json and releases the restore lock.
+ *
+ * Lets the browser report the restore outcome rather than mere acceptance.
+ * The file is written to a mkstemp() temporary, fsynced and renamed into
+ * place. The lock is removed only when the result was recorded and no
+ * incomplete rollback set preserve_lock; otherwise it stays for recovery.
+ *
+ * @param ok Nonzero to record {"ok":true}, zero to record {"ok":false}.
+ */
 static void result_file(int ok)
 {
 	int recorded = 0;
@@ -71,7 +94,20 @@ static void result_file(int ok)
 		unlink(path);
 }
 
-/** Map a logical archive entry to a fixed target; never accept client paths. */
+/**
+ * @brief Maps a logical archive entry index to its fixed live file path.
+ *
+ * Client-supplied paths are never used. Indices 0-2 map to settings.conf,
+ * alarms.conf and stations.json; index 3 maps to StandaloneRadio.lua and
+ * index FILES to AlarmSnooze.lua under SB_BACKUP_JIVE_SETTINGS (default
+ * /etc/squeezeplay/userpath/settings).
+ *
+ * @param index    Entry index, 0 to FILES inclusive.
+ * @param path     Output buffer receiving the NUL-terminated path.
+ * @param capacity Size of path in bytes.
+ * @return 1 when the path fit in the buffer, 0 on formatting error or
+ *         truncation.
+ */
 static int target_path(unsigned index, char *path, size_t capacity)
 {
 	const char *prefs = getenv("SB_BACKUP_JIVE_SETTINGS");
@@ -97,7 +133,18 @@ static int target_path(unsigned index, char *path, size_t capacity)
 	return n > 0 && (size_t)n < capacity;
 }
 
-/** Read a bounded regular file without following a final-component symlink. */
+/**
+ * @brief Reads a whole regular file of at most FILE_LIMIT bytes.
+ *
+ * Opens with O_NOFOLLOW so a final-component symlink is refused. Non-regular
+ * or oversized files fail with errno EFBIG; short reads fail with EIO; a
+ * missing file leaves errno from open() (ENOENT).
+ *
+ * @param path   File to read.
+ * @param length Receives the byte count on success; untouched on failure.
+ * @return Heap buffer with a trailing NUL that the caller must free(), or
+ *         NULL with errno set on failure.
+ */
 static char *read_file(const char *path, size_t *length)
 {
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -131,7 +178,17 @@ static char *read_file(const char *path, size_t *length)
 	return data;
 }
 
-/** Write a mode-0600 staging file exclusively, syncing its contents before use.
+/**
+ * @brief Creates a new mode-0600 file exclusively and writes data to it.
+ *
+ * Uses O_CREAT | O_EXCL | O_NOFOLLOW, so an existing file or symlink makes it
+ * fail; backup_handle() relies on this for the restore lock. The contents are
+ * fsynced before close, and a partially written file is unlinked on failure.
+ *
+ * @param path   File to create; must not already exist.
+ * @param data   Bytes to write.
+ * @param length Number of bytes in data.
+ * @return 1 on success, 0 on any open, write, fsync or close failure.
  */
 static int write_file(const char *path, const char *data, size_t length)
 {
@@ -157,8 +214,21 @@ static int write_file(const char *path, const char *data, size_t length)
 	return ok;
 }
 
-/** Invalidate open station-editor revisions when restored content replaces live
- * data. */
+/**
+ * @brief Rewrites the restored stations JSON revision above the live one.
+ *
+ * Sets "$.revision" to one more than the larger of the incoming and the
+ * current on-disk revision, so station editors open in a browser see their
+ * revision as stale once restored content replaces the live data.
+ *
+ * @param data   In/out pointer to the heap JSON text; on success the old
+ *               buffer is freed and replaced by a new mg_mprintf() buffer.
+ * @param length In/out byte length of *data.
+ * @param target Path of the live stations.json; may be missing.
+ * @return 1 on success; 0 when the revision would overflow 32 bits, the
+ *         incoming JSON has no revision token, or allocation fails (*data is
+ *         then unchanged).
+ */
 static int station_revision(char **data, size_t *length, const char *target)
 {
 	struct mg_str incoming = mg_str_n(*data, *length);
@@ -202,14 +272,31 @@ typedef struct {
 	unsigned tokens;
 } LuaData;
 
-/** Consume whitespace only; comments and executable statements are not data. */
+/**
+ * @brief Advances the Lua scanner past whitespace.
+ *
+ * Only whitespace is skipped; Lua comments are deliberately not recognised,
+ * so they (like executable statements) make validation fail.
+ *
+ * @param l Scanner state; l->p is advanced, never beyond l->end.
+ */
 static void space(LuaData *l)
 {
 	while (l->p < l->end && isspace((unsigned char)*l->p))
 		l->p++;
 }
 
-/** Validate a serializer-produced quoted Lua string without evaluating it. */
+/**
+ * @brief Validates a quoted Lua string literal without evaluating it.
+ *
+ * Accepts the forms the SqueezePlay serializer emits: raw control characters
+ * are rejected, escapes are limited to \a \b \f \n \r \t \v \\ \" \' and an
+ * escaped newline, and decimal escapes must be 1-255 with up to 3 digits.
+ *
+ * @param l Scanner positioned on the opening quote; advanced past the closing
+ *          quote on success.
+ * @return 1 for a well-formed string, 0 otherwise.
+ */
 static int lua_string(LuaData *l)
 {
 	char quote = *l->p++;
@@ -243,7 +330,17 @@ static int lua_string(LuaData *l)
 
 static int lua_value(LuaData *l, unsigned depth);
 
-/** Validate data-only table fields, including sparse numeric preset keys. */
+/**
+ * @brief Validates a data-only Lua table constructor.
+ *
+ * Fields may be positional values, [number] or [string] keys (sparse numeric
+ * preset keys), or name = value where name is not a Lua reserved word.
+ * Fields are separated by ',' or ';'.
+ *
+ * @param l     Scanner positioned on '{'; advanced past '}' on success.
+ * @param depth Current nesting depth, passed to lua_value() for its limit.
+ * @return 1 for a valid table, 0 otherwise.
+ */
 static int lua_table(LuaData *l, unsigned depth)
 {
 	l->p++;
@@ -303,8 +400,17 @@ static int lua_table(LuaData *l, unsigned depth)
 	return l->p < l->end && *l->p++ == '}';
 }
 
-/** Accept tables, quoted strings, finite decimal numbers and boolean/nil values
- * only. */
+/**
+ * @brief Validates one Lua data value.
+ *
+ * Accepts tables, quoted strings, finite decimal numbers and true/false/nil
+ * only. Nesting beyond depth 16 or more than 16000 values in total fails, to
+ * bound recursion and work.
+ *
+ * @param l     Scanner state; advanced past the value on success.
+ * @param depth Nesting depth of this value (0 for the top-level table).
+ * @return 1 for a valid value, 0 otherwise.
+ */
 static int lua_value(LuaData *l, unsigned depth)
 {
 	space(l);
@@ -338,7 +444,17 @@ static int lua_value(LuaData *l, unsigned depth)
 	return 0;
 }
 
-/** Refuse executable Lua: only `settings = {serialized data}` may be restored.
+/**
+ * @brief Checks that radio preferences are a pure `settings = {...}` table.
+ *
+ * Refuses executable Lua: the whole text must be the single assignment
+ * `settings = {serialized data}` with only whitespace around it and no NUL
+ * bytes.
+ *
+ * @param data   Decoded StandaloneRadio.lua contents; must be NUL-terminated
+ *               after length bytes (strtod() may read up to it).
+ * @param length Number of bytes in data.
+ * @return 1 when the file is safe to restore, 0 otherwise.
  */
 static int radio_preferences_valid(const char *data, size_t length)
 {
@@ -359,7 +475,19 @@ static int radio_preferences_valid(const char *data, size_t length)
 	return l.p == l.end;
 }
 
-/** Apply the upload bound at headers, before Mongoose buffers the body. */
+/**
+ * @brief Rejects unacceptable backup uploads as soon as headers arrive.
+ *
+ * Applies to POST /api/backup/... before Mongoose buffers the body. Replies
+ * 401 without a valid session, 411 without Content-Length or with
+ * Transfer-Encoding, 400 for a non-numeric length and 413 above
+ * SB_BACKUP_LIMIT, then marks the connection draining.
+ *
+ * @param c Connection the headers arrived on.
+ * @param m Parsed request headers.
+ * @return 1 when a rejection reply was sent, 0 when the request may proceed
+ *         or is not a backup upload.
+ */
 int backup_headers(struct mg_connection *c, struct mg_http_message *m)
 {
 	if (!mg_match(m->uri, mg_str("/api/backup/*"), NULL) ||
@@ -396,8 +524,16 @@ int backup_headers(struct mg_connection *c, struct mg_http_message *m)
 	return 1;
 }
 
-/** SHA-256 detects accidental archive damage; it is not an authenticity
- * signature. */
+/**
+ * @brief Computes the lowercase hex SHA-256 of a buffer.
+ *
+ * The digest only detects accidental archive damage; it is not an
+ * authenticity signature.
+ *
+ * @param data   Bytes to hash.
+ * @param length Number of bytes in data.
+ * @param out    Receives 64 hex digits and a terminating NUL.
+ */
 static void digest(const char *data, size_t length, char out[65])
 {
 	unsigned char bytes[32];
@@ -406,8 +542,15 @@ static void digest(const char *data, size_t length, char out[65])
 		snprintf(out + i * 2, 3, "%02x", bytes[i]);
 }
 
-/** Return a small uncached JSON result; no paths or configuration data in
- * errors. */
+/**
+ * @brief Sends a small uncached JSON reply.
+ *
+ * Callers keep error bodies free of paths and configuration data.
+ *
+ * @param c      Connection to reply on.
+ * @param status HTTP status code.
+ * @param body   JSON body text, sent verbatim.
+ */
 static void respond(struct mg_connection *c, int status, const char *body)
 {
 	mg_http_reply(c,
@@ -419,7 +562,16 @@ static void respond(struct mg_connection *c, int status, const char *body)
 		      body);
 }
 
-/** Generate a versioned fixed-entry backup without walking directories. */
+/**
+ * @brief Sends the configuration backup as a JSON attachment.
+ *
+ * Builds a version-1 StandaloneBaseBackup document from the FILES fixed
+ * entries (no directory walking), each base64-encoded with its SHA-256.
+ * Missing files are skipped; replies 404 when none exist and 500 when any
+ * file cannot be read or the bundle would exceed SB_BACKUP_LIMIT.
+ *
+ * @param c Connection to reply on.
+ */
 static void download(struct mg_connection *c)
 {
 	struct mg_iobuf out = {0};
@@ -494,7 +646,14 @@ failed:
 		"completely\"}");
 }
 
-/** Remove only known files from a validated private staging directory. */
+/**
+ * @brief Removes a staging directory and the known files inside it.
+ *
+ * Only the fixed entry names and settings.conf are unlinked, so rmdir()
+ * fails harmlessly if anything unexpected is present. Errors are ignored.
+ *
+ * @param directory Staging directory created by stage_bundle().
+ */
 static void cleanup(const char *directory)
 {
 	char path[800];
@@ -507,8 +666,19 @@ static void cleanup(const char *directory)
 	rmdir(directory);
 }
 
-/** Reject duplicate, escaped or unknown structural keys to avoid parser
- * ambiguity. */
+/**
+ * @brief Checks that a JSON object has exactly the allowed keys, once each.
+ *
+ * Duplicate, unknown or missing keys are rejected so different JSON parsers
+ * cannot disagree about the bundle. Keys are compared byte-for-byte without
+ * unescaping, so escaped spellings never match.
+ *
+ * @param object  JSON object token.
+ * @param allowed Array of required key names.
+ * @param count   Number of entries in allowed (at most 32).
+ * @return 1 when every allowed key appears exactly once and no other key
+ *         appears, 0 otherwise.
+ */
 static int
 exact_fields(struct mg_str object, const char **allowed, unsigned count)
 {
@@ -535,7 +705,21 @@ exact_fields(struct mg_str object, const char **allowed, unsigned count)
 	return seen == ((1u << count) - 1);
 }
 
-/** Validate the entire bundle before any live file is touched. */
+/**
+ * @brief Validates an uploaded bundle and writes its entries to staging.
+ *
+ * The whole bundle is validated before any live file is touched: strict
+ * structure, format/version, known unique entry names, size, SHA-256, the
+ * stations and Lua preference content, and alarm preparation via
+ * sb_alarms_prepare_restore(). Valid entries are written to a new mkdtemp()
+ * directory restore.XXXXXX under the configuration root.
+ *
+ * @param body      Request body holding the backup JSON.
+ * @param directory Receives the staging directory path on success; set to an
+ *                  empty string after a failure that had created it.
+ * @return 1 on success (caller owns the directory and must cleanup() or
+ *         apply it), 0 on any validation or I/O failure (nothing remains).
+ */
 static int stage_bundle(struct mg_str body, char directory[700])
 {
 	while (body.len && isspace((unsigned char)*body.buf)) {
@@ -635,8 +819,15 @@ static int stage_bundle(struct mg_str body, char directory[700])
 	return 1;
 }
 
-/** Run the firmware's own SqueezePlay service, without a shell or
- * substitutions. */
+/**
+ * @brief Runs the firmware SqueezePlay init script and waits for it.
+ *
+ * Executes /etc/init.d/squeezeplay directly, without a shell.
+ *
+ * @param action Init-script action such as "stop" or "start".
+ * @return 1 when the script exited with status 0, 0 on fork/wait failure or
+ *         any other exit.
+ */
 static int service(const char *action)
 {
 	pid_t child = fork();
@@ -656,8 +847,25 @@ static int service(const char *action)
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/** Apply staged files while Jive is stopped; roll back ordinary write failures.
- * directory is created by stage_bundle; restart_jive is used only on the Radio.
+/**
+ * @brief Applies a staged restore to the live configuration files.
+ *
+ * Runs in the --apply-backup helper process started by launch(). With
+ * restart_jive it stops SqueezePlay first. Each staged file is written to
+ * "<target>.restore-new", then live files are swapped in via
+ * "<target>.restore-old" renames; ordinary failures roll back. A restored
+ * settings file is merged so only user-facing preferences (name and artwork
+ * fallback) change. When alarms are restored, AlarmSnooze.lua is reset so the
+ * RTC cache cannot fire a stale alarm. With restart_jive it then terminates
+ * the applet's own sbbase (verified by /proc cmdline) and restarts
+ * SqueezePlay. Writes backup-result.json and releases the lock unless
+ * rollback was incomplete. The staging directory is removed only on success.
+ *
+ * @param directory    Staging directory from stage_bundle(); must be a
+ *                     direct "restore." child of the configuration root.
+ * @param restart_jive Nonzero to stop and restart SqueezePlay (Radio only).
+ * @return 0 on success, 1 on rejection of directory, failure or rollback
+ *         (suitable as a process exit status).
  */
 int backup_apply(const char *directory, int restart_jive)
 {
@@ -855,7 +1063,17 @@ done:
 	return ok ? 0 : 1;
 }
 
-/** Start a short-lived apply helper, returning before the HTTP response drains.
+/**
+ * @brief Starts a detached restore helper and returns immediately.
+ *
+ * Double-forks so the helper is reparented to init, redirects its output to
+ * backup-restore.log in the run directory, closes inherited descriptors and
+ * re-executes /proc/self/exe with --apply-backup and --restart-jive. The
+ * caller can therefore reply before the helper stops SqueezePlay.
+ *
+ * @param directory Staging directory passed to the helper.
+ * @return 1 when the intermediate child forked the helper successfully, 0
+ *         on fork or wait failure (an exec failure is only logged).
  */
 static int launch(const char *directory)
 {
@@ -911,8 +1129,24 @@ static int launch(const char *directory)
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/** Dispatch paired-browser backup download, validation preview and confirmed
- * restore. */
+/**
+ * @brief Handles the /api/backup endpoints.
+ *
+ * GET /api/backup/status reports the lock and last result; GET /api/backup
+ * downloads the bundle (423 while a restore runs); POST
+ * /api/backup/validate stages and discards a bundle as a preview; POST
+ * /api/backup/restore stages it, takes the lock and launches the helper
+ * (202). POSTs require an allowed origin, write mode and an
+ * application/json body within SB_BACKUP_LIMIT. Authentication is done by
+ * the caller in http_server.c.
+ *
+ * @param c        Connection to reply on.
+ * @param m        Parsed HTTP request.
+ * @param readonly Nonzero when the server is in read-only mode (POSTs get
+ *                 403).
+ * @return 1 when the request was a backup endpoint and a reply was sent, 0
+ *         when the URI is not handled here.
+ */
 int backup_handle(struct mg_connection *c,
 		  struct mg_http_message *m,
 		  int readonly)

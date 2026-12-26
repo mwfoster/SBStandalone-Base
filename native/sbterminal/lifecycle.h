@@ -1,3 +1,4 @@
+/* Session-scoped process cleanup for the sbterminal helper. */
 #ifndef SB_SBT_LIFECYCLE_H
 #define SB_SBT_LIFECYCLE_H
 #include <dirent.h>
@@ -6,9 +7,20 @@
 #include <signal.h>
 #include <unistd.h>
 
-/* Kernel session IDs identify ordinary foreground AND background jobs.
- * Deliberately setsid-detached descendants are outside this ownership scope.
- * /proc/<pid>/stat exists on legacy Linux; no pidfd/cgroup dependency. */
+/**
+ * @brief Signals every process group belonging to a session.
+ *
+ * Kernel session IDs identify ordinary foreground AND background jobs, so
+ * every process in /proc whose session is owner has its process group
+ * signalled (groups 0/1 and the caller's own group are skipped).
+ * Deliberately setsid-detached descendants are outside this ownership
+ * scope. Uses /proc/<pid>/stat, which exists on legacy Linux; no pidfd or
+ * cgroup dependency.
+ *
+ * @param owner Session ID (the shell's PID); values of 1 or less are
+ *              ignored.
+ * @param sig Signal to send.
+ */
 static inline void sbt_signal_session(pid_t owner, int sig)
 {
 	if (owner <= 1)

@@ -1,4 +1,26 @@
-/* Production authenticated route; never uses fixture proof routes. */
+/* HTTP front end for the ownership bridge: the loopback-only, token
+ * authenticated POST route and long-poll completion for "query" waits.
+ * Included into main.c. */
+
+/**
+ * @brief Handles a production ownership-bridge HTTP request.
+ *
+ * Production authenticated route; never uses fixture proof routes. Requires a
+ * loopback IPv4 peer, exactly one valid X-Music-Ownership token header, POST,
+ * and a single Content-Length body without Transfer-Encoding. A query whose
+ * revision is unchanged (status 202) parks the client as a long poll for up to
+ * 20 seconds, unless another client already waits for the same adapter (409).
+ * Otherwise a reply is sent immediately; any non-200 status is reported as a
+ * JSON error.
+ *
+ * @param c Client connection that sent the request.
+ * @param method Request method string.
+ * @param headers Raw request header bytes.
+ * @param hlen Length of headers.
+ * @param body Request body containing one SBOWN1 command.
+ * @param size Length of body.
+ * @param chunked Nonzero when the body used chunked encoding (rejected).
+ */
 static void ownership_http(client *c,
 			   const char *method,
 			   const char *headers,
@@ -93,6 +115,15 @@ static void ownership_http(client *c,
 		   0);
 }
 
+/**
+ * @brief Services the ownership bridge from the main loop.
+ *
+ * Ticks the bridge, applies the current alarm hold and completes parked query
+ * long polls whose revision changed or whose deadline passed, replying with a
+ * fresh snapshot (or 409 when it cannot be formatted).
+ *
+ * @param cs Array of CLIENTS client slots.
+ */
 static void ownership_events(client *cs)
 {
 	if (!ownership_bridge.enabled)

@@ -34,7 +34,16 @@ static struct {
 	size_t trace_bytes;
 } sync_state;
 
-/** Reject malformed or oversized lengths without integer-overflow conversions.
+/**
+ * @brief Checks whether a Content-Length header value is malformed or too
+ * large.
+ *
+ * Parses the decimal digits incrementally and stops as soon as the running
+ * value exceeds CATALOG_LIMIT, so no integer overflow can occur.
+ *
+ * @param value Raw header value; not required to be NUL-terminated.
+ * @return 1 when the value is empty, contains a non-digit or exceeds
+ *         CATALOG_LIMIT; 0 when it is an acceptable length.
  */
 static int oversized_length(struct mg_str value)
 {
@@ -51,7 +60,17 @@ static int oversized_length(struct mg_str value)
 	return 0;
 }
 
-/** Report a bounded failure and schedule a monotonic, capped retry. */
+/**
+ * @brief Records a refresh failure and schedules a capped retry.
+ *
+ * Ends the request trace, sets the state to "error", marks the request done,
+ * closes the active connection (if any) and logs to stderr. Retries back off
+ * through 1, 5, 15 and 60 minutes measured on the monotonic mg_millis() clock.
+ * The local catalog is left unchanged.
+ *
+ * @param message Static failure text stored for the status API; must outlive
+ *                the module state (string literals only).
+ */
 static void sync_failed(const char *message)
 {
 	sb_trace_end(&sync_state.trace,
@@ -76,7 +95,21 @@ static void sync_failed(const char *message)
 		message);
 }
 
-/** Consume one bounded health/catalog response without blocking on networking.
+/**
+ * @brief Handles Mongoose events for the proxy health check and catalog fetch.
+ *
+ * On connect it sends either GET /health or the GitHub catalog path through the
+ * local HTTPS proxy. Responses larger than CATALOG_LIMIT plus header slack or
+ * with an oversized Content-Length fail early. A successful health check must
+ * echo X-SB-Public-Fetch: 1, which arms the catalog fetch on the next tick. A
+ * successful catalog response is merged with repo_merge_catalog() unless the
+ * settings became read-only, and schedules the next refresh in six hours.
+ * Errors and premature closes go through sync_failed(); MG_EV_CLOSE always
+ * clears the stored connection.
+ *
+ * @param connection Client connection owned by Mongoose.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data Event payload; a struct mg_http_message for HTTP events.
  */
 static void sync_event(struct mg_connection *connection, int event, void *data)
 {
@@ -164,7 +197,18 @@ static void sync_event(struct mg_connection *connection, int event, void *data)
 	}
 }
 
-/** Start one request to loopback; test builds alone can substitute its port. */
+/**
+ * @brief Starts one asynchronous request to the loopback HTTPS proxy.
+ *
+ * Begins a trace, sets the state to "fetching" with a 10 second deadline and
+ * opens a connection to 127.0.0.1:8765. Test builds (SB_CATALOG_TESTING) may
+ * override the proxy URL and deadline through environment variables. Calls
+ * sync_failed() when the connection cannot be created.
+ *
+ * @param mgr Mongoose manager that owns the new connection.
+ * @param health Nonzero to request the proxy /health endpoint, zero to fetch
+ *               the release catalog.
+ */
 static void sync_connect(struct mg_mgr *mgr, int health)
 {
 	const char *proxy = "http://127.0.0.1:8765";
@@ -197,7 +241,13 @@ static void sync_connect(struct mg_mgr *mgr, int health)
 		sync_failed("Cannot start proxy request");
 }
 
-/** Queue an explicit refresh; the HTTP caller must enforce session/CSRF checks.
+/**
+ * @brief Queues a manual catalog refresh for the next tick.
+ *
+ * The HTTP caller must already have enforced the session and CSRF checks.
+ *
+ * @return 1 when the refresh was queued, 0 when a request is already in flight
+ *         or queued.
  */
 int catalog_sync_request(void)
 {
@@ -210,7 +260,18 @@ int catalog_sync_request(void)
 	return 1;
 }
 
-/** Advance startup/periodic refresh and deadlines; no network work occurs idle.
+/**
+ * @brief Advances the catalog refresh state machine; called from the event
+ * loop.
+ *
+ * On the first call it schedules the startup check 10 seconds out. While a
+ * request is active it only enforces the deadline. Otherwise, when a manual
+ * request is queued, a fetch is armed or the periodic refresh is due, it
+ * reloads the settings and either marks the sync disabled (read-only, not opted
+ * in, or SB_CATALOG_SYNC_DISABLED set) or starts the next request: a proxy
+ * health check first, then the catalog fetch. Does no network work while idle.
+ *
+ * @param mgr Mongoose manager used for outgoing connections.
  */
 void catalog_sync_tick(struct mg_mgr *mgr)
 {
@@ -258,7 +319,15 @@ void catalog_sync_tick(struct mg_mgr *mgr)
 	sync_connect(mgr, health);
 }
 
-/** Serialize credential-free refresh state for the authenticated management UI.
+/**
+ * @brief Writes the refresh state as a JSON object for the management UI.
+ *
+ * Fields are state, message, busy, changed and last_success (Unix time, 0 if
+ * never). Contains no credentials. Messages are static literals without
+ * characters that need JSON escaping. Output is truncated to fit.
+ *
+ * @param out Buffer that receives the NUL-terminated JSON text.
+ * @param capacity Size of out in bytes.
  */
 void catalog_sync_status(char *out, size_t capacity)
 {

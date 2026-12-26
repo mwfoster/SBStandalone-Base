@@ -1,3 +1,4 @@
+/* Host test of network (UPnP) track playback through sbmusic without SQLite. */
 #define _POSIX_C_SOURCE 200809L
 #include "music_playback.h"
 #include "music_stream.h"
@@ -14,6 +15,19 @@ static sb_physical_owner owner;
 static char token[65];
 static unsigned starts;
 
+/**
+ * @brief Captures SlimProto frames sent to the simulated player.
+ *
+ * Asserts every frame belongs to a network track. For each strm 's' (start)
+ * command it counts the start and copies the 64-hex stream token that
+ * follows "/music/stream/" into the static token.
+ *
+ * @param unused Callback context; unused.
+ * @param frame Encoded frame, starting with a 2-byte length.
+ * @param size Frame length in bytes.
+ * @param id Stream identity the frame belongs to.
+ * @return Always 1 (frame accepted).
+ */
 static int send_frame(void *unused,
 		      const unsigned char *frame,
 		      size_t size,
@@ -34,6 +48,9 @@ static int send_frame(void *unused,
 	return 1;
 }
 
+/**
+ * @brief Advances the stream registry and playback once, then sleeps 1 ms.
+ */
 static void tick(void)
 {
 	uint64_t now = np_monotonic_ms();
@@ -43,6 +60,12 @@ static void tick(void)
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Delivers a STAT event for the current stream and asserts acceptance.
+ *
+ * @param code Four-character STAT code, such as "STMs".
+ * @param ticks Player jiffies value to report.
+ */
 static void event(const char *code, unsigned ticks)
 {
 	sb_slim_event e = {.kind = SB_SLIM_STAT, .jiffies = ticks};
@@ -55,6 +78,23 @@ static void event(const char *code, unsigned ticks)
 		np_monotonic_ms()));
 }
 
+/**
+ * @brief Verifies network-track playback end to end with a simulated decoder.
+ *
+ * Checks that a stop before the load transaction completes cancels it
+ * without starting or taking ownership; that loading two network tracks
+ * starts one stream, takes music ownership and updates Now Playing; that
+ * the streaming resource serves exactly the expected bytes; that STMd/STMu
+ * advance to the second track with a new identity while stale-stream events
+ * are refused and the old capability is retired; that pause and resume work;
+ * and that stop revokes the resource (410) while ownership stays until an
+ * idle proof.
+ *
+ * @param argc Argument count; must be 3.
+ * @param argv argv[1] is the network track URI; argv[2] a file holding the
+ *             bytes the stream must deliver.
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(int argc, char **argv)
 {
 	assert(argc == 3);

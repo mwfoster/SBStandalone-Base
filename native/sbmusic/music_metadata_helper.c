@@ -1,3 +1,5 @@
+/* sbmusic-metadata-helper: sandboxed child that parses one audio file's
+ * tags from an inherited descriptor and writes the raw result to stdout. */
 #define _POSIX_C_SOURCE 200809L
 #include "music_metadata.h"
 #include <dirent.h>
@@ -7,6 +9,21 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+/**
+ * @brief Parses metadata for one descriptor under tight resource limits.
+ *
+ * Applies 16 MiB address-space, 2 s CPU, 512 KiB stack and 64-descriptor
+ * limits, disables core dumps, closes every inherited descriptor above
+ * stderr except the target, lowers priority, then runs sb_music_metadata()
+ * and appends the VmHWM peak RSS. The whole sb_metadata_result struct is
+ * written to stdout as raw bytes, so the reader must be built from the same
+ * structure definition.
+ *
+ * @param argc Argument count; exactly 2 is accepted.
+ * @param argv argv[1] is the decimal descriptor (0..1024) of the open file.
+ * @return 0 on success, 2 on a bad argument, 3 when limits or the
+ *         descriptor sweep fail, 4 when writing the result fails.
+ */
 int main(int argc, char **argv)
 {
 	if (argc != 2)

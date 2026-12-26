@@ -1,3 +1,4 @@
+/* Host tests for the sbmusic stream registry and private descriptor IPC. */
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include "music_stream.h"
@@ -10,12 +11,25 @@
 #include <time.h>
 #include <sys/stat.h>
 
+/**
+ * @brief Sleeps for one millisecond between polling attempts.
+ */
 static void rest(void)
 {
 	struct timespec t = {0, 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Ticks the registry until an ACK arrives and asserts its contents.
+ *
+ * Gives up with an assertion after about 1000 attempts.
+ *
+ * @param s Registry under test; ticked at time 100 ms.
+ * @param peer Socket on which the ACK is expected.
+ * @param seq Expected sequence number.
+ * @param status Expected ACK status.
+ */
 static void ack(sb_stream_registry *s, int peer, uint64_t seq, unsigned status)
 {
 	sb_resource_message m;
@@ -33,6 +47,15 @@ static void ack(sb_stream_registry *s, int peer, uint64_t seq, unsigned status)
 	assert(!"ACK deadline");
 }
 
+/**
+ * @brief Retries sb_stream_read() until the read is admitted.
+ *
+ * @param s Registry under test.
+ * @param token Resource token to read.
+ * @param offset Byte offset in the resource.
+ * @param length Number of bytes requested.
+ * @return The admitted read ID; asserts after about 1000 attempts.
+ */
 static uint64_t submit(sb_stream_registry *s,
 		       const unsigned char *token,
 		       uint64_t offset,
@@ -48,6 +71,15 @@ static uint64_t submit(sb_stream_registry *s,
 	return 0;
 }
 
+/**
+ * @brief Waits for a read to complete and asserts its status.
+ *
+ * @param s Registry under test.
+ * @param id Read ID returned by submit().
+ * @param expected Expected HTTP-style status (200 or 410).
+ * @param data Receives the bytes read; must hold SB_STREAM_BUFFER bytes.
+ * @return Number of bytes delivered; asserts after about 1000 attempts.
+ */
 static unsigned
 result(sb_stream_registry *s, uint64_t id, int expected, unsigned char *data)
 {
@@ -64,6 +96,17 @@ result(sb_stream_registry *s, uint64_t id, int expected, unsigned char *data)
 	return 0;
 }
 
+/**
+ * @brief Verifies stream registration, 64-bit reads, revocation and removal.
+ *
+ * Checks that the registry takes ownership of the IPC socket (setting
+ * FD_CLOEXEC), that a registered descriptor can be read at an offset past
+ * 4 GiB and not past its end, that revocation after admission still yields
+ * 410 for a pending read, that expiry and an unlinked file both yield 410,
+ * and that the registry notices a closed peer and shuts down cleanly.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	int pair[2];

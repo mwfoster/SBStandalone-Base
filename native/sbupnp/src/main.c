@@ -1,3 +1,6 @@
+/* sbupnp entry point: SSDP discovery of LAN MediaServers into a bounded
+ * registry, a one-shot command-line listing/browse mode, and the --daemon
+ * IPC service (daemon.inc) with the optional renderer (renderer.inc). */
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "core.h"
@@ -30,12 +33,22 @@ static struct {
 
 static volatile sig_atomic_t stop;
 
+/**
+ * @brief SIGINT/SIGTERM handler that asks the main loops to stop.
+ *
+ * @param sig Signal number; unused.
+ */
 static void interrupted(int sig)
 {
 	(void)sig;
 	stop = 1;
 }
 
+/**
+ * @brief Returns CLOCK_MONOTONIC time in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point.
+ */
 static uint64_t millis(void)
 {
 	struct timespec t;
@@ -43,6 +56,21 @@ static uint64_t millis(void)
 	return (uint64_t)t.tv_sec * 1000 + (unsigned)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief libupnp client callback that queues SSDP MediaServer notices.
+ *
+ * Runs on SDK threads and never does network I/O. Accepts alive, byebye and
+ * search-result events; alive/search results must announce a MediaServer
+ * with a policy-compliant location on the sender's own address and a TTL of
+ * 1-86400 seconds. Notices are queued for the discovery loop (at most 32; a
+ * newer notice for the same UDN replaces the queued one; overflow increments
+ * state.dropped).
+ *
+ * @param type SDK event type.
+ * @param data UpnpDiscovery record for discovery events.
+ * @param cookie Registration cookie; unused.
+ * @return Always 0.
+ */
 static int event(Upnp_EventType type, void *data, void *cookie)
 {
 	(void)cookie;
@@ -107,6 +135,12 @@ static int event(Upnp_EventType type, void *data, void *cookie)
 	return 0;
 }
 
+/**
+ * @brief Takes the oldest queued discovery notice.
+ *
+ * @param n Receives the notice when one is available.
+ * @return 1 when a notice was taken, 0 when the queue is empty.
+ */
 static int pop(notice *n)
 {
 	int ok = 0;
@@ -121,6 +155,17 @@ static int pop(notice *n)
 	return ok;
 }
 
+/**
+ * @brief Downloads a device description document.
+ *
+ * Requires a 200 response of at most SBUPNP_XML_MAX bytes, read completely
+ * within about 5 seconds; stops early when the daemon is stopping.
+ *
+ * @param url Description URL; already checked against the URL policy.
+ * @param len Receives the document length on success.
+ * @return NUL-terminated malloc'd buffer the caller must free, or NULL on
+ *         failure.
+ */
 static char *description(const char *url, size_t *len)
 {
 	void *h = NULL;
@@ -166,6 +211,17 @@ done:
 	return buf;
 }
 
+/**
+ * @brief Applies one discovery notice to the server registry.
+ *
+ * A byebye removes the server only if its location is on the sender's
+ * address. An alive for a known UDN and location only extends the lifetime;
+ * otherwise the description is fetched (blocking, up to about 5 s) and the
+ * server is added or replaced. The caller must serialize registry access;
+ * the daemon holds state.mutex during the call.
+ *
+ * @param n Notice to apply.
+ */
 static void reconcile(notice *n)
 {
 	if (n->remove) {
@@ -196,6 +252,13 @@ static void reconcile(notice *n)
 	free(xml);
 }
 
+/**
+ * @brief Writes a string to stdout as a JSON string literal.
+ *
+ * Escapes '"' and '\\' and writes control characters as \u00XX.
+ *
+ * @param s NUL-terminated string.
+ */
 static void json(const char *s)
 {
 	putchar('"');
@@ -211,6 +274,11 @@ static void json(const char *s)
 	putchar('"');
 }
 
+/**
+ * @brief Prints the registry revision and discovered servers as JSON.
+ *
+ * Used by the one-shot command-line mode; writes one line to stdout.
+ */
 static void servers(void)
 {
 	printf("{\"revision\":%llu,\"servers\":[",
@@ -232,6 +300,18 @@ static void servers(void)
 	puts("]}");
 }
 
+/**
+ * @brief Sends a SOAP action with libupnp's synchronous client.
+ *
+ * Logs the SDK error code to stderr on failure.
+ *
+ * @param client Registered client handle.
+ * @param s Server whose control URL and service type are used.
+ * @param name Action name, used for logging only.
+ * @param request Action document.
+ * @param response Receives the response document; the caller frees it.
+ * @return 1 on success, 0 on failure.
+ */
 static int action(UpnpClient_Handle client,
 		  const sbupnp_server *s,
 		  const char *name,
@@ -245,6 +325,19 @@ static int action(UpnpClient_Handle client,
 	return result == UPNP_E_SUCCESS;
 }
 
+/**
+ * @brief Browses one page of a container and prints it as JSON.
+ *
+ * Used by the one-shot --browse mode. Requests up to SBUPNP_PAGE_MAX direct
+ * children starting at offset and prints id, title, artist, album, whether
+ * the entry is a container and whether it is a compatible MP3.
+ *
+ * @param client Registered client handle.
+ * @param s Server to browse.
+ * @param object ContentDirectory object id of the container.
+ * @param offset Index of the first child to return.
+ * @return 1 when a page was printed, 0 on failure.
+ */
 static int browse(UpnpClient_Handle client,
 		  const sbupnp_server *s,
 		  const char *object,
@@ -319,6 +412,21 @@ done:
 #include "renderer.inc"
 #include "daemon.inc"
 
+/**
+ * @brief Runs sbupnp in one-shot or daemon mode.
+ *
+ * Options: --version, --daemon, --interface NAME, --socket PATH, --browse
+ * UDN, --object ID, --seconds 1-60 and --offset N. Initializes libupnp on
+ * the first eligible LAN interface and starts an SSDP MediaServer search.
+ * With --daemon, daemon_run() serves IPC until stopped. Otherwise discovery
+ * runs for the given number of seconds, after which either the server list
+ * or one browse page is printed to stdout.
+ *
+ * @param argc Number of command-line arguments.
+ * @param argv Command-line argument vector.
+ * @return 0 on success; 1 when no interface is eligible, libupnp fails, the
+ *         daemon fails or the browse fails; 2 on invalid options.
+ */
 int main(int argc, char **argv)
 {
 	const char *iface = NULL, *udn = NULL, *object = "0",

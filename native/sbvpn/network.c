@@ -17,6 +17,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/**
+ * @brief Checks that a string is a usable unicast IPv4 host address.
+ *
+ * @param s Dotted-quad text to check.
+ * @return 1 for a valid address outside 0.0.0.0/8, 127.0.0.0/8 and the
+ *         multicast/reserved range 224.0.0.0 and above, otherwise 0.
+ */
 static int ipv4(const char *s)
 {
 	struct in_addr a;
@@ -25,6 +32,11 @@ static int ipv4(const char *s)
 	       ntohl(a.s_addr) < 0xe0000000u;
 }
 
+/**
+ * @brief Reports whether the kernel supports IPv6 sockets.
+ *
+ * @return 1 when an AF_INET6 datagram socket can be created, otherwise 0.
+ */
 int vpn_ipv6(void)
 {
 	int fd = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -34,6 +46,22 @@ int vpn_ipv6(void)
 	return 1;
 }
 
+/**
+ * @brief Discovers the physical uplink and local networks before routing.
+ *
+ * Picks the lowest-metric IPv4 default route not on the VPN interface from
+ * /proc/net/route as the physical interface and gateway, then records the
+ * subnet of that interface, up to eight distinct local IPv4 subnets with
+ * their interfaces, up to eight local IPv6 prefixes, and a hash of all
+ * local IPv4 addresses used to notice address changes.
+ *
+ * @param n Network state; physical, gateway, subnet, local_subnets,
+ *          local_interfaces, local_ipv6 and address_signature are
+ *          rewritten.
+ * @return 0 on success; -1 when there is no default route, the physical
+ *         interface has no usable IPv4 subnet, getifaddrs() fails or more
+ *         than eight subnets or prefixes are found.
+ */
 int vpn_network_discover(VpnNetwork *n)
 {
 	n->local_count = 0;
@@ -198,6 +226,16 @@ int vpn_network_discover(VpnNetwork *n)
 	return found ? 0 : -1;
 }
 
+/**
+ * @brief Appends a route attribute to a netlink message.
+ *
+ * @param h    Netlink message header; nlmsg_len is extended.
+ * @param cap  Total size of the buffer that holds the message.
+ * @param type Attribute type (RTA_*).
+ * @param data Attribute payload.
+ * @param size Payload length in bytes.
+ * @return 0 on success, -1 when the attribute does not fit in cap.
+ */
 static int
 attr(struct nlmsghdr *h, size_t cap, int type, const void *data, size_t size)
 {
@@ -212,6 +250,22 @@ attr(struct nlmsghdr *h, size_t cap, int type, const void *data, size_t size)
 	return 0;
 }
 
+/**
+ * @brief Adds or deletes one owned IPv4 route via rtnetlink.
+ *
+ * Owned routes live in the main table with protocol 186 and metric 32760.
+ * Additions use NLM_F_EXCL, so an existing identical route fails. A
+ * gateway of 0.0.0.0 makes a link-scope route. Waits up to 1 s for the
+ * kernel acknowledgement.
+ *
+ * @param add         Non-zero to add the route, zero to delete it.
+ * @param destination Destination network address.
+ * @param prefix      Destination prefix length (0-32).
+ * @param gateway     Next hop, or "0.0.0.0" for a directly connected route.
+ * @param iface       Output interface name.
+ * @return 0 on success; for deletion, also 0 when the route or interface
+ *         no longer exists. -1 on any other failure.
+ */
 static int route(int add,
 		 const char *destination,
 		 unsigned prefix,
@@ -287,6 +341,18 @@ static int route(int add,
 	return ok;
 }
 
+/**
+ * @brief Runs iptables or ip6tables and optionally captures its output.
+ *
+ * At most 17 arguments are passed; the command times out after 2 s.
+ *
+ * @param six    Non-zero to run ip6tables instead of iptables.
+ * @param args   NULL-terminated argument list, without the program name.
+ * @param output Buffer for the command's output, or NULL to discard it.
+ * @param cap    Size of output in bytes (0 when output is NULL).
+ * @return 0 when the program was found and exited with status 0, -1
+ *         otherwise.
+ */
 static int fw_output(int six, char *const args[], char *output, size_t cap)
 {
 	const char *path = vpn_program(six ? "ip6tables" : "iptables");
@@ -305,6 +371,14 @@ static int fw_output(int six, char *const args[], char *output, size_t cap)
 	return vpn_exec(executable, v, output, cap, 2000);
 }
 
+/**
+ * @brief Checks that the firewall tool works and its OUTPUT chain can be
+ *        listed completely.
+ *
+ * @param six Non-zero to check ip6tables instead of iptables.
+ * @return 1 when "-S OUTPUT" succeeds and its output fits in 32 KiB,
+ *         otherwise 0.
+ */
 int vpn_firewall_capability(int six)
 {
 	char output[32768];
@@ -315,11 +389,31 @@ int vpn_firewall_capability(int six)
 	       strlen(output) < sizeof output - 1;
 }
 
+/**
+ * @brief Runs iptables or ip6tables and discards its output.
+ *
+ * @param six  Non-zero to run ip6tables instead of iptables.
+ * @param args NULL-terminated argument list, without the program name.
+ * @return 0 when the command succeeded, -1 otherwise.
+ */
 static int fw(int six, char *const args[])
 {
 	return fw_output(six, args, NULL, 0);
 }
 
+/**
+ * @brief Unhooks an owned chain from OUTPUT, then flushes and deletes it.
+ *
+ * Deletes up to four OUTPUT jumps to the chain, then lists all rules and
+ * never flushes a chain while any jump can still reach it. Failures of
+ * the flush and delete steps themselves are ignored, so a chain that does
+ * not exist is not an error.
+ *
+ * @param six   Non-zero for ip6tables, zero for iptables.
+ * @param chain Chain name, such as "SBVPN4A".
+ * @return 0 when no jump to the chain remains, -1 when one still exists or
+ *         the rule listing failed or was truncated.
+ */
 static int remove_chain(int six, const char *chain)
 {
 	for (int i = 0; i < 4; i++)
@@ -337,6 +431,27 @@ static int remove_chain(int six, const char *chain)
 	return 0;
 }
 
+/**
+ * @brief Installs or removes the kill-switch chain for one address family.
+ *
+ * Enabling builds the alternate chain (SBVPNnA or SBVPNnB) next to the
+ * active one, inserts its jump at the top of OUTPUT and only then removes
+ * the previous chain, so there is no unprotected window. The IPv4 chain
+ * allows loopback, the tunnel, the VPN endpoint, local subnets, multicast,
+ * link-local and DHCP, rejects DNS and everything else. The IPv6 chain
+ * allows link-local, all-nodes multicast and local prefixes, optionally
+ * rejects DNS, and rejects everything else. Disabling removes both chains
+ * and verifies that no jump to them remains.
+ *
+ * @param n           Network state; guard4 or guard6 is updated to 1 or 2
+ *                    (active chain A or B) or 0 when disabled.
+ * @param six         Non-zero for IPv6, zero for IPv4.
+ * @param enable      Non-zero to install the guard, zero to remove it.
+ * @param protect_dns Non-zero to also reject IPv6 DNS (IPv6 only; IPv4 DNS
+ *                    is always rejected outside the tunnel).
+ * @return 0 on success, -1 on failure. A partially built new chain is
+ *         removed again on failure.
+ */
 static int guard_one(VpnNetwork *n, int six, int enable, int protect_dns)
 {
 	int old = six ? n->guard6 : n->guard4;
@@ -430,6 +545,16 @@ bad:
 #undef RULE
 }
 
+/**
+ * @brief Writes the owned network state to runtime/network.json.
+ *
+ * The journal records routes, guards, the replaced resolver and the DNS
+ * contents so that a restarted manager can undo exactly what it changed.
+ *
+ * @param n       Network state to persist.
+ * @param runtime Private runtime directory path.
+ * @return 0 on success, -1 when the directory or file cannot be written.
+ */
 int vpn_network_journal(VpnNetwork *n, const char *runtime)
 {
 	int dir = vpn_store_open(runtime);
@@ -469,6 +594,17 @@ int vpn_network_journal(VpnNetwork *n, const char *runtime)
 	return r;
 }
 
+/**
+ * @brief Reconciles a journaled guard flag with the live firewall rules.
+ *
+ * Finds which owned chain (A or B) is hooked first into OUTPUT, removes
+ * the other, and stores the result. Does nothing when the flag is 0.
+ *
+ * @param n   Network state; guard4 or guard6 is set to 1, 2 or 0 (neither
+ *            chain hooked).
+ * @param six Non-zero for IPv6, zero for IPv4.
+ * @return 0 on success, -1 when the OUTPUT chain cannot be listed.
+ */
 static int repair_guard(VpnNetwork *n, int six)
 {
 	int flag = six ? n->guard6 : n->guard4;
@@ -498,6 +634,18 @@ static int repair_guard(VpnNetwork *n, int six)
 	return 0;
 }
 
+/**
+ * @brief Loads the network journal left by a previous manager instance.
+ *
+ * Validates runtime/network.json (schema 1, all strings fitting their
+ * fields), copies it into n and repairs the guard flags against the live
+ * firewall. Callers then run vpn_network_cleanup() to undo the state.
+ *
+ * @param n       Network state to fill; partially written on failure.
+ * @param runtime Private runtime directory path.
+ * @return 0 when the journal was loaded or does not exist, -1 when it is
+ *         unreadable, invalid or a guard cannot be repaired.
+ */
 int vpn_network_recover(VpnNetwork *n, const char *runtime)
 {
 	int dir = vpn_store_open(runtime);
@@ -556,6 +704,15 @@ int vpn_network_recover(VpnNetwork *n, const char *runtime)
 	return repair_guard(n, 0) || repair_guard(n, 1) ? -1 : 0;
 }
 
+/**
+ * @brief Reads a resolver configuration file that root controls.
+ *
+ * The file must be a regular, root-owned file that is not group- or
+ * world-writable and at most 2047 bytes; symlinks are not followed.
+ *
+ * @param path Resolver file path, normally the resolved /etc/resolv.conf.
+ * @return NUL-terminated contents that the caller must free(), or NULL.
+ */
 static char *resolver_read(const char *path)
 {
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -582,6 +739,14 @@ static char *resolver_read(const char *path)
 	return s;
 }
 
+/**
+ * @brief Checks whether the manager can safely replace /etc/resolv.conf.
+ *
+ * Resolves symlinks, then requires a readable, root-controlled target file
+ * in a trusted directory that this process can write to.
+ *
+ * @return 1 when the resolver can be managed, otherwise 0.
+ */
 int vpn_dns_capability(void)
 {
 	char *resolved = realpath("/etc/resolv.conf", NULL);
@@ -608,6 +773,16 @@ int vpn_dns_capability(void)
 	return ok;
 }
 
+/**
+ * @brief Atomically replaces a resolver file with new contents.
+ *
+ * Writes a randomly named sibling temporary file (mode 0644), fsyncs it
+ * and renames it over path; the temporary file is removed on failure.
+ *
+ * @param path Resolver file path (already resolved, no symlinks).
+ * @param text New file contents.
+ * @return 0 on success, -1 on failure.
+ */
 static int resolver_write(const char *path, const char *text)
 {
 	char temp[600];
@@ -638,6 +813,20 @@ static int resolver_write(const char *path, const char *text)
 	return failed ? -1 : 0;
 }
 
+/**
+ * @brief Points the system resolver at the VPN DNS servers.
+ *
+ * Does nothing when DNS management is disabled. Falls back to the
+ * configured DNS server when the tunnel pushed none. On first use saves
+ * the original resolver path and contents, then journals the new state
+ * before writing "nameserver" lines for each server.
+ *
+ * @param n        Network state; dns, resolver, original_dns, owned_dns and
+ *                 dns_active are updated.
+ * @param settings Manager settings (dns flag and fallback dns_server).
+ * @param runtime  Private runtime directory for the journal.
+ * @return 0 on success or when disabled, -1 on failure.
+ */
 int vpn_network_dns(VpnNetwork *n,
 		    const VpnSettings *settings,
 		    const char *runtime)
@@ -685,6 +874,19 @@ int vpn_network_dns(VpnNetwork *n,
 	return 0;
 }
 
+/**
+ * @brief Enables the IPv4 kill switch and the IPv6 leak guard.
+ *
+ * Journals the intent (guard flag -1) before touching any owned chains so
+ * that a crash part-way can be recovered. The IPv4 guard is installed only
+ * when the kill switch is enabled; the IPv6 guard whenever the kernel has
+ * IPv6, rejecting IPv6 DNS when DNS management is enabled.
+ *
+ * @param n        Network state; guard4/guard6 are updated.
+ * @param settings Manager settings (kill and dns flags).
+ * @param runtime  Private runtime directory for the journal.
+ * @return 0 on success, -1 on failure.
+ */
 int vpn_network_guard(VpnNetwork *n,
 		      const VpnSettings *settings,
 		      const char *runtime)
@@ -704,6 +906,13 @@ int vpn_network_guard(VpnNetwork *n,
 	return vpn_network_journal(n, runtime);
 }
 
+/**
+ * @brief Tests whether an IPv4 address lies inside a CIDR subnet.
+ *
+ * @param subnet Subnet in "a.b.c.d/bits" form with bits 1-32.
+ * @param ip     Dotted-quad address to test.
+ * @return 1 when ip is inside subnet, 0 otherwise or on malformed input.
+ */
 static int subnet_contains(const char *subnet, const char *ip)
 {
 	char cidr[32];
@@ -721,6 +930,14 @@ static int subnet_contains(const char *subnet, const char *ip)
 	return (ntohl(address.s_addr) & mask) == ntohl(base.s_addr);
 }
 
+/**
+ * @brief Tests whether an address belongs to any local physical subnet.
+ *
+ * @param n  Network state with discovered local subnets.
+ * @param ip Dotted-quad address to test.
+ * @return 1 when ip is inside a local subnet or the uplink subnet,
+ *         otherwise 0.
+ */
 static int physical_contains(const VpnNetwork *n, const char *ip)
 {
 	for (int i = 0; i < n->local_count; i++)
@@ -729,6 +946,15 @@ static int physical_contains(const VpnNetwork *n, const char *ip)
 	return subnet_contains(n->subnet, ip);
 }
 
+/**
+ * @brief Chooses how the VPN server endpoint itself is reached.
+ *
+ * Defaults to the physical interface and gateway; when the endpoint lies
+ * in a directly attached local subnet, uses that interface without a
+ * gateway (0.0.0.0).
+ *
+ * @param n Network state; endpoint_interface and endpoint_gateway are set.
+ */
 void vpn_network_endpoint(VpnNetwork *n)
 {
 	snprintf(n->endpoint_interface,
@@ -750,6 +976,16 @@ void vpn_network_endpoint(VpnNetwork *n)
 		}
 }
 
+/**
+ * @brief Returns the next hop for the endpoint host route.
+ *
+ * Falls back to a computed value when no endpoint gateway was recorded,
+ * for example with an older journal.
+ *
+ * @param n Network state.
+ * @return endpoint_gateway when set; otherwise "0.0.0.0" for an endpoint on
+ *         a local subnet or the physical gateway. Never NULL.
+ */
 static const char *endpoint_gateway(const VpnNetwork *n)
 {
 	return *n->endpoint_gateway
@@ -758,11 +994,27 @@ static const char *endpoint_gateway(const VpnNetwork *n)
 							    : n->gateway);
 }
 
+/**
+ * @brief Returns the output interface for the endpoint host route.
+ *
+ * @param n Network state.
+ * @return endpoint_interface when set, otherwise the physical interface.
+ */
 static const char *endpoint_interface(const VpnNetwork *n)
 {
 	return *n->endpoint_interface ? n->endpoint_interface : n->physical;
 }
 
+/**
+ * @brief Assigns the pushed address, netmask, peer and MTU to the tunnel.
+ *
+ * Rejects tunnel addresses that overlap the physical LAN, non-contiguous
+ * netmasks and MTUs outside 576-1500, then configures VPN_INTERFACE with
+ * ioctl(), brings it up and reads back the address to confirm it.
+ *
+ * @param n Network state holding the tunnel parameters.
+ * @return 0 on success, -1 on invalid parameters or any ioctl() failure.
+ */
 static int configure_interface(VpnNetwork *n)
 {
 	if (!ipv4(n->tunnel_address) || !ipv4(n->tunnel_gateway) ||
@@ -838,6 +1090,23 @@ static int configure_interface(VpnNetwork *n)
 	return failed ? -1 : 0;
 }
 
+/**
+ * @brief Configures the tunnel and installs all owned routes and DNS.
+ *
+ * Validates that the tunnel address does not overlap the physical LAN and
+ * that each DNS server is a unicast address outside the local subnets and
+ * different from the endpoint, then
+ * journals routes=1 before adding: the endpoint host route via the
+ * physical path, multicast and link-local on the physical interface, the
+ * two def1 halves (0/1 and 128/1) and DNS host routes via the tunnel. DNS
+ * is switched last.
+ *
+ * @param n       Network state; updated with routes, DNS and journal data.
+ * @param s       Manager settings (DNS flag and fallback server).
+ * @param runtime Private runtime directory for the journal.
+ * @return 0 on success, -1 on a routing or interface failure, -2 on a DNS
+ *         configuration failure. Partial changes are left for cleanup.
+ */
 int vpn_network_apply(VpnNetwork *n, const VpnSettings *s, const char *runtime)
 {
 	if (!ipv4(n->endpoint) || !ipv4(n->tunnel_gateway) ||
@@ -893,6 +1162,20 @@ int vpn_network_apply(VpnNetwork *n, const VpnSettings *s, const char *runtime)
 	return 0;
 }
 
+/**
+ * @brief Removes every owned route, restores DNS and optionally the guards.
+ *
+ * Each step runs even if an earlier one failed. The resolver is restored
+ * only while it still contains exactly what the manager wrote, so later
+ * external changes are never overwritten. The state is cleared and
+ * journaled only when everything succeeded; the journal is written in
+ * either case.
+ *
+ * @param n       Network state describing what to undo; updated.
+ * @param guards  Non-zero to also remove the firewall guard chains.
+ * @param runtime Private runtime directory for the journal.
+ * @return 0 when everything was undone, -1 otherwise.
+ */
 int vpn_network_cleanup(VpnNetwork *n, int guards, const char *runtime)
 {
 	int result = 0;
@@ -951,7 +1234,17 @@ int vpn_network_cleanup(VpnNetwork *n, int guards, const char *runtime)
 	return result;
 }
 
-/* Track DHCP resolver replacement without restoring a stale pre-VPN snapshot.
+/**
+ * @brief Re-applies VPN DNS after another program replaced the resolver.
+ *
+ * Tracks DHCP resolver replacement without restoring a stale pre-VPN
+ * snapshot: the new foreign contents become the saved original that
+ * cleanup will restore, and the VPN servers are written again.
+ *
+ * @param n       Network state; original_dns may be updated.
+ * @param runtime Private runtime directory for the journal.
+ * @return 0 when DNS is inactive, unchanged or successfully re-applied, -1
+ *         on failure.
  */
 int vpn_network_refresh_dns(VpnNetwork *n, const char *runtime)
 {
@@ -971,8 +1264,21 @@ int vpn_network_refresh_dns(VpnNetwork *n, const char *runtime)
 	return resolver_write(n->resolver, n->owned_dns);
 }
 
-/* Decline pre-existing public routes which would bypass def1, without deleting
- * them. */
+/**
+ * @brief Identifies which expected owned route a kernel route matches.
+ *
+ * Used to decline pre-existing public routes which would bypass def1,
+ * without deleting them: an owned-looking route that matches none of the
+ * expected ones is a conflict.
+ *
+ * @param n           Network state describing the expected routes.
+ * @param destination Route destination address.
+ * @param prefix      Route prefix length.
+ * @param index       Output interface index.
+ * @param gateway     Route gateway, 0 when directly connected.
+ * @return 1 endpoint route, 2 multicast, 4 link-local, 8 and 16 the def1
+ *         halves, 32 << i the route for DNS server i, or 0 for no match.
+ */
 static unsigned owned_route_bit(const VpnNetwork *n,
 				struct in_addr destination,
 				unsigned prefix,
@@ -1017,6 +1323,12 @@ static unsigned owned_route_bit(const VpnNetwork *n,
 	return 0;
 }
 
+/**
+ * @brief Checks that the tunnel interface is up with the expected address.
+ *
+ * @param n Network state holding the expected tunnel address.
+ * @return 1 when VPN_INTERFACE is up and has tunnel_address, otherwise 0.
+ */
 static int tunnel_present(const VpnNetwork *n)
 {
 	int fd = vpn_socket(AF_INET, SOCK_DGRAM, 0, 0);
@@ -1039,6 +1351,19 @@ static int tunnel_present(const VpnNetwork *n)
 	return ok;
 }
 
+/**
+ * @brief Scans the main IPv4 routing table for routes that bypass the VPN.
+ *
+ * Dumps routes via rtnetlink (up to 1.5 s). Owned routes (protocol 186,
+ * metric 32760) must all be expected ones, and when routes are applied
+ * every expected route must be present and the tunnel must be up. Any
+ * other non-default route not on the tunnel must be loopback, link-local,
+ * multicast or inside a local subnet; anything else could leak traffic.
+ *
+ * @param n Network state describing the expected routes.
+ * @return 0 when the table is safe, -1 on a conflict, a missing owned
+ *         route, a timeout or a netlink error.
+ */
 int vpn_network_conflicts(const VpnNetwork *n)
 {
 	int fd = vpn_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0);
@@ -1165,7 +1490,17 @@ done:
 	return result;
 }
 
-/* A def1 tunnel is only sufficient with the conventional IPv4 policy rules. */
+/**
+ * @brief Checks that the IPv4 policy rules are the kernel defaults.
+ *
+ * A def1 tunnel is only sufficient with the conventional IPv4 policy
+ * rules: local table at priority 0, main at 32766 and default at 32767,
+ * with no selectors. Any other rule could route traffic around the
+ * tunnel. Kernels without policy routing (EOPNOTSUPP) also pass.
+ *
+ * @return 0 when only the standard rules exist, -1 on any other rule, a
+ *         timeout or a netlink error.
+ */
 int vpn_network_policy_standard(void)
 {
 	struct rule_header {

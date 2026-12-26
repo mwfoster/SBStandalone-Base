@@ -1,3 +1,6 @@
+/* Paginated track/album loader that stages library rows into a queue edit
+ * for the playback controller to commit or abort. */
+
 #ifndef SB_MUSIC_LOAD_H
 #define SB_MUSIC_LOAD_H
 #include "music_queue.h"

@@ -11,8 +11,13 @@
 #include <string.h>
 
 /**
- * @brief Run the program entry point.
- * @return Process exit status.
+ * @brief Verifies discovery replies, SlimProto framing and catalog checks.
+ *
+ * Checks the TLV discovery reply for NAME and JSON requests, the VERS reply
+ * carrying 7.999.999, parsing of a HELO client frame header and length, and
+ * acceptance of a minimal applet catalog.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
  */
 int main(void)
 {

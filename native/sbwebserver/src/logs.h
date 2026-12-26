@@ -1,3 +1,4 @@
+/* Read-only system, kernel and crash log API for the management UI. */
 #ifndef SBWEBSERVER_LOGS_H
 #define SBWEBSERVER_LOGS_H
 

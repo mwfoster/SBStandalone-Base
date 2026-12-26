@@ -1,3 +1,4 @@
+/* Host tests for http_trace.h; syslog is redirected into a local buffer. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdarg.h>
@@ -7,6 +8,15 @@
 #include <syslog.h>
 static char records[16384];
 
+/**
+ * @brief Appends a formatted syslog record to the records buffer.
+ *
+ * Replaces syslog() for http_trace.h via a macro. Output is truncated
+ * silently when records is full.
+ *
+ * @param priority Syslog priority; ignored.
+ * @param format printf-style format string followed by its arguments.
+ */
 static void capture_syslog(int priority, const char *format, ...)
 {
 	(void)priority;
@@ -20,6 +30,16 @@ static void capture_syslog(int priority, const char *format, ...)
 #define syslog capture_syslog
 #include "../../native/common/http_trace.h"
 
+/**
+ * @brief Verifies HTTP trace IDs, redaction and parent-ID extraction.
+ *
+ * Checks that two traces get distinct IDs, that URL credentials, query
+ * tokens, redirect Location queries and token-like path segments are
+ * redacted, that status, byte count and a sanitised end reason are logged,
+ * and that x-sb-trace-id is extracted from request headers.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	sb_http_trace trace, second;

@@ -1,3 +1,5 @@
+/* Host-only fake processes (UI, decoder, listeners, daemons) for restart
+ * coordinator tests; never installed on a device. */
 #define _GNU_SOURCE
 #include <sys/sem.h>
 #include <fcntl.h>
@@ -11,6 +13,23 @@
 #include <netinet/in.h>
 #include "../../native/common/process_identity.h"
 
+/**
+ * @brief Emulates the Jive UI's semaphore registrations and health file.
+ *
+ * Claims two free slot pairs in the given semaphore set and keeps their
+ * counters refreshed, and writes jive.health records answering the 64-hex
+ * nonce in <run>/restart.challenge every 20 ms. The mode changes behaviour:
+ * "with-decoder" also starts a decoder child via SB_TEST_ALSA, "ignore"
+ * ignores SIGTERM, "init-exit" exits with 23 after 200 ms, "frozen" stops
+ * refreshing, "no-health", "old" and "decoder" never write health, and
+ * "wrong-challenge" answers with a corrupted nonce. Prints "ready" once set
+ * up.
+ *
+ * @param argc Argument count; must be 5.
+ * @param argv argv[2] semaphore set ID, argv[3] run directory, argv[4] mode.
+ * @return 2 on any setup or write failure; 23 in "init-exit" mode; otherwise
+ *         never returns.
+ */
 static int fake_ui(int argc, char **argv)
 {
 	if (argc != 5)
@@ -118,6 +137,21 @@ static int fake_ui(int argc, char **argv)
 	}
 }
 
+/**
+ * @brief Dispatches to one fake process role chosen by argv[1].
+ *
+ * "listen PORTS UDP" binds loopback TCP listeners on the comma-separated
+ * ports (and a UDP port if nonzero). "session A B PORTS1 PORTS2" starts two
+ * listener children. "ui" runs fake_ui(). "daemon" just waits. "feeder" or
+ * "reader" opens a FIFO for writing or reading. "jive SEM VALUE [N]" sets N
+ * (default 2) semaphore slot pairs to 0 and VALUE. All roles except "ui"
+ * print "ready" and then sleep until killed.
+ *
+ * @param argc Argument count; depends on the role.
+ * @param argv Role name followed by its arguments.
+ * @return 2 on bad usage or setup failure; fake_ui() status for "ui";
+ *         otherwise never returns.
+ */
 int main(int argc, char **argv)
 {
 	if (argc == 4 && !strcmp(argv[1], "listen")) {

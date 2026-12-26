@@ -1,3 +1,6 @@
+/* Wire format and socket helpers for the sbupnp control socket: fixed
+ * 4096-byte "SBUPNP1" requests and "SBUPNR1" reply headers over a private
+ * AF_UNIX SOCK_SEQPACKET socket restricted to same-user peers. */
 #ifndef SB_UPNP_IPC_H
 #define SB_UPNP_IPC_H
 #include <stddef.h>

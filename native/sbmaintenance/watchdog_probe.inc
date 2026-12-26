@@ -13,6 +13,13 @@ typedef struct {
  * Registration evidence is distinct from the challenge-bound UI witness. */
 #define FAB4_JIVE_KEEPALIVES 2
 
+/**
+ * @brief Returns the path of the stock watchdog feeder executable.
+ *
+ * Test builds honour SB_TEST_WATCHDOG.
+ *
+ * @return Pointer to a static or environment string; never NULL.
+ */
 static const char *watchdog_executable(void)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -23,6 +30,13 @@ static const char *watchdog_executable(void)
 	return "/usr/sbin/watchdog";
 }
 
+/**
+ * @brief Returns the watchdog device node path.
+ *
+ * Test builds honour SB_TEST_WATCHDOG_NODE.
+ *
+ * @return Pointer to a static or environment string; never NULL.
+ */
 static const char *watchdog_node(void)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -33,6 +47,13 @@ static const char *watchdog_node(void)
 	return "/dev/watchdog";
 }
 
+/**
+ * @brief Returns the watchdog daemon configuration file path.
+ *
+ * Test builds honour SB_TEST_WATCHDOG_CONFIG.
+ *
+ * @return Pointer to a static or environment string; never NULL.
+ */
 static const char *watchdog_config(void)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -43,12 +64,28 @@ static const char *watchdog_config(void)
 	return "/etc/watchdog.conf";
 }
 
+/**
+ * @brief Prints a restart preflight refusal reason to stderr.
+ *
+ * @param message Reason text.
+ * @return Always 0, so callers can return its result as failure.
+ */
 static int restart_error(const char *message)
 {
 	fprintf(stderr, "restart preflight refused: %s\n", message);
 	return 0;
 }
 
+/**
+ * @brief Checks that the watchdog configuration matches the expected stock
+ * file.
+ *
+ * The file must be a trusted regular file in which every non-comment line is
+ * "key = value" and each of the eleven expected keys appears exactly once
+ * with the expected value. Unknown or duplicate keys fail.
+ *
+ * @return 1 when the configuration matches exactly, else 0.
+ */
 static int verify_watchdog_config(void)
 {
 	static const char *keys[] = {"pidfile",
@@ -112,6 +149,17 @@ static int verify_watchdog_config(void)
 	return found == ((1u << (sizeof keys / sizeof keys[0])) - 1);
 }
 
+/**
+ * @brief Identifies the single process holding the watchdog device open.
+ *
+ * Scans /proc: requires exactly one feeder executable and exactly one
+ * descriptor (opened for writing) on the watchdog node, held by that feeder.
+ * Also records jive_alsa children of out->watched in out->children.
+ *
+ * @param out Profile whose watched member must already be filled; receives
+ *            feeder, fd, children and child_count.
+ * @return 1 on success, 0 after printing a refusal reason.
+ */
 static int watchdog_owner(restart_profile *out)
 {
 	struct stat node;
@@ -227,6 +275,17 @@ static int watchdog_owner(restart_profile *out)
 	return 1;
 }
 
+/**
+ * @brief Gathers and validates everything a supervised Jive restart needs.
+ *
+ * Checks the device profile and watchdog config, the trusted PID file naming
+ * the live Jive, the watchdog owner, and the 20-slot firmware semaphore set in
+ * which Jive must hold exactly FAB4_JIVE_KEEPALIVES live registrations.
+ * Read-only.
+ *
+ * @param out Receives the collected profile; zeroed first.
+ * @return 1 when the restart may proceed, 0 after printing a refusal reason.
+ */
 static int restart_preflight(restart_profile *out)
 {
 	memset(out, 0, sizeof *out);
@@ -287,6 +346,11 @@ static int restart_preflight(restart_profile *out)
 	return 1;
 }
 
+/**
+ * @brief Implements "restart-preflight": prints the preflight result as JSON.
+ *
+ * @return 0 when the preflight passes, 2 otherwise.
+ */
 static int show_restart_preflight(void)
 {
 	restart_profile p;

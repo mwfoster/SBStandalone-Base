@@ -1,3 +1,5 @@
+/* Helpers for locating system tools and running them with a bounded timeout
+ * and captured output, for the sbvpn manager. */
 #include "vpn.h"
 #include "../common/process_spawn.h"
 #include <fcntl.h>
@@ -9,6 +11,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/**
+ * @brief Finds an executable in the fixed system directories.
+ *
+ * Searches /usr/sbin, /sbin, /usr/bin and /bin in that order; PATH is not
+ * consulted.
+ *
+ * @param name Program file name without a directory.
+ * @return Pointer to a static buffer holding the full path, overwritten by
+ *         the next call (not thread-safe), or NULL if not found.
+ */
 const char *vpn_program(const char *name)
 {
 	static char path[512];
@@ -21,7 +33,24 @@ const char *vpn_program(const char *name)
 	return NULL;
 }
 
-/* Only callers constructing fixed argument vectors may use this function. */
+/**
+ * @brief Runs a program without a shell and captures its combined output.
+ *
+ * Only callers constructing fixed argument vectors may use this function.
+ * The child gets stdout and stderr on a pipe, stdin from /dev/null, and all
+ * other descriptors closed. Blocks until the child exits or timeout expires,
+ * in which case the child is killed with SIGKILL and reaped. Fails up front
+ * when the descriptor hard limit is unlimited or unreadable.
+ *
+ * @param path    Absolute path of the program; NULL fails.
+ * @param argv    NULL-terminated argument vector passed to execv().
+ * @param out     Receives up to cap - 1 bytes of output, NUL-terminated
+ *                when cap > 0; excess output is discarded; may be NULL.
+ * @param cap     Size of out in bytes.
+ * @param timeout Maximum run time in milliseconds.
+ * @return 0 if the child exited normally with status 0 before the timeout,
+ *         -1 otherwise (setup failure, timeout, signal or nonzero exit).
+ */
 int vpn_exec(const char *path,
 	     char *const argv[],
 	     char *out,

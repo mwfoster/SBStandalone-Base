@@ -12,8 +12,14 @@
 #include <string.h>
 
 /**
- * @brief Run the program entry point.
- * @return Process exit status.
+ * @brief Verifies framebuffer layout validation and change detection.
+ *
+ * Checks that the Radio RGB565 and Touch 32-bit layouts are accepted and
+ * that a wrong depth, stride, channel offset, pan offset or short memory
+ * length is rejected. Then checks that remote_fb_accept_pixels() bumps the
+ * sequence only when the pixels or the device name change.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
  */
 int main(void)
 {

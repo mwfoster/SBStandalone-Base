@@ -17,8 +17,16 @@ typedef struct {
 	unsigned long long started;
 } sb_http_trace;
 
-/* Per-header and per-hop events are opt-in (SB_HTTP_TRACE=1): service logs
- * live in RAM-backed /tmp (SB-003). Request and completion lines remain. */
+/**
+ * @brief Reports whether verbose HTTP tracing is enabled.
+ *
+ * Per-header and per-hop events are opt-in (SB_HTTP_TRACE set to a value
+ * not starting with "0") because service logs live in RAM-backed /tmp
+ * (SB-003). Request and completion lines are always logged. The environment
+ * is read once and cached for the life of the process.
+ *
+ * @return 1 when SB_HTTP_TRACE enables verbose tracing, 0 otherwise.
+ */
 static inline int sb_trace_verbose(void)
 {
 	static int cached = -1;
@@ -29,6 +37,11 @@ static inline int sb_trace_verbose(void)
 	return cached;
 }
 
+/**
+ * @brief Returns the CLOCK_MONOTONIC time in milliseconds.
+ *
+ * @return Monotonic milliseconds since an unspecified start point.
+ */
 static inline unsigned long long sb_trace_ms(void)
 {
 	struct timespec ts;
@@ -37,6 +50,21 @@ static inline unsigned long long sb_trace_ms(void)
 	       (unsigned)ts.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Copies text into a log-safe, optionally URL-redacted form.
+ *
+ * NULL or empty text becomes "-". Control characters, DEL, double quotes
+ * and backslashes become "_" so the value can sit inside a quoted log
+ * field. When url is set, userinfo is replaced by "[redacted]@", path
+ * segments longer than 24 bytes (typically signed CDN tokens, SB-047) by
+ * "/[redacted]", and any query or fragment by "?[redacted]", after which
+ * copying stops.
+ *
+ * @param out Receives the NUL-terminated result; truncated to fit.
+ * @param cap Size of out in bytes; must be at least 1.
+ * @param text Text to clean; may be NULL.
+ * @param url Non-zero to apply URL redaction.
+ */
 static inline void
 sb_trace_clean(char *out, size_t cap, const char *text, int url)
 {
@@ -81,6 +109,14 @@ sb_trace_clean(char *out, size_t cap, const char *text, int url)
 	out[n] = 0;
 }
 
+/**
+ * @brief Writes one "HTTPTRACE" line to syslog and to stderr.
+ *
+ * The formatted message is truncated to 1535 bytes.
+ *
+ * @param format printf-style format string.
+ * @param ... Arguments for format.
+ */
 static inline void sb_trace_log(const char *format, ...)
 {
 	char line[1536];
@@ -92,6 +128,19 @@ static inline void sb_trace_log(const char *format, ...)
 	fprintf(stderr, "HTTPTRACE %s\n", line);
 }
 
+/**
+ * @brief Starts a request trace and logs its "event=request" line.
+ *
+ * Assigns t a process-unique id "<pid>-<source>-<seq>" (the sequence is
+ * protected by a mutex, so this is thread safe) and records the start time.
+ * The URL is logged redacted.
+ *
+ * @param t Trace record to initialise.
+ * @param source Short name of the component issuing the request.
+ * @param method HTTP method, logged verbatim.
+ * @param url Request URL; may be NULL.
+ * @param parent Trace id of the request that caused this one, or NULL.
+ */
 static inline void sb_trace_begin(sb_http_trace *t,
 				  const char *source,
 				  const char *method,
@@ -122,6 +171,19 @@ static inline void sb_trace_begin(sb_http_trace *t,
 		safe);
 }
 
+/**
+ * @brief Logs selected response headers when verbose tracing is enabled.
+ *
+ * Does nothing unless sb_trace_verbose() is true. A non-zero status logs an
+ * "event=response" line with the elapsed time. Content-Type,
+ * Content-Length and Location headers are then logged as "type", "length"
+ * and "location" (the latter URL-redacted); other headers are ignored.
+ *
+ * @param t Trace started by sb_trace_begin().
+ * @param status HTTP status to log, or 0 to log only the header.
+ * @param data One raw header line ("Name: value"), not NUL-terminated.
+ * @param length Length of data in bytes.
+ */
 static inline void
 sb_trace_header(sb_http_trace *t, int status, const char *data, size_t length)
 {
@@ -160,6 +222,14 @@ sb_trace_header(sb_http_trace *t, int status, const char *data, size_t length)
 	}
 }
 
+/**
+ * @brief Logs the "event=complete" line for a traced request.
+ *
+ * @param t Trace started by sb_trace_begin().
+ * @param status Final HTTP status, or 0 when no response was received.
+ * @param bytes Number of body bytes transferred.
+ * @param err Error text (URL-redacted before logging), or NULL for "-".
+ */
 static inline void sb_trace_end(sb_http_trace *t,
 				int status,
 				unsigned long long bytes,
@@ -176,6 +246,17 @@ static inline void sb_trace_end(sb_http_trace *t,
 		     safe);
 }
 
+/**
+ * @brief Extracts the X-SB-Trace-Id header value from raw request headers.
+ *
+ * Only alphanumerics, "-" and "_" are copied; copying stops at the first
+ * other character.
+ *
+ * @param request Raw request header text with "\n"-separated lines; may be
+ *                NULL.
+ * @param out Receives the NUL-terminated trace id, or "" when absent.
+ * @param size Size of out in bytes; must be at least 1.
+ */
 static inline void sb_trace_parent(const char *request, char *out, size_t size)
 {
 	out[0] = 0;

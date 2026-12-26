@@ -1,3 +1,6 @@
+/* Host unit test for the sbupnp core: URL policy, URL resolution, bounded XML
+ * parsing, description and DIDL-Lite decoding, search criteria and registry
+ * generations. */
 #include "core.h"
 #include <assert.h>
 #include <stdio.h>
@@ -5,6 +8,13 @@
 #include <string.h>
 static const char *origin = "http://192.168.1.20:8200/description.xml";
 
+/**
+ * @brief Runs the core assertions and prints a summary line on success.
+ *
+ * Any failing check aborts through assert().
+ *
+ * @return 0 when all checks pass.
+ */
 int main(void)
 {
 	assert(sbupnp_url(origin, NULL));

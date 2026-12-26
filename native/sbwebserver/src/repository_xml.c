@@ -8,12 +8,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @brief Stores an error message and returns the failure code.
+ *
+ * @param e Buffer that receives the message.
+ * @param n Size of e in bytes.
+ * @param s Message to copy; truncated to fit.
+ * @return Always -1.
+ */
 static int fail(char *e, size_t n, const char *s)
 {
 	snprintf(e, n, "%s", s);
 	return -1;
 }
 
+/**
+ * @brief Checks that a repository or package URL is a safe public HTTP(S) URL.
+ *
+ * Requires http:// or https://, at most 512 bytes, no spaces, control or
+ * non-ASCII characters, backslashes or fragments, no user info or IPv6
+ * literals, and port 80 or 443 if one is given. A literal IPv4 host must be
+ * public; a DNS name must contain a dot, must not be all digits and must not
+ * contain ".local", ".localhost" or ".internal". No DNS lookup is done.
+ *
+ * @param u URL to check; may be NULL.
+ * @param e Buffer that receives the failure reason.
+ * @param n Size of e in bytes.
+ * @return 0 when the URL is acceptable, -1 with e set otherwise.
+ */
 int repo_xml_url(const char *u, char *e, size_t n)
 {
 	if (!u || strlen(u) > 512)
@@ -69,6 +91,23 @@ int repo_xml_url(const char *u, char *e, size_t n)
 	return 0;
 }
 
+/**
+ * @brief Resolves a possibly relative URL against a base URL and checks the
+ * result.
+ *
+ * Absolute http(s) references are used as they are. Otherwise handles
+ * scheme-relative, absolute-path, query-only and relative-path references like
+ * a browser, removes "." and ".." segments (never above the root) and keeps the
+ * query. The result must pass repo_xml_url().
+ *
+ * @param base Base URL, such as the repository XML location; may be NULL for
+ *             absolute references.
+ * @param ref Reference to resolve; must not be empty.
+ * @param out Buffer that receives the resolved URL.
+ * @param cap Size of out in bytes.
+ * @return 0 on success, -1 when the reference cannot be resolved, is unsafe or
+ *         does not fit.
+ */
 int repo_xml_resolve(const char *base, const char *ref, char *out, size_t cap)
 {
 	char e[100], joined[1600], result[1600];
@@ -176,6 +215,17 @@ int repo_xml_resolve(const char *base, const char *ref, char *out, size_t cap)
 	return 0;
 }
 
+/**
+ * @brief Checks that a byte range is valid UTF-8 made of allowed XML
+ * characters.
+ *
+ * Rejects overlong forms, surrogates, code points above U+10FFFF, U+FFFE,
+ * U+FFFF and C0 controls other than tab, LF and CR. NUL bytes are rejected.
+ *
+ * @param p Bytes to check.
+ * @param n Number of bytes.
+ * @return 1 when valid, otherwise 0.
+ */
 static int utf8(const unsigned char *p, size_t n)
 {
 	for (size_t i = 0; i < n;) {
@@ -214,12 +264,31 @@ static int utf8(const unsigned char *p, size_t n)
 	return 1;
 }
 
+/**
+ * @brief Returns the local part of a possibly namespace-prefixed XML name.
+ *
+ * @param s Element or attribute name, such as "x:include".
+ * @return Pointer into s after the last ':', or s when there is none.
+ */
 static const char *local(const char *s)
 {
 	const char *p = strrchr(s, ':');
 	return p ? p + 1 : s;
 }
 
+/**
+ * @brief Maps an applet attribute or child element name to its RepoApplet
+ * field.
+ *
+ * Recognized names are name, title, version, target, minTarget, maxTarget, url,
+ * sha, desc, changes, creator and email.
+ *
+ * @param a Entry whose field is returned.
+ * @param s Attribute or element local name.
+ * @param cap Receives the size of the returned field.
+ * @return Pointer to the field buffer, or NULL for an unknown name (cap is then
+ *         unchanged).
+ */
 static char *field(RepoApplet *a, const char *s, size_t *cap)
 {
 #define F(k, f)                                                                \
@@ -228,17 +297,21 @@ static char *field(RepoApplet *a, const char *s, size_t *cap)
 		return a->f;                                                   \
 	}
 	F("name", name)
-	F("title", title) F("version", version) F("target", target)
-		F("minTarget", min_target_version)
-			F("maxTarget", max_target_version) F("url", url)
-				F("sha", sha) F("desc", desc)
-					F("changes", changes)
-						F("creator", creator)
-							F("email", email)
+	F("title", title)
+	F("version", version) F("target", target) F("minTarget",
+						    min_target_version)
+		F("maxTarget", max_target_version) F("url", url) F("sha", sha)
+			F("desc", desc) F("changes", changes)
+				F("creator", creator) F("email", email)
 #undef F
-								return NULL;
+					return NULL;
 }
 
+/**
+ * @brief Removes leading and trailing whitespace from a string in place.
+ *
+ * @param s NUL-terminated string to modify.
+ */
 static void trim(char *s)
 {
 	size_t n = strlen(s);
@@ -251,6 +324,13 @@ static void trim(char *s)
 		memmove(s, s + first, n - first + 1);
 }
 
+/**
+ * @brief Checks a minimum or maximum target version bound.
+ *
+ * @param s Version bound text.
+ * @return 1 when s is empty or made only of letters, digits and ".", "_", "+",
+ *         "-" or "*"; otherwise 0.
+ */
 static int valid_bound(const char *s)
 {
 	if (!*s)
@@ -261,6 +341,34 @@ static int valid_bound(const char *s)
 	return 1;
 }
 
+/**
+ * @brief Parses an extensions XML repository document into catalog entries.
+ *
+ * Uses the yxml streaming parser with a fixed stack, so no external entity or
+ * network access is possible; DOCTYPE and ENTITY declarations and XInclude are
+ * rejected outright. The document must be valid UTF-8 of at most REPO_XML_LIMIT
+ * bytes with an <extensions> root; nesting, names, attributes and text are
+ * bounded. Each extensions/applets/applet element (at most REPO_XML_ITEMS) is
+ * read from attributes and child elements, preferring English text when a lang
+ * attribute is present. Its URL is resolved against base, its target must be a
+ * known device combination and its metadata must pass external validation;
+ * entries that fail are counted as skipped and the first reason is kept as the
+ * diagnostic.
+ *
+ * @param xml Document bytes; need not be NUL-terminated.
+ * @param length Number of bytes in xml.
+ * @param base URL used to resolve relative package URLs; may be NULL or "" when
+ *             all URLs are absolute.
+ * @param out Array of at least REPO_XML_ITEMS entries that receives the
+ *            accepted applets.
+ * @param count Receives the number of accepted entries.
+ * @param stats Receives discovered and skipped counts and a diagnostic; zeroed
+ *              first.
+ * @param error Buffer that receives the failure reason.
+ * @param n Size of error in bytes.
+ * @return 0 when the document was parsed (even with skipped entries), -1 with
+ *         error set when the document as a whole is rejected.
+ */
 int repo_xml_parse(const char *xml,
 		   size_t length,
 		   const char *base,

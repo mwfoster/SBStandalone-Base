@@ -1,3 +1,7 @@
+/* Background music scanner: walks a validated storage root on its own thread,
+ * probes audio files through the isolated metadata helper process, and feeds
+ * batched results to the music library broker with pacing and cancellation.
+ */
 #define _GNU_SOURCE
 #include "music_scanner.h"
 #include "music_metadata.h"
@@ -43,6 +47,11 @@ struct sb_music_scanner {
 	unsigned record_count;
 };
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point (CLOCK_MONOTONIC).
+ */
 static uint64_t now_ms(void)
 {
 	struct timespec t;
@@ -50,6 +59,14 @@ static uint64_t now_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Writes one wakeup byte to a nonblocking pipe.
+ *
+ * Retries on EINTR; a full pipe is ignored because a wakeup is already
+ * pending.
+ *
+ * @param fd Write end of the pipe.
+ */
 static void notify_fd(int fd)
 {
 	char c = 1;
@@ -59,6 +76,12 @@ static void notify_fd(int fd)
 	} while (n < 0 && errno == EINTR);
 }
 
+/**
+ * @brief Creates a nonblocking, close-on-exec pipe.
+ *
+ * @param fds Receives the read (0) and write (1) descriptors.
+ * @return 1 on success, 0 on failure (no descriptors are left open).
+ */
 static int make_pipe(int fds[2])
 {
 	if (pipe(fds))
@@ -73,6 +96,13 @@ static int make_pipe(int fds[2])
 	return 1;
 }
 
+/**
+ * @brief Tests under the lock whether the current scan must stop.
+ *
+ * @param s Scanner to check.
+ * @return Nonzero when cancel or stop was requested, the media was revoked,
+ *         or the latest media snapshot no longer matches the scan root.
+ */
 static int cancelled(sb_music_scanner *s)
 {
 	pthread_mutex_lock(&s->lock);
@@ -83,6 +113,15 @@ static int cancelled(sb_music_scanner *s)
 	return cancel;
 }
 
+/**
+ * @brief Tests whether the scan may continue on an unchanged root.
+ *
+ * Runs sb_storage_root_check() on the scanner's root; on failure sets
+ * root_lost so the scan ends as SB_SCAN_MEDIA_REMOVED.
+ *
+ * @param s Scanner to check.
+ * @return 1 when not cancelled and the root is still valid, 0 otherwise.
+ */
 static int root_current(sb_music_scanner *s)
 {
 	if (cancelled(s))
@@ -97,6 +136,15 @@ static int root_current(sb_music_scanner *s)
 	return okay;
 }
 
+/**
+ * @brief Copies the working status to the published status and notifies.
+ *
+ * Updates elapsed_ms every call but publishes at most every 250 ms unless
+ * forced; each publish writes a byte to the notification pipe.
+ *
+ * @param s Scanner whose status is published.
+ * @param force Nonzero to publish regardless of the rate limit.
+ */
 static void publish(sb_music_scanner *s, int force)
 {
 	uint64_t now = now_ms();
@@ -110,6 +158,18 @@ static void publish(sb_music_scanner *s, int force)
 	notify_fd(s->notify[1]);
 }
 
+/**
+ * @brief Records a fatal (non-recoverable) scan error.
+ *
+ * Increments the error and fatal error counters and keeps the first
+ * SB_SCAN_ERRORS details. A scan with any fatal error does not finish
+ * reconciliation, and 64 fatal errors stop the traversal.
+ *
+ * @param s Scanner whose working status is updated.
+ * @param path Root-relative path involved, or "" for none.
+ * @param code errno, SB_META_*, SB_ML_* or SB_STORAGE_* code to report.
+ * @param message Description, truncated to 127 characters.
+ */
 static void
 error(sb_music_scanner *s, const char *path, int code, const char *message)
 {
@@ -123,6 +183,20 @@ error(sb_music_scanner *s, const char *path, int code, const char *message)
 	}
 }
 
+/**
+ * @brief Records a recoverable per-file metadata rejection.
+ *
+ * Counts the file as unsupported, limited or corrupt according to the parser
+ * status and keeps the first SB_SCAN_ERRORS details, including the evidence
+ * used to skip reparsing an unchanged file later.
+ *
+ * @param s Scanner whose working status is updated.
+ * @param path Root-relative path of the file.
+ * @param fp File fingerprint.
+ * @param st stat of the file (size and mtime are recorded).
+ * @param id Library track ID previously stored for the path, or 0.
+ * @param result Parser result whose status and error are recorded.
+ */
 static void file_error(sb_music_scanner *s,
 		       const char *path,
 		       const char *fp,
@@ -152,6 +226,18 @@ static void file_error(sb_music_scanner *s,
 	}
 }
 
+/**
+ * @brief Sends one request to the library broker under the scan epoch.
+ *
+ * Stamps the request with the current scan token and records the library
+ * revision on success. When the exchange fails without a result status, the
+ * result is marked with that status and "Library broker unavailable".
+ *
+ * @param s Scanner holding the library and scan epoch.
+ * @param request Request to send; scan_token is overwritten.
+ * @param result Cleared, then receives the broker's result.
+ * @return Status returned by sb_music_library_exchange().
+ */
 static sb_ml_status
 db(sb_music_scanner *s, sb_ml_request *request, sb_ml_result *result)
 {
@@ -170,6 +256,12 @@ db(sb_music_scanner *s, sb_ml_request *request, sb_ml_result *result)
 	return status;
 }
 
+/**
+ * @brief Stamps a track with the scan root's source, generation and epoch.
+ *
+ * @param s Scanner providing the media and epoch.
+ * @param t Track to update.
+ */
 static void identity(sb_music_scanner *s, sb_ml_track *t)
 {
 	t->identity.source = s->options.root.media.source;
@@ -177,6 +269,14 @@ static void identity(sb_music_scanner *s, sb_ml_track *t)
 	t->scan_epoch = s->working.epoch;
 }
 
+/**
+ * @brief Folds bytes into a 64-bit FNV-1a hash.
+ *
+ * @param h Running hash value.
+ * @param p Bytes to hash.
+ * @param n Number of bytes.
+ * @return Updated hash.
+ */
 static uint64_t hash_bytes(uint64_t h, const void *p, size_t n)
 {
 	const unsigned char *b = p;
@@ -187,6 +287,19 @@ static uint64_t hash_bytes(uint64_t h, const void *p, size_t n)
 	return h;
 }
 
+/**
+ * @brief Builds the change-detection fingerprint for a file.
+ *
+ * Combines device, inode, size and mtime (with nanoseconds) with an FNV-1a
+ * hash of the first and last 256 bytes and the folder artwork reference, as
+ * "v1:dev:ino:size:mtime:nsec:hash".
+ *
+ * @param fd Open file; read with pread(), offset unchanged.
+ * @param st stat of the file taken before reading.
+ * @param cover Folder artwork reference, or "" for none.
+ * @param out Receives the fingerprint (128 bytes).
+ * @return 1 on success, 0 when the head or tail could not be read fully.
+ */
 static int
 fingerprint(int fd, const struct stat *st, const char *cover, char out[128])
 {
@@ -216,6 +329,21 @@ fingerprint(int fd, const struct stat *st, const char *cover, char out[128])
 	return 1;
 }
 
+/**
+ * @brief Parses a file's metadata in the isolated helper process.
+ *
+ * Spawns the trusted helper with the file on descriptor 3 and a pipe on
+ * stdout (both duplicated above 10 first to avoid aliasing stdio), then
+ * reads exactly one sb_metadata_result. The child is killed on timeout,
+ * cancellation, short output or extra output, and is always reaped.
+ *
+ * @param s Scanner providing the helper path, timeout and wake pipe.
+ * @param fd Open audio file; not closed.
+ * @param result Receives the helper's result; untrusted and must be
+ *               validated by the caller.
+ * @return 1 when a complete result with the right magic arrived and the
+ *         helper exited with status 0, 0 otherwise.
+ */
 static int metadata(sb_music_scanner *s, int fd, sb_metadata_result *result)
 {
 	int pipefd[2];
@@ -340,6 +468,13 @@ static int metadata(sb_music_scanner *s, int fd, sb_metadata_result *result)
 	       !WEXITSTATUS(status) && result->magic == 0x53424d32;
 }
 
+/**
+ * @brief Tests whether a directory entry is skipped by the scanner.
+ *
+ * @param name Entry name.
+ * @return 1 for "." and "..", and (case-insensitively) for system, trash,
+ *         Standalone Base and VCS directories; 0 otherwise.
+ */
 static int ignored(const char *name)
 {
 	static const char *names[] = {".standalone-music",
@@ -361,6 +496,12 @@ static int ignored(const char *name)
 	return 0;
 }
 
+/**
+ * @brief Tests whether a file name has a supported audio extension.
+ *
+ * @param name File name.
+ * @return Nonzero for .mp3, .flac or .ogg (case-insensitive), 0 otherwise.
+ */
 static int audio_name(const char *name)
 {
 	const char *dot = strrchr(name, '.');
@@ -368,6 +509,15 @@ static int audio_name(const char *name)
 		       !strcasecmp(dot, ".ogg"));
 }
 
+/**
+ * @brief Opens a path below the scan root through the storage checks.
+ *
+ * @param s Scanner providing the root and mount reader.
+ * @param path Canonical root-relative path.
+ * @param dir Nonzero to require a directory.
+ * @param fd Receives the new descriptor (caller closes) or -1.
+ * @return 1 on success, 0 when cancelled or the open is refused.
+ */
 static int safe_open(sb_music_scanner *s, const char *path, int dir, int *fd)
 {
 	return !cancelled(s) &&
@@ -380,6 +530,17 @@ static int safe_open(sb_music_scanner *s, const char *path, int dir, int *fd)
 					fd) == SB_STORAGE_OK;
 }
 
+/**
+ * @brief Finds the folder artwork sidecar for a directory.
+ *
+ * Checks cover/folder .jpg/.png/.jpeg names in order and uses the first
+ * regular file with PNG or JPEG content, storing
+ * "sidecar:len:path:mime:fingerprint" in d->cover. Unreadable candidates
+ * are recorded as errors.
+ *
+ * @param s Scanner used for opening and error reporting.
+ * @param d Directory being entered; cover is set when artwork is found.
+ */
 static void cover(sb_music_scanner *s, directory *d)
 {
 	static const char *names[] = {"cover.jpg",
@@ -450,6 +611,17 @@ static void cover(sb_music_scanner *s, directory *d)
 	}
 }
 
+/**
+ * @brief Commits the batched track records in one library transaction.
+ *
+ * Upserts parsed tracks and touches unchanged ones inside BEGIN/COMMIT, and
+ * rolls back when cancelled, on any failure or when the root changed.
+ * Updates the added, updated and renamed counters only after a commit. The
+ * batch is always emptied.
+ *
+ * @param s Scanner holding the batch.
+ * @return 1 when the batch was empty or committed, 0 otherwise.
+ */
 static int flush(sb_music_scanner *s)
 {
 	if (!s->record_count)
@@ -504,6 +676,23 @@ static int flush(sb_music_scanner *s)
 	return ok;
 }
 
+/**
+ * @brief Scans one audio file and queues its library record.
+ *
+ * Looks up the path, fingerprints the file and skips unchanged files (only
+ * stamping them as seen). With inode identity, detects renames by
+ * fingerprint. Files previously rejected with identical evidence are not
+ * reparsed. Otherwise parses via the helper; a clean parser rejection is
+ * recorded durably, while a parsed track is validated, given filename,
+ * artist and artwork fallbacks, and added to the batch, which is flushed
+ * when full.
+ *
+ * @param s Scanner state.
+ * @param path Canonical root-relative path of the file.
+ * @param art Folder artwork reference, or "".
+ * @return 1 to continue the traversal (including after per-file errors),
+ *         0 to stop it (cancelled, library failure or failed flush).
+ */
 static int process_file(sb_music_scanner *s, const char *path, const char *art)
 {
 	int fd = -1;
@@ -747,6 +936,18 @@ static int process_file(sb_music_scanner *s, const char *path, const char *art)
 	return s->record_count < s->options.batch_files || flush(s);
 }
 
+/**
+ * @brief Runs one complete scan of the root on the worker thread.
+ *
+ * Starts a library scan epoch, walks the tree depth-first (at most
+ * SB_SCAN_DEPTH levels, 1,000,000 entries) without following symlinks or
+ * loops, processes audio files with duty-cycle and I/O-rate pacing, flushes
+ * the last batch and finishes reconciliation, which removes missing tracks.
+ * On any failure the epoch is aborted and the final state is
+ * SB_SCAN_MEDIA_REMOVED, SB_SCAN_CANCELLED or SB_SCAN_FAILED.
+ *
+ * @param s Scanner state; working status is reset and published.
+ */
 static void scan(sb_music_scanner *s)
 {
 	memset(&s->working, 0, sizeof s->working);
@@ -1011,6 +1212,15 @@ done:
 	publish(s, 1);
 }
 
+/**
+ * @brief Scanner thread main loop.
+ *
+ * Runs scan() for each queued request until stop is requested, then sets
+ * exited and writes a wakeup byte to the notification pipe.
+ *
+ * @param context The owning sb_music_scanner.
+ * @return Always NULL.
+ */
 static void *worker(void *context)
 {
 	sb_music_scanner *s = context;
@@ -1031,6 +1241,19 @@ static void *worker(void *context)
 	return NULL;
 }
 
+/**
+ * @brief Creates a scanner and starts its worker thread.
+ *
+ * No implicit construction: disabled options do no work. Duplicates the root
+ * descriptor and applies defaults (3000 ms helper timeout, full batch,
+ * 50 percent duty). Inode identity is allowed only on ext2, ext3 or tmpfs.
+ *
+ * @param options Scanner options; the library must already be open and the
+ *                root validated and online.
+ * @param code Receives SB_SCAN_OK, SB_SCAN_DISABLED, SB_SCAN_POLICY (no
+ *             approved database) or SB_SCAN_INVALID; may be NULL.
+ * @return New scanner owned by the caller, or NULL on any failure.
+ */
 sb_music_scanner *sb_music_scan_create(const sb_scan_options *options,
 				       sb_scan_code *code)
 {
@@ -1129,6 +1352,17 @@ sb_music_scanner *sb_music_scan_create(const sb_scan_options *options,
 	return s;
 }
 
+/**
+ * @brief Queues a scan without blocking.
+ *
+ * @param s Scanner; may be NULL.
+ * @param id Request ID; must be nonzero and greater than the last one.
+ * @param initial Nonzero for an initial scan, which reparses files even when
+ *                their fingerprint is unchanged.
+ * @return SB_SCAN_OK when queued; SB_SCAN_DISABLED when s is NULL;
+ *         SB_SCAN_BUSY when the lock is held or a scan is queued or running;
+ *         SB_SCAN_INVALID after stop or for a non-increasing ID.
+ */
 sb_scan_code
 sb_music_scan_request(sb_music_scanner *s, uint64_t id, int initial)
 {
@@ -1156,6 +1390,17 @@ sb_music_scan_request(sb_music_scanner *s, uint64_t id, int initial)
 	return code;
 }
 
+/**
+ * @brief Requests cancellation of the current scan.
+ *
+ * Wakes the worker and asks the library to cancel the active scan epoch.
+ *
+ * @param s Scanner; may be NULL.
+ * @param id ID of the request to cancel; must be the latest one.
+ * @return SB_SCAN_OK when cancellation was requested; SB_SCAN_DISABLED when s
+ *         is NULL; SB_SCAN_BUSY when the lock is held or the scan is
+ *         committing; SB_SCAN_INVALID for another ID.
+ */
 sb_scan_code sb_music_scan_cancel(sb_music_scanner *s, uint64_t id)
 {
 	if (!s)
@@ -1179,6 +1424,19 @@ sb_scan_code sb_music_scan_cancel(sb_music_scanner *s, uint64_t id)
 	return code;
 }
 
+/**
+ * @brief Updates the scanner with the latest media snapshot.
+ *
+ * When the snapshot no longer matches the scan root, the scanner is
+ * permanently marked revoked, the worker is woken and the library scan epoch
+ * is cancelled.
+ *
+ * @param s Scanner; may be NULL.
+ * @param media Current media snapshot.
+ * @return SB_SCAN_OK on success; SB_SCAN_DISABLED when s is NULL;
+ *         SB_SCAN_INVALID when media is NULL; SB_SCAN_BUSY when the lock is
+ *         held.
+ */
 sb_scan_code sb_music_scan_media(sb_music_scanner *s,
 				 const sb_music_media *media)
 {
@@ -1200,6 +1458,17 @@ sb_scan_code sb_music_scan_media(sb_music_scanner *s,
 	return SB_SCAN_OK;
 }
 
+/**
+ * @brief Copies the latest published scan status without blocking.
+ *
+ * Drains the notification pipe.
+ *
+ * @param s Scanner; may be NULL.
+ * @param status Receives the status.
+ * @return SB_SCAN_OK on success; SB_SCAN_DISABLED when s is NULL;
+ *         SB_SCAN_INVALID when status is NULL; SB_SCAN_BUSY when the lock is
+ *         held.
+ */
 sb_scan_code sb_music_scan_status(sb_music_scanner *s, sb_scan_status *status)
 {
 	if (!s)
@@ -1216,11 +1485,28 @@ sb_scan_code sb_music_scan_status(sb_music_scanner *s, sb_scan_status *status)
 	return SB_SCAN_OK;
 }
 
+/**
+ * @brief Returns the descriptor that signals progress and terminal states.
+ *
+ * Wakeups are coalesced; read the status with sb_music_scan_status().
+ *
+ * @param s Scanner; may be NULL.
+ * @return Read end of the notification pipe (owned by the scanner), or -1.
+ */
 int sb_music_scan_fd(const sb_music_scanner *s)
 {
 	return s ? s->notify[0] : -1;
 }
 
+/**
+ * @brief Asks the worker thread to stop without waiting.
+ *
+ * A running scan is cancelled at its next check.
+ *
+ * @param s Scanner; may be NULL.
+ * @return SB_SCAN_OK on success; SB_SCAN_DISABLED when s is NULL;
+ *         SB_SCAN_BUSY when the lock is held.
+ */
 sb_scan_code sb_music_scan_stop(sb_music_scanner *s)
 {
 	if (!s)
@@ -1234,6 +1520,15 @@ sb_scan_code sb_music_scan_stop(sb_music_scanner *s)
 	return SB_SCAN_OK;
 }
 
+/**
+ * @brief Joins an exited scanner thread and frees all its resources.
+ *
+ * Closes both pipes and the duplicated root descriptor.
+ *
+ * @param s Scanner; may be NULL.
+ * @return SB_SCAN_OK when freed; SB_SCAN_DISABLED when s is NULL;
+ *         SB_SCAN_BUSY when the lock is held or the thread has not exited.
+ */
 sb_scan_code sb_music_scan_destroy(sb_music_scanner *s)
 {
 	if (!s)

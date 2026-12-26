@@ -1,3 +1,5 @@
+/* Child-process helpers safe to use between fork() and exec() in a
+ * multithreaded parent: descriptor limit query and descriptor cleanup. */
 #ifndef SB_PROCESS_SPAWN_H
 #define SB_PROCESS_SPAWN_H
 #include <sys/resource.h>
@@ -5,8 +7,19 @@
 #include <unistd.h>
 #include <limits.h>
 
-/* Query before fork. Child cleanup uses only close/syscall, never allocation
- * or /proc directory iteration after a multithreaded fork. */
+/**
+ * @brief Reads the RLIMIT_NOFILE hard limit before forking.
+ *
+ * Call this before fork(): the child cleanup in sb_process_close_fds() then
+ * uses only close()/syscall(), never allocation or /proc directory
+ * iteration, which are unsafe after a multithreaded fork. Unlimited or very
+ * large limits are refused because the fallback close loop would be too
+ * slow.
+ *
+ * @param limit Receives the hard limit on success.
+ * @return 1 when the limit is known, at most 1048576 and at least 3;
+ *         0 otherwise (limit is then unchanged or below 3).
+ */
 static inline int sb_process_fd_limit(unsigned *limit)
 {
 	struct rlimit bound;
@@ -18,6 +31,18 @@ static inline int sb_process_fd_limit(unsigned *limit)
 	return *limit >= 3;
 }
 
+/**
+ * @brief Closes every descriptor from 3 upwards except one.
+ *
+ * Uses close_range() where the kernel supports it and otherwise closes each
+ * descriptor below limit individually (original Fab4 kernels lack
+ * close_range; their descriptor limit is small). Safe to call in a child
+ * after fork().
+ *
+ * @param limit Descriptor limit from sb_process_fd_limit().
+ * @param preserve Descriptor to keep open, or a value below 3 to keep none
+ *                 beyond stdin, stdout and stderr.
+ */
 static inline void sb_process_close_fds(unsigned limit, int preserve)
 {
 #ifdef SYS_close_range

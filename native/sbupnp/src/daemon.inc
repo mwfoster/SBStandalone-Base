@@ -18,6 +18,17 @@ typedef struct {
 
 static operation operations[2];
 
+/**
+ * @brief Thread that applies discovery notices and expires servers.
+ *
+ * The only thread that mutates the registry. Applies queued notices with
+ * reconcile() under state.mutex (which includes the blocking description
+ * fetch), expires stale entries and drives renderer_tick(), polling every
+ * 100 ms while idle, until stop is set.
+ *
+ * @param unused Thread argument; unused.
+ * @return Always NULL.
+ */
 static void *discovery_worker(void *unused)
 {
 	(void)unused;
@@ -39,6 +50,17 @@ static void *discovery_worker(void *unused)
 	return NULL;
 }
 
+/**
+ * @brief Appends a JSON string literal at an offset in a fixed buffer.
+ *
+ * Escapes '"' and '\\' and writes control characters as \u00XX. When the
+ * literal does not fit, *used is set to cap, so later appends do nothing.
+ *
+ * @param out Output buffer.
+ * @param cap Size of out in bytes.
+ * @param used Current length; advanced past the literal or set to cap.
+ * @param s NUL-terminated string to append.
+ */
 static void append_string(char *out, size_t cap, size_t *used, const char *s)
 {
 	if (*used >= cap)
@@ -67,6 +89,20 @@ static void append_string(char *out, size_t cap, size_t *used, const char *s)
 		*used += (size_t)n;
 }
 
+/**
+ * @brief Thread that executes one decoded IPC request and sends the reply.
+ *
+ * Handles health, renderer configuration, the server list and
+ * ContentDirectory requests. ContentDirectory requests use a snapshot of the
+ * server entry, so network I/O never holds the registry lock; when the
+ * server's generation changed meanwhile, 409 is returned instead. The reply
+ * (40-byte header plus JSON) is sent only if the socket is writable within
+ * 100 ms; a closed client simply discards it. Sets op->done when finished;
+ * the main loop joins the thread and closes the socket.
+ *
+ * @param context The operation slot holding the socket and request.
+ * @return Always NULL.
+ */
 static void *request_worker(void *context)
 {
 	operation *op = context;
@@ -193,6 +229,18 @@ static void *request_worker(void *context)
 	return NULL;
 }
 
+/**
+ * @brief Writes a fresh random IPC token next to the socket and seeds the
+ *        registry revision.
+ *
+ * Creates "token" in the socket's directory with 64 hex characters from
+ * /dev/urandom, written to a temporary file and renamed into place. The
+ * first six random bytes also seed state.registry.revision, so revisions
+ * differ across daemon restarts.
+ *
+ * @param path IPC socket path; at most 100 characters and containing '/'.
+ * @return 1 on success, 0 on failure.
+ */
 static int provision_token(const char *path)
 {
 	char tokenpath[128], temporary[160];
@@ -234,6 +282,22 @@ static int provision_token(const char *path)
 	return ok;
 }
 
+/**
+ * @brief Serves the IPC socket until stopped or the interface disappears.
+ *
+ * Listens on path, provisions the token and starts the discovery thread.
+ * At most two requests are in flight; a client must send its request within
+ * 5 seconds. SSDP searches repeat every 5 minutes and the bound interface is
+ * checked every 5 seconds. When it is missing for SBUPNP_IFACE_MAX_FAILURES
+ * consecutive checks, the function returns 1 for a supervisor restart, with
+ * alarm(5) as a backstop, without joining threads. On a normal stop it joins
+ * the threads, shuts the renderer down and removes the socket.
+ *
+ * @param path IPC socket path.
+ * @param client Registered libupnp client handle, used for searches.
+ * @param bound_interface Name of the interface libupnp was bound to.
+ * @return 0 after a normal stop, 1 on setup failure or interface loss.
+ */
 static int daemon_run(const char *path,
 		      UpnpClient_Handle client,
 		      const char *bound_interface)

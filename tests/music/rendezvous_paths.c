@@ -13,13 +13,31 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/**
+ * @brief Returns the redirection root from SB_RV_ROOT.
+ *
+ * @return The SB_RV_ROOT value, or NULL when it is unset or empty
+ *         (redirection disabled).
+ */
 static const char *root(void)
 {
 	const char *r = getenv("SB_RV_ROOT");
 	return r && *r ? r : NULL;
 }
 
-/* Rewrite /A... to <root>/A... for the redirected absolute prefixes. */
+/**
+ * @brief Maps a redirected absolute path into the disposable test tree.
+ *
+ * /dev/standalone-music-test, /media and /dev/disk paths become
+ * <root>/root<path>; /proc/self/mountinfo and /proc/mounts become
+ * <root>/mountinfo.
+ *
+ * @param path Path requested by the code under test; may be NULL.
+ * @param out Receives the mapped path.
+ * @param cap Size of out in bytes.
+ * @return 1 when path was mapped into out; 0 when it should pass through
+ *         (redirection disabled, no prefix match, or out too small).
+ */
 static int redirect(const char *path, char *out, size_t cap)
 {
 	const char *r = root();
@@ -50,6 +68,18 @@ static int redirect(const char *path, char *out, size_t cap)
 	return 0;
 }
 
+/**
+ * @brief Maps a read-only directory open of "/" to <root>/root.
+ *
+ * The production descriptor walk starts by opening the filesystem root
+ * read-only with O_DIRECTORY; only that exact open is redirected.
+ *
+ * @param path Path being opened.
+ * @param flags open(2) flags of the call.
+ * @param out Receives the mapped path.
+ * @param cap Size of out in bytes.
+ * @return 1 when the open was mapped into out; 0 otherwise.
+ */
 static int redirect_root(const char *path, int flags, char *out, size_t cap)
 {
 	/* The descriptor walk opens the filesystem root read-only. */
@@ -64,6 +94,19 @@ static int redirect_root(const char *path, int flags, char *out, size_t cap)
 	return 1;
 }
 
+/**
+ * @brief Forwards an open or openat to libc after applying redirection.
+ *
+ * Only absolute opens are mapped; relative opens inside a redirected walk
+ * already resolve through the redirected parent descriptor.
+ *
+ * @param path Path to open.
+ * @param flags open(2) flags.
+ * @param mode Creation mode, used with O_CREAT.
+ * @param at Nonzero to call openat() with dirfd, zero to call open().
+ * @param dirfd Directory descriptor for openat(); ignored when at is 0.
+ * @return The new descriptor, or -1 with errno set.
+ */
 static int
 open_common(const char *path, int flags, mode_t mode, int at, int dirfd)
 {
@@ -84,6 +127,13 @@ open_common(const char *path, int flags, mode_t mode, int at, int dirfd)
 	return real_open(path, flags, mode);
 }
 
+/**
+ * @brief Interposed open(2) that applies the test path redirection.
+ *
+ * @param path Path to open.
+ * @param flags open(2) flags, optionally followed by a mode_t mode.
+ * @return The new descriptor, or -1 with errno set.
+ */
 int open(const char *path, int flags, ...)
 {
 	va_list ap;
@@ -93,6 +143,13 @@ int open(const char *path, int flags, ...)
 	return open_common(path, flags, mode, 0, 0);
 }
 
+/**
+ * @brief Interposed open64() that applies the test path redirection.
+ *
+ * @param path Path to open.
+ * @param flags open(2) flags, optionally followed by a mode_t mode.
+ * @return The new descriptor, or -1 with errno set.
+ */
 int open64(const char *path, int flags, ...)
 {
 	va_list ap;
@@ -102,6 +159,14 @@ int open64(const char *path, int flags, ...)
 	return open_common(path, flags, mode, 0, 0);
 }
 
+/**
+ * @brief Interposed openat(2); absolute paths are redirected like open().
+ *
+ * @param dirfd Directory descriptor for relative paths.
+ * @param path Path to open.
+ * @param flags open(2) flags, optionally followed by a mode_t mode.
+ * @return The new descriptor, or -1 with errno set.
+ */
 int openat(int dirfd, const char *path, int flags, ...)
 {
 	va_list ap;
@@ -113,6 +178,14 @@ int openat(int dirfd, const char *path, int flags, ...)
 	return open_common(path, flags, mode, 1, dirfd);
 }
 
+/**
+ * @brief Interposed openat64(); absolute paths are redirected like open().
+ *
+ * @param dirfd Directory descriptor for relative paths.
+ * @param path Path to open.
+ * @param flags open(2) flags, optionally followed by a mode_t mode.
+ * @return The new descriptor, or -1 with errno set.
+ */
 int openat64(int dirfd, const char *path, int flags, ...)
 {
 	va_list ap;
@@ -124,7 +197,16 @@ int openat64(int dirfd, const char *path, int flags, ...)
 	return open_common(path, flags, mode, 1, dirfd);
 }
 
-/* Ownership/permission checks use stat, not open. */
+/**
+ * @brief Forwards stat or lstat to libc after applying redirection.
+ *
+ * Needed because ownership and permission checks use stat, not open.
+ *
+ * @param path Path to examine.
+ * @param st Receives the file status.
+ * @param lstat_call Nonzero to call lstat(), zero to call stat().
+ * @return 0 on success, or -1 with errno set.
+ */
 static int stat_common(const char *path, struct stat *st, int lstat_call)
 {
 	static int (*real_stat)(const char *, struct stat *) = NULL;
@@ -139,28 +221,63 @@ static int stat_common(const char *path, struct stat *st, int lstat_call)
 	return lstat_call ? real_lstat(path, st) : real_stat(path, st);
 }
 
+/**
+ * @brief Interposed stat(2) that applies the test path redirection.
+ *
+ * @param path Path to examine.
+ * @param st Receives the file status.
+ * @return 0 on success, or -1 with errno set.
+ */
 int stat(const char *path, struct stat *st)
 {
 	return stat_common(path, st, 0);
 }
 
+/**
+ * @brief Interposed stat64() that applies the test path redirection.
+ *
+ * @param path Path to examine.
+ * @param st Receives the file status (cast to struct stat for libc).
+ * @return 0 on success, or -1 with errno set.
+ */
 int stat64(const char *path, struct stat64 *st)
 {
 	return stat_common(path, (struct stat *)st, 0);
 }
 
+/**
+ * @brief Interposed lstat(2) that applies the test path redirection.
+ *
+ * @param path Path to examine without following a final symlink.
+ * @param st Receives the file status.
+ * @return 0 on success, or -1 with errno set.
+ */
 int lstat(const char *path, struct stat *st)
 {
 	return stat_common(path, st, 1);
 }
 
+/**
+ * @brief Interposed lstat64() that applies the test path redirection.
+ *
+ * @param path Path to examine without following a final symlink.
+ * @param st Receives the file status (cast to struct stat for libc).
+ * @return 0 on success, or -1 with errno set.
+ */
 int lstat64(const char *path, struct stat64 *st)
 {
 	return stat_common(path, (struct stat *)st, 1);
 }
 
-/* glibc opendir issues its open internally, bypassing any open/openat
- * interposition; map the directory itself. */
+/**
+ * @brief Interposed opendir(3) that applies the test path redirection.
+ *
+ * glibc opendir() opens the directory internally, bypassing any open or
+ * openat interposition, so the directory path itself is mapped here.
+ *
+ * @param path Directory to open.
+ * @return Directory stream, or NULL with errno set.
+ */
 DIR *opendir(const char *path)
 {
 	static DIR *(*real_opendir)(const char *) = NULL;
@@ -172,7 +289,16 @@ DIR *opendir(const char *path)
 	return real_opendir(path);
 }
 
-/* glibc stdio may open without calling the public open(); map here too. */
+/**
+ * @brief Forwards fopen to libc after applying redirection.
+ *
+ * glibc stdio may open files without calling the public open(), so paths
+ * are mapped here too.
+ *
+ * @param path File to open.
+ * @param mode fopen(3) mode string.
+ * @return Stream, or NULL with errno set.
+ */
 static FILE *fopen_common(const char *path, const char *mode)
 {
 	static FILE *(*real_fopen)(const char *, const char *) = NULL;
@@ -184,11 +310,25 @@ static FILE *fopen_common(const char *path, const char *mode)
 	return real_fopen(path, mode);
 }
 
+/**
+ * @brief Interposed fopen(3) that applies the test path redirection.
+ *
+ * @param path File to open.
+ * @param mode fopen(3) mode string.
+ * @return Stream, or NULL with errno set.
+ */
 FILE *fopen(const char *path, const char *mode)
 {
 	return fopen_common(path, mode);
 }
 
+/**
+ * @brief Interposed fopen64() that applies the test path redirection.
+ *
+ * @param path File to open.
+ * @param mode fopen(3) mode string.
+ * @return Stream, or NULL with errno set.
+ */
 FILE *fopen64(const char *path, const char *mode)
 {
 	return fopen_common(path, mode);

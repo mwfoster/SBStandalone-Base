@@ -1,3 +1,8 @@
+/*
+ * Unit tests for the SlimProto parser and builders, the stream transport
+ * state machine, physical-owner handoff and the bounded output queue.
+ * Optional modes decode one frame, dump wire bytes, or run a benchmark.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include "slim_controller.h"
 #include "output_queue.h"
@@ -12,6 +17,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/**
+ * @brief Returns the monotonic clock in nanoseconds.
+ *
+ * @return CLOCK_MONOTONIC time in nanoseconds.
+ */
 static uint64_t nanos(void)
 {
 	struct timespec t;
@@ -19,6 +29,12 @@ static uint64_t nanos(void)
 	return (uint64_t)t.tv_sec * 1000000000u + t.tv_nsec;
 }
 
+/**
+ * @brief Stores a 32-bit value big-endian (network order).
+ *
+ * @param p Destination; must have room for four bytes.
+ * @param n Value to store.
+ */
 static void put(unsigned char *p, uint32_t n)
 {
 	p[0] = n >> 24;
@@ -30,6 +46,16 @@ static void put(unsigned char *p, uint32_t n)
 static sb_slim_hello h;
 static sb_music_stream_id id = {1, 3, 1, 1, {{{1}}, 1}};
 
+/**
+ * @brief Builds and parses a 51-byte STAT frame with fixed buffer fields.
+ *
+ * Sets buffer and output fullness values, elapsed time 1234 ms and the given
+ * jiffies, then asserts that sb_slim_parse() accepts the frame.
+ *
+ * @param code Four-character status code such as "STMs".
+ * @param j Firmware jiffies value placed in the frame.
+ * @return The parsed status event.
+ */
 static sb_slim_event status(const char *code, uint32_t j)
 {
 	unsigned char p[51] = {0};
@@ -45,6 +71,12 @@ static sb_slim_event status(const char *code, uint32_t j)
 	return e;
 }
 
+/**
+ * @brief Builds and parses a RESP event carrying an HTTP status line.
+ *
+ * @param ok Non-zero for "200 OK" with Content-Length, zero for "404".
+ * @return The parsed RESP event.
+ */
 static sb_slim_event response(int ok)
 {
 	const char *p = ok ? "HTTP/1.0 200 OK\r\nContent-Length: 298\r\n\r\n"
@@ -55,6 +87,17 @@ static sb_slim_event response(int ok)
 	return e;
 }
 
+/**
+ * @brief Verifies SlimProto client frame parsing and its bounds checks.
+ *
+ * Covers HELO with capabilities, reconnect flag and byte counters, every
+ * truncated HELO length, an unsupported revision leaving the event untouched
+ * and a minimal HELO without UUID; STAT accepted only at lengths 51, 53 and
+ * 57 and rejected when fullness exceeds size; DSCO reason range; unknown
+ * opcodes; malformed RESP headers; partial, back-to-back and oversize client
+ * frames; and 10000 pseudo-random payloads that must not crash the parser.
+ * Stores the parsed HELO in the global h for later tests.
+ */
 static void parsing(void)
 {
 	unsigned char p[1100] = {7, 0, 2, 0, 0, 0, 0, 1};
@@ -150,6 +193,14 @@ static void parsing(void)
 	}
 }
 
+/**
+ * @brief Initializes a transport and starts the test stream on connection 1.
+ *
+ * Asserts that prepare is refused before the connection is quiescent and for
+ * format 'a', then prepares an MP3 ('m') stream and sends strm 's'.
+ *
+ * @param t Transport to (re)initialize.
+ */
 static void begin(sb_transport *t)
 {
 	assert(sb_transport_init(t, 1));
@@ -161,12 +212,30 @@ static void begin(sb_transport *t)
 	assert(sb_transport_command(t, &id, 's', 0));
 }
 
+/**
+ * @brief Feeds a STAT event for the test stream into the transport.
+ *
+ * @param t Transport receiving the event.
+ * @param code Four-character status code such as "STMs".
+ * @param j Jiffies value used both in the frame and as the event time.
+ * @return Result of sb_transport_event(): non-zero if the event was accepted.
+ */
 static int ev(sb_transport *t, const char *code, unsigned j)
 {
 	sb_slim_event e = status(code, j);
 	return sb_transport_event(t, 1, &id, &e, j);
 }
 
+/**
+ * @brief Verifies the transport state machine through a stream's lifetime.
+ *
+ * Checks that a disabled init leaves the struct untouched; the start
+ * sequence with duplicate and premature events rejected; play, pause and
+ * resume with stale jiffies ignored; DSCO followed by drain and a single
+ * terminal notification; reconnect with new generations and connection
+ * loss; HTTP, codec, timeout, input and missing-audible-start errors; a
+ * confirmed stop; and jiffies ordering across a uint32 wrap.
+ */
 static void transport(void)
 {
 	sb_transport t, disabled;
@@ -259,6 +328,15 @@ static void transport(void)
 	assert(t.state == SB_T_DISCONNECTED);
 }
 
+/**
+ * @brief Verifies when sb_transport_release_stream() frees the connection.
+ *
+ * Release must fail with no transport, no stream or a live stream, and
+ * succeed once after a drained or confirmed-stop terminal. Releasing keeps
+ * the terminal guard, rejects stale events for the retired stream, lets the
+ * connection re-qualify for a new epoch, and a later detach must not report
+ * connection loss.
+ */
 static void release_stream(void)
 {
 	sb_transport t;
@@ -321,6 +399,16 @@ static void release_stream(void)
 	assert(t.state == SB_T_DISCONNECTED && t.error == SB_T_OK);
 }
 
+/**
+ * @brief Initializes a physical owner with four registered owners and grants
+ *        control to the given one.
+ *
+ * Owner i is registered with process id 100 + i and connection 1 is
+ * attached.
+ *
+ * @param o Owner state to initialize.
+ * @param first Owner that receives the first immediate grant.
+ */
 static void setup_owner(sb_physical_owner *o, sb_music_owner first)
 {
 	assert(sb_owner_init(o, 1));
@@ -330,6 +418,16 @@ static void setup_owner(sb_physical_owner *o, sb_music_owner first)
 	assert(sb_owner_request(o, first, 1, 0, 100) == 1);
 }
 
+/**
+ * @brief Verifies physical-owner handoff between all owner pairs.
+ *
+ * For every from/to pair, a request must wait for the current owner's ack
+ * with matching request id and generation, bump the generation once, and
+ * allow exactly one release with proof. Also checks that a yield missing any
+ * of the four proofs is refused; timeouts, suspend, disconnect and crash
+ * paths; generation overflow; and that owned transport commands are refused
+ * after control is requested away, except stop.
+ */
 static void ownership(void)
 {
 	sb_physical_owner o, unchanged;
@@ -504,6 +602,14 @@ static void ownership(void)
 	assert(!sb_transport_owned_command(&t, &o, &owned, 'q', 5));
 }
 
+/**
+ * @brief Verifies the bounded per-connection output queue.
+ *
+ * Uses a socketpair with a small send buffer to check scope gating, partial
+ * writes completing over repeated flushes with byte-exact delivery, expiry
+ * of a stalled queue after 15 s, enqueue failure on a closed peer, and
+ * 10000 enqueue/clear cycles without leaks.
+ */
 static void outputs(void)
 {
 	int fd[2], small = 1024;
@@ -546,6 +652,13 @@ static void outputs(void)
 	}
 }
 
+/**
+ * @brief Prints a label followed by the bytes as lowercase hex on one line.
+ *
+ * @param name Label printed before the bytes.
+ * @param p Bytes to print.
+ * @param n Number of bytes.
+ */
 static void hex(const char *name, const unsigned char *p, size_t n)
 {
 	printf("%s ", name);
@@ -554,6 +667,13 @@ static void hex(const char *name, const unsigned char *p, size_t n)
 	puts("");
 }
 
+/**
+ * @brief Prints encoded strm, audg, aude and cont frames and checks that the
+ *        builders reject invalid input.
+ *
+ * Invalid cases are out-of-range gain or enable values, a replay-gain value
+ * on 'q', a CR in the token, a port above 65535 and too-small buffers.
+ */
 static void wire(void)
 {
 	unsigned char p[512];
@@ -591,6 +711,11 @@ static void wire(void)
 	assert(!sb_slim_strm('t', 0, NULL, p, 29));
 }
 
+/**
+ * @brief Brings a fresh transport to the PLAYING state for the test stream.
+ *
+ * @param t Transport to initialize and start.
+ */
 static void audible(sb_transport *t)
 {
 	sb_slim_event r;
@@ -604,10 +729,15 @@ static void audible(sb_transport *t)
 	assert(ev(t, "STMs", 6) && t->state == SB_T_PLAYING);
 }
 
-/* WP4a.6 Dreams regression: STMd starts the drain window, but the
- * decoder keeps the stream alive with STMt proof-of-life while its
- * output buffer drains (~10 s on Fab4). The deadline must slide on
- * STMt; only a quiet decoder may time out. */
+/**
+ * @brief Verifies that STMt proof-of-life extends the drain deadline.
+ *
+ * WP4a.6 Dreams regression: STMd starts the drain window, but the decoder
+ * keeps the stream alive with STMt proof-of-life while its output buffer
+ * drains (~10 s on Fab4). The deadline must slide on STMt; only a quiet
+ * decoder may time out. Checks a long drain ending in STMu, a gap longer
+ * than the window, and a decoder that goes silent right after STMd.
+ */
 static void drain_race(void)
 {
 	sb_transport t;
@@ -632,9 +762,14 @@ static void drain_race(void)
 	assert(t.stream.state == SB_STREAM_FAILED && t.error == SB_T_TIMEOUT);
 }
 
-/* WP4a.6 F2: a mid-play input flush is a rebuffer window, not an
- * instant protocol error. Pause-time flushes are benign; a flush
- * during drain still fails closed. */
+/**
+ * @brief Verifies how an STMf input flush is handled in each play state.
+ *
+ * WP4a.6 F2: a mid-play input flush is a rebuffer window, not an instant
+ * protocol error. While PLAYING it enters BUFFERING with a 15 s deadline
+ * that STMs clears or that times out; pause-time flushes are benign; a
+ * flush during drain still fails closed with a protocol error.
+ */
 static void flush_rebuffer(void)
 {
 	sb_transport t;
@@ -664,6 +799,18 @@ static void flush_rebuffer(void)
 	       t.error == SB_T_PROTOCOL_ERROR);
 }
 
+/**
+ * @brief Runs all transport tests, or a single decode on request.
+ *
+ * "--decode OP HEX" parses one frame and prints its event kind. Otherwise
+ * all tests run; "--wire" then prints wire frames and "--benchmark" prints
+ * structure sizes and per-event timings as JSON.
+ *
+ * @param argc Argument count.
+ * @param argv Argument vector as described above.
+ * @return 0 on success; 2 when a --decode argument is malformed or the frame
+ *         does not parse.
+ */
 int main(int argc, char **argv)
 {
 	if (argc == 4 && !strcmp(argv[1], "--decode")) {

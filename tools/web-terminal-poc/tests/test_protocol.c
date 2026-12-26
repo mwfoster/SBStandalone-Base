@@ -1,6 +1,17 @@
+/* Unit test for the WP1 web-terminal packet framing in protocol.h. */
 #include "protocol.h"
 #include <assert.h>
 
+/**
+ * @brief Verifies WP1 packet build, parse and rejection rules.
+ *
+ * Checks that an INPUT packet round-trips, that truncated input, a bad magic
+ * byte, a nonzero reserved byte and an oversized length are rejected, that
+ * wp1_u32()/wp1_get32() round-trip, and that an empty CLOSE packet parses
+ * with zero payload length.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	unsigned char p[WP1_DATA + 8], numbers[4];

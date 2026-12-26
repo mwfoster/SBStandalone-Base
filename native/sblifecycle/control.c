@@ -1,3 +1,5 @@
+/* sb-tinysc-control: root CLI that arbitrates the stock TinySC (Squeezebox
+ * Server) init service, detects its processes and releases ownership. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -8,6 +10,16 @@
 #include <string.h>
 #include <unistd.h>
 
+/**
+ * @brief Returns a configured path, allowing an environment override in tests.
+ *
+ * Only builds with SB_TINYSC_TEST consult the environment; production builds
+ * always return the compiled-in default.
+ *
+ * @param name Environment variable consulted in test builds.
+ * @param value Default value used when no override applies.
+ * @return The environment value in test builds when set, otherwise value.
+ */
 static const char *option(const char *name, const char *value)
 {
 #ifdef SB_TINYSC_TEST
@@ -20,6 +32,21 @@ static const char *option(const char *name, const char *value)
 	return value;
 }
 
+/**
+ * @brief Entry point for sb-tinysc-control.
+ *
+ * Closes every inherited descriptor above stderr first. Supports
+ * "--version", "service ACTION" (whitelisted init actions forwarded to
+ * sb_ts_service()), "detect" (prints the TinySC process scan) and "release"
+ * (explicit owner recovery). Non-test builds require effective root for all
+ * commands except --version.
+ *
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @return 0 on success, the sb_ts_service()/sb_ts_release() result, 64 on a
+ *         usage error or unknown action, 77 when not root, when the fd limit
+ *         cannot be read, or when detection fails or is uncertain.
+ */
 int main(int argc, char **argv)
 {
 	unsigned limit;

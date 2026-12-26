@@ -1,3 +1,6 @@
+/* Ownership bridge: authenticated SBOWN1 text protocol through which external
+ * playback adapters (Music, Radio, Spotify, Qobuz) register with and negotiate
+ * the single physical audio owner, plus the per-start token file. */
 #define _POSIX_C_SOURCE 200809L
 #include "ownership_bridge.h"
 #include "../../common/music_resource_ipc.h"
@@ -8,6 +11,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/**
+ * @brief Parses a canonical unsigned decimal number without overflow.
+ *
+ * Rejects empty strings, leading zeros (except "0" itself), non-digits and
+ * values above UINT64_MAX.
+ *
+ * @param s NUL-terminated digit string.
+ * @param out Receives the value on success; untouched on failure.
+ * @return 1 on success, 0 when s is not a canonical decimal number.
+ */
 static int number(const char *s, uint64_t *out)
 {
 	uint64_t n = 0;
@@ -23,6 +36,25 @@ static int number(const char *s, uint64_t *out)
 	return 1;
 }
 
+/**
+ * @brief Provisions the bridge and writes a fresh random token file.
+ *
+ * The parent directory of path must be owned by the effective uid with mode
+ * 0700. A "<token>.lock" file is locked for the process lifetime; once the
+ * lock is taken, a leftover token from a crashed instance is removed if it is a
+ * regular 0600 single-link file owned by us (SB-020). A new 64-hex-digit token
+ * is then created with O_EXCL and mode 0600. On success the bridge keeps the
+ * directory and lock descriptors open until sb_ob_close(). Call before
+ * entering the event loop.
+ *
+ * @param b Bridge to initialise; zeroed first.
+ * @param o Enabled physical owner the bridge drives; must outlive the bridge.
+ * @param path Token path with a non-root parent directory and a leaf other
+ *             than "." or "..".
+ * @return 1 when the token was written and the bridge is enabled; 0 on any
+ *         validation, locking, entropy or I/O failure (descriptors closed and
+ *         the token cleared).
+ */
 int sb_ob_open(sb_ownership_bridge *b, sb_physical_owner *o, const char *path)
 {
 	char parent[512];
@@ -104,6 +136,18 @@ fail:
 	return 0;
 }
 
+/**
+ * @brief Installs the local Music playback callbacks used by the bridge.
+ *
+ * @param b Bridge to update; NULL is ignored.
+ * @param proof Callback proving Music has released or fenced the decoder for
+ *              the given adapter, connection and generation; may be NULL.
+ * @param begin Callback that starts Music's release of the decoder (called on
+ *              cleanup, fault and adapter timeout); may be NULL.
+ * @param ready Callback reporting whether Music playback is ready; may be
+ *              NULL.
+ * @param ctx Opaque context passed to every callback; not owned.
+ */
 void sb_ob_bind_music(sb_ownership_bridge *b,
 		      sb_ob_music_proof proof,
 		      int (*begin)(void *, uint64_t),
@@ -118,6 +162,16 @@ void sb_ob_bind_music(sb_ownership_bridge *b,
 	}
 }
 
+/**
+ * @brief Tears down the bridge, reporting live adapters as crashed.
+ *
+ * Every registered adapter is passed to sb_owner_crashed(). The token file is
+ * unlinked only if it is still the inode this process created, and the
+ * directory and lock descriptors are closed. The bridge is left zeroed and
+ * disabled.
+ *
+ * @param b Bridge to close; NULL is ignored.
+ */
 void sb_ob_close(sb_ownership_bridge *b)
 {
 	if (!b)
@@ -145,6 +199,14 @@ void sb_ob_close(sb_ownership_bridge *b)
 	b->lock_fd = -1;
 }
 
+/**
+ * @brief Compares a presented token with the bridge token in constant time.
+ *
+ * @param b Bridge holding the expected token.
+ * @param token Presented token bytes; need not be NUL-terminated.
+ * @param n Length of token; must be exactly 64.
+ * @return 1 when the bridge is enabled and the token matches, 0 otherwise.
+ */
 int sb_ob_auth(const sb_ownership_bridge *b, const char *token, size_t n)
 {
 	if (!b || !b->enabled || !token || n != 64)
@@ -155,6 +217,22 @@ int sb_ob_auth(const sb_ownership_bridge *b, const char *token, size_t n)
 	return diff == 0;
 }
 
+/**
+ * @brief Formats the ownership state as seen by one adapter as JSON.
+ *
+ * Includes the adapter incarnation and sequence, owner revision, current and
+ * requested owner, generations, yield state and remaining yield time, whether
+ * the adapter currently controls the decoder, Music readiness and the
+ * admission masks.
+ *
+ * @param b Enabled bridge.
+ * @param adapter Adapter index 0..4; 0 never reports control.
+ * @param now Current monotonic time in milliseconds.
+ * @param out Buffer that receives the NUL-terminated JSON object.
+ * @param cap Size of out in bytes.
+ * @return 1 when the JSON fitted in out; 0 when the bridge is disabled, an
+ *         argument is invalid or the output was truncated.
+ */
 int sb_ob_snapshot(sb_ownership_bridge *b,
 		   unsigned adapter,
 		   uint64_t now,
@@ -206,6 +284,17 @@ int sb_ob_snapshot(sb_ownership_bridge *b,
 	return n > 0 && (size_t)n < cap;
 }
 
+/**
+ * @brief Advances owner timers and expires silent adapters.
+ *
+ * Bumps the owner revision when Music readiness changes. An adapter not seen
+ * for 45 seconds is treated as crashed: Music is first asked to release the
+ * decoder if it is the current owner, then the registration, idle bit and
+ * (for Music) idle admission are cleared and the timeout is logged.
+ *
+ * @param b Bridge to service; ignored when NULL or disabled.
+ * @param now Current monotonic time in milliseconds.
+ */
 void sb_ob_tick(sb_ownership_bridge *b, uint64_t now)
 {
 	if (!b || !b->enabled)
@@ -238,6 +327,15 @@ void sb_ob_tick(sb_ownership_bridge *b, uint64_t now)
 	}
 }
 
+/**
+ * @brief Records the alarm hold and suspends the owner while any hold is set.
+ *
+ * The owner is suspended when the alarm hold or any adapter admission hold
+ * (from "suspend") is set, and resumed when none is.
+ *
+ * @param b Bridge to update; ignored when NULL or disabled.
+ * @param hold Nonzero while an alarm is active.
+ */
 void sb_ob_alarm(sb_ownership_bridge *b, int hold)
 {
 	if (!b || !b->enabled)
@@ -248,6 +346,18 @@ void sb_ob_alarm(sb_ownership_bridge *b, int hold)
 		sb_owner_suspend(b->owner, wanted);
 }
 
+/**
+ * @brief Propagates a controller connection attach or detach to the owner.
+ *
+ * Re-announcing the already connected generation is a no-op. Any other change
+ * clears idle qualification; an attach while an owner is held latches a
+ * reconnect requirement, disconnects a previous generation and connects the
+ * new one.
+ *
+ * @param b Bridge to update; ignored when NULL or disabled.
+ * @param c Controller connection generation.
+ * @param attached Nonzero when the connection attached, 0 when it detached.
+ */
 void sb_ob_connection(sb_ownership_bridge *b, uint64_t c, int attached)
 {
 	if (!b || !b->enabled)
@@ -274,6 +384,29 @@ void sb_ob_connection(sb_ownership_bridge *b, uint64_t c, int attached)
 		sb_owner_disconnect(b->owner, c);
 }
 
+/**
+ * @brief Executes one authenticated SBOWN1 adapter command.
+ *
+ * The input is "SBOWN1 <op> owner incarnation sequence generation connection
+ * request timeout flags revision reserved": printable ASCII, single spaces,
+ * twelve fields, canonical decimals. Supported ops are hello, query, register,
+ * request, ack, release, idle, cancel, fault, reconnect, cleanup, suspend and
+ * admit-idle. Sequences must increase per adapter; an exact replay of the last
+ * accepted command returns its stored status and a fresh snapshot. Runs on the
+ * Base event loop without I/O or allocation.
+ *
+ * @param b Bridge to operate on.
+ * @param input Command bytes; need not be NUL-terminated, at most
+ *              SB_OB_MESSAGE bytes and without embedded NULs.
+ * @param size Length of input.
+ * @param now Current monotonic time in milliseconds.
+ * @param out Receives the JSON snapshot on 200 and 202 results.
+ * @param cap Size of out in bytes.
+ * @return HTTP-style status: 200 accepted (or hello/query snapshot), 202 query
+ *         whose revision is unchanged, 400 malformed or invalid fields, 404
+ *         bridge disabled, 409 stale sequence, wrong incarnation or
+ *         generation, or refused transition, 500 snapshot did not fit.
+ */
 int sb_ob_command(sb_ownership_bridge *b,
 		  const char *input,
 		  size_t size,

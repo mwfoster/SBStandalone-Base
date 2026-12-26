@@ -1,3 +1,7 @@
+/* Music file opener: one worker thread that opens a single local library track
+ * (verified against its catalogued size and mtime) or a network stream at a
+ * time, and hands the descriptor back through a wake pipe. */
+
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include "music_file.h"
@@ -24,6 +28,20 @@ struct sb_music_file {
 	sb_ml_status status;
 };
 
+/**
+ * @brief Worker thread that performs one submitted open job at a time.
+ *
+ * Waits for state 1 (submitted), marks it 2 (opening), opens the network URI or
+ * the local track relative to the storage root without holding the lock, then
+ * publishes the result as state 3 and writes one byte to the wake pipe. A local
+ * file must still be a regular file whose size and mtime match the catalogue.
+ * Cancelled, stopped or failed jobs close the descriptor; a cancelled job
+ * returns to state 0 without a wake byte. On stop, any unclaimed result
+ * descriptor is closed and exited is set.
+ *
+ * @param opaque The owning sb_music_file.
+ * @return Always NULL.
+ */
 static void *open_worker(void *opaque)
 {
 	sb_music_file *f = opaque;
@@ -98,6 +116,18 @@ static void *open_worker(void *opaque)
 	return NULL;
 }
 
+/**
+ * @brief Creates the opener and starts its worker thread.
+ *
+ * The root descriptor is duplicated (close-on-exec, >= 3) so the caller keeps
+ * ownership of its own. No root discovery and no database opens are
+ * performed. A NULL root allows network jobs only.
+ *
+ * @param enabled Zero creates nothing and returns NULL.
+ * @param root Validated online storage root, or NULL; copied.
+ * @return New opener, or NULL when disabled, the root is offline or invalid,
+ *         or any resource (descriptor, pipe, mutex, thread) cannot be created.
+ */
 sb_music_file *sb_music_file_start(int enabled, const sb_storage_root *root)
 {
 	if (!enabled || (root && (root->fd < 0 || !root->media.online)))
@@ -149,11 +179,35 @@ fail_fd:
 	return NULL;
 }
 
+/**
+ * @brief Returns the readable end of the completion wake pipe.
+ *
+ * @param f Opener, or NULL.
+ * @return Non-blocking descriptor that becomes readable when a result is
+ *         ready, or -1 when f is NULL.
+ */
 int sb_music_file_fd(const sb_music_file *f)
 {
 	return f ? f->pipe[0] : -1;
 }
 
+/**
+ * @brief Submits an open job for a local MP3 or FLAC library track.
+ *
+ * Prepares an SB_RESOURCE_REGISTER message for the track and wakes the worker.
+ * Never blocks: a contended lock reports SB_ML_BUSY.
+ *
+ * @param f Opener with a storage root.
+ * @param request Job identifier; must be greater than any earlier request.
+ * @param track Valid track on the opener's media source and generation with
+ *              codec "mp3" or "flac"; copied.
+ * @param owner Physical-owner generation stamped on the resource; nonzero.
+ * @param epoch Stream epoch stamped on the resource; nonzero.
+ * @param expires Resource expiry time in milliseconds; nonzero.
+ * @return SB_ML_OK when queued, SB_ML_INVALID on bad arguments or a track
+ *         from other media, SB_ML_BUSY when the lock is contended, a job is
+ *         in progress, the opener is stopping or request is not newer.
+ */
 sb_ml_status sb_music_file_submit(sb_music_file *f,
 				  uint64_t request,
 				  const sb_ml_track *track,
@@ -194,6 +248,24 @@ sb_ml_status sb_music_file_submit(sb_music_file *f,
 	return status;
 }
 
+/**
+ * @brief Submits an open job for a network (HTTP) MP3 stream.
+ *
+ * Prepares an SB_RESOURCE_STREAM_RESERVE message and wakes the worker. Never
+ * blocks: a contended lock reports SB_ML_BUSY.
+ *
+ * @param f Opener.
+ * @param request Job identifier; must be greater than any earlier request.
+ * @param track Valid track identity of kind SB_TRACK_NETWORK; copied.
+ * @param network Network track with a nonzero generation and a NUL-terminated
+ *                URI; copied.
+ * @param owner Physical-owner generation stamped on the resource; nonzero.
+ * @param epoch Stream epoch stamped on the resource; nonzero.
+ * @param expires Resource expiry time in milliseconds; nonzero.
+ * @return SB_ML_OK when queued, SB_ML_INVALID on bad arguments, SB_ML_BUSY
+ *         when the lock is contended, a job is in progress, the opener is
+ *         stopping or request is not newer.
+ */
 sb_ml_status sb_music_file_submit_network(sb_music_file *f,
 					  uint64_t request,
 					  const sb_ml_track *track,
@@ -235,6 +307,21 @@ sb_ml_status sb_music_file_submit_network(sb_music_file *f,
 	return status;
 }
 
+/**
+ * @brief Collects the finished result of a job.
+ *
+ * On completion the wake byte is consumed, the slot is reset to idle and the
+ * opened result.fd (or -1 on failure) is transferred to the caller, who must
+ * close it.
+ *
+ * @param f Opener.
+ * @param request Job identifier passed to the submit call.
+ * @param out Receives the resource message when the job has completed.
+ * @return The job status (SB_ML_OK or the failure) when completed,
+ *         SB_ML_STALE when request is not the current job, SB_ML_BUSY when
+ *         still running or the lock is contended, SB_ML_INVALID on NULL
+ *         arguments.
+ */
 sb_ml_status sb_music_file_result(sb_music_file *f,
 				  uint64_t request,
 				  sb_resource_message *out)
@@ -259,6 +346,18 @@ sb_ml_status sb_music_file_result(sb_music_file *f,
 	return status;
 }
 
+/**
+ * @brief Cancels a job, discarding any opened descriptor.
+ *
+ * A job being opened is flagged so the worker discards it; a queued or
+ * completed job is reset at once, consuming the wake byte and closing the
+ * descriptor. Other request identifiers are ignored.
+ *
+ * @param f Opener.
+ * @param request Job identifier to cancel.
+ * @return SB_ML_OK (also when request is not current), SB_ML_BUSY when the
+ *         lock is contended, SB_ML_INVALID when f is NULL.
+ */
 sb_ml_status sb_music_file_cancel(sb_music_file *f, uint64_t request)
 {
 	if (!f)
@@ -284,6 +383,15 @@ sb_ml_status sb_music_file_cancel(sb_music_file *f, uint64_t request)
 	return SB_ML_OK;
 }
 
+/**
+ * @brief Asks the worker thread to exit.
+ *
+ * Non-blocking; poll sb_music_file_destroy() until it succeeds.
+ *
+ * @param f Opener.
+ * @return SB_ML_OK when the stop was requested, SB_ML_BUSY when the lock is
+ *         contended, SB_ML_INVALID when f is NULL.
+ */
 sb_ml_status sb_music_file_stop(sb_music_file *f)
 {
 	if (!f)
@@ -296,6 +404,16 @@ sb_ml_status sb_music_file_stop(sb_music_file *f)
 	return SB_ML_OK;
 }
 
+/**
+ * @brief Joins the stopped worker and frees the opener.
+ *
+ * Closes the duplicated root descriptor and the wake pipe. Must follow
+ * sb_music_file_stop().
+ *
+ * @param f Opener; freed on success.
+ * @return SB_ML_OK when freed, SB_ML_BUSY when the worker has not exited yet
+ *         or the lock is contended, SB_ML_INVALID when f is NULL.
+ */
 sb_ml_status sb_music_file_destroy(sb_music_file *f)
 {
 	if (!f)

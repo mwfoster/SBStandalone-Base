@@ -1,3 +1,6 @@
+/* Public interface of the background music scanner: options, progress and
+ * error status, and the nonblocking control API for the scanner thread.
+ */
 #ifndef SB_MUSIC_SCANNER_H
 #define SB_MUSIC_SCANNER_H
 #include "music_library.h"

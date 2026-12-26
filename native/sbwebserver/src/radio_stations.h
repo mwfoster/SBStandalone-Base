@@ -1,3 +1,6 @@
+/*
+ * Standalone Radio station configuration and logo API (radio_stations.c).
+ */
 #ifndef SB_RADIO_STATIONS_H
 #define SB_RADIO_STATIONS_H
 #include "mongoose.h"

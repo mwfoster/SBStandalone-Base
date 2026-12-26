@@ -31,14 +31,31 @@ typedef struct {
 	int failed;
 } Json;
 
-/** Compare a bounded Mongoose string with a C string. */
+/**
+ * @brief Compares a length-bounded Mongoose string with a C string.
+ *
+ * @param value Mongoose string; need not be NUL-terminated.
+ * @param expected NUL-terminated string to compare against; must not be NULL.
+ * @return Nonzero when both have the same length and bytes, 0 otherwise.
+ */
 static int equal(struct mg_str value, const char *expected)
 {
 	return value.len == strlen(expected) &&
 	       !memcmp(value.buf, expected, value.len);
 }
 
-/** Append formatted content to the bounded response buffer. */
+/**
+ * @brief Appends printf-style formatted text to the bounded JSON buffer.
+ *
+ * Once any append would overflow, the buffer is marked failed and every later
+ * call is a no-op, so callers may chain appends and test json->failed once at
+ * the end.
+ *
+ * @param json Response buffer; length is advanced and failed may be set.
+ * @param format printf format string followed by its arguments.
+ * @return 0 on success, -1 when the buffer was already failed, full, or the
+ *         text did not fit (json->failed is then set).
+ */
 static int json_add(Json *json, const char *format, ...)
 {
 	va_list arguments;
@@ -60,7 +77,17 @@ static int json_add(Json *json, const char *format, ...)
 	return 0;
 }
 
-/** Append a safely escaped JSON string value. */
+/**
+ * @brief Appends a value as a quoted, escaped JSON string.
+ *
+ * Quotes and backslashes are backslash-escaped; control characters and every
+ * byte >= 0x80 are emitted individually as \u00XX escapes.
+ *
+ * @param json Response buffer to append to.
+ * @param value NUL-terminated string to encode; must not be NULL.
+ * @return Result of appending the closing quote: 0 on success, -1 once the
+ *         buffer has failed.
+ */
 static int json_string(Json *json, const char *value)
 {
 	const unsigned char *p = (const unsigned char *)value;
@@ -79,7 +106,15 @@ static int json_string(Json *json, const char *value)
 	return json_add(json, "\"");
 }
 
-/** Return the production or fixture procfs root. */
+/**
+ * @brief Returns the procfs root directory to read from.
+ *
+ * The SB_MONITOR_PROC_ROOT environment variable overrides /proc so tests can
+ * point the module at a fixture tree.
+ *
+ * @return SB_MONITOR_PROC_ROOT when set and non-empty, otherwise "/proc";
+ *         never NULL.
+ */
 static const char *proc_root(void)
 {
 	const char *root = getenv("SB_MONITOR_PROC_ROOT");
@@ -87,7 +122,14 @@ static const char *proc_root(void)
 	return root && *root ? root : "/proc";
 }
 
-/** Construct a bounded path below the selected procfs root. */
+/**
+ * @brief Builds "<procfs root>/<suffix>" into a caller buffer.
+ *
+ * @param out Buffer that receives the path.
+ * @param size Size of out in bytes.
+ * @param suffix Path relative to the procfs root, without a leading slash.
+ * @return 0 on success, -1 when the path was truncated or snprintf failed.
+ */
 static int proc_path(char *out, size_t size, const char *suffix)
 {
 	int n = snprintf(out, size, "%s/%s", proc_root(), suffix);
@@ -95,7 +137,16 @@ static int proc_path(char *out, size_t size, const char *suffix)
 	return n > 0 && (size_t)n < size ? 0 : -1;
 }
 
-/** Read one trimmed line from a procfs file. */
+/**
+ * @brief Reads the first line of a procfs file with the line ending removed.
+ *
+ * @param suffix File path relative to the procfs root.
+ * @param out Buffer that receives the line; contents are unspecified on
+ *            failure.
+ * @param size Size of out in bytes; longer lines are truncated.
+ * @return 0 on success, -1 when the path is too long, the file cannot be
+ *         opened, or it is empty.
+ */
 static int read_first_line(const char *suffix, char *out, size_t size)
 {
 	char path[PATH_MAX];
@@ -113,7 +164,15 @@ static int read_first_line(const char *suffix, char *out, size_t size)
 	return 0;
 }
 
-/** Append a stable boot identifier without exposing other state. */
+/**
+ * @brief Appends the "boot_id" member identifying the current boot.
+ *
+ * Uses sys/kernel/random/boot_id when readable, otherwise the btime value
+ * from stat, otherwise "unknown". The frontend uses it to reset deltas after a
+ * reboot.
+ *
+ * @param json Response buffer to append to.
+ */
 static void append_boot(Json *json)
 {
 	char value[128] = "unknown";
@@ -134,7 +193,16 @@ static void append_boot(Json *json)
 	json_string(json, value);
 }
 
-/** Parse and append aggregate cumulative CPU counters. */
+/**
+ * @brief Appends the "cpu" object with aggregate cumulative jiffy counters.
+ *
+ * Parses the first line of stat. Fields missing on older kernels (iowait and
+ * later) are reported as 0.
+ *
+ * @param json Response buffer to append to.
+ * @return 0 on success, -1 when stat is unreadable or has fewer than four
+ *         counters (nothing is appended then).
+ */
 static int append_cpu(Json *json)
 {
 	char line[512];
@@ -170,7 +238,13 @@ static int append_cpu(Json *json)
 	return 0;
 }
 
-/** Parse and append system uptime. */
+/**
+ * @brief Appends the "uptime_seconds" member from the uptime file.
+ *
+ * @param json Response buffer to append to.
+ * @return 0 on success, -1 when uptime cannot be read or parsed (nothing is
+ *         appended then).
+ */
 static int append_uptime(Json *json)
 {
 	char line[128];
@@ -183,7 +257,16 @@ static int append_uptime(Json *json)
 	return 0;
 }
 
-/** Parse named memory counters and append values in KiB. */
+/**
+ * @brief Appends the "memory_kib" object from meminfo, in KiB.
+ *
+ * MemTotal, MemFree, Buffers and Cached are required. SwapTotal and SwapFree
+ * are reported as 0 when absent; "slab" is included only when Slab exists.
+ *
+ * @param json Response buffer to append to.
+ * @return 0 on success, -1 when meminfo cannot be opened or a required
+ *         counter is missing (nothing is appended then).
+ */
 static int append_memory(Json *json)
 {
 	char path[PATH_MAX], line[256], key[64];
@@ -230,7 +313,15 @@ static int append_memory(Json *json)
 	return 0;
 }
 
-/** Parse and append cumulative counters for all network interfaces. */
+/**
+ * @brief Appends the "network" array with cumulative counters per interface.
+ *
+ * Each net/dev line with an interface name shorter than 64 bytes and all 16
+ * counters yields byte, packet, error and drop counts for receive and
+ * transmit. An unreadable file yields an empty array.
+ *
+ * @param json Response buffer to append to.
+ */
 static void append_network(Json *json)
 {
 	char path[PATH_MAX], line[512], name[64];
@@ -295,14 +386,30 @@ static void append_network(Json *json)
 	json_add(json, "]");
 }
 
-/** Decide whether conventional block statistics are meaningful. */
+/**
+ * @brief Decides whether a block device has useful I/O statistics.
+ *
+ * RAM disks, loop devices, mtdblock and UBI devices are excluded because
+ * their diskstats counters do not reflect real storage traffic.
+ *
+ * @param name Kernel device name from diskstats.
+ * @return Nonzero for devices to report, 0 for excluded prefixes.
+ */
 static int meaningful_disk(const char *name)
 {
 	return strncmp(name, "ram", 3) && strncmp(name, "loop", 4) &&
 	       strncmp(name, "mtdblock", 8) && strncmp(name, "ubi", 3);
 }
 
-/** Parse supported disk counters or append an unavailable result. */
+/**
+ * @brief Appends the "disk" object with per-device cumulative I/O counters.
+ *
+ * Only diskstats lines with the 14 classic fields and a meaningful device
+ * name are listed. When none qualify (or the file is unreadable), the object
+ * has "available":false, a "reason" string and an empty "devices" array.
+ *
+ * @param json Response buffer to append to.
+ */
 static void append_disk(Json *json)
 {
 	char path[PATH_MAX], line[512], name[64];
@@ -366,7 +473,27 @@ static void append_disk(Json *json)
 		json_add(json, "]}");
 }
 
-/** Parse the required fields from one process stat record. */
+/**
+ * @brief Parses the fields the monitor needs from one <pid>/stat record.
+ *
+ * The command name is taken between the first '(' and the last ')' so names
+ * containing spaces or parentheses are handled. Numeric fields are parsed
+ * strictly; parsing stops after field 24 (rss).
+ *
+ * @param pid Decimal process ID string (a procfs directory name).
+ * @param comm Buffer that receives the command name.
+ * @param comm_size Size of comm; longer names make the call fail.
+ * @param state Receives the single-character process state.
+ * @param ppid Receives the parent process ID.
+ * @param utime Receives user-mode CPU time in clock ticks.
+ * @param stime Receives kernel-mode CPU time in clock ticks.
+ * @param start Receives the start time in clock ticks since boot.
+ * @param vsize Receives the virtual memory size in bytes.
+ * @param rss Receives the resident set size in pages.
+ * @return 0 when all fields were parsed, -1 when the file is unreadable,
+ *         malformed, truncated, or the name does not fit (outputs may be
+ *         partially written).
+ */
 static int read_process_stat(const char *pid,
 			     char *comm,
 			     size_t comm_size,
@@ -420,7 +547,17 @@ static int read_process_stat(const char *pid,
 	return -1;
 }
 
-/** Read and normalize a bounded NUL-separated process command line. */
+/**
+ * @brief Reads a process command line with NUL separators turned into spaces.
+ *
+ * Trailing NULs are dropped. The result is empty when the file cannot be
+ * opened, and also for kernel threads, whose cmdline is empty.
+ *
+ * @param pid Decimal process ID string.
+ * @param out Buffer that receives the NUL-terminated command line.
+ * @param size Size of out in bytes (at least 1); longer command lines are
+ *             truncated.
+ */
 static void read_cmdline(const char *pid, char *out, size_t size)
 {
 	char suffix[300], path[PATH_MAX];
@@ -442,7 +579,18 @@ static void read_cmdline(const char *pid, char *out, size_t size)
 	out[length] = 0;
 }
 
-/** Enumerate and append the bounded process snapshot. */
+/**
+ * @brief Appends the "processes" array for up to MAX_PROCESSES processes.
+ *
+ * Numeric entries of the procfs root are listed in readdir order. Each row
+ * has pid, ppid, start ticks, state, comm, cmd (comm when cmdline is empty),
+ * CPU ticks, virtual size and RSS pages. An unreadable root yields an empty
+ * array.
+ *
+ * @param json Response buffer to append to.
+ * @return Number of processes omitted, because the limit was reached or
+ *         their stat could not be parsed; 1 when the root cannot be opened.
+ */
 static unsigned append_processes(Json *json)
 {
 	DIR *directory = opendir(proc_root());
@@ -508,7 +656,20 @@ static unsigned append_processes(Json *json)
 	return skipped;
 }
 
-/** Handle the authenticated, read-only process monitor endpoint. */
+/**
+ * @brief Serves GET /api/monitor/snapshot with a procfs performance snapshot.
+ *
+ * Builds the JSON in a 512 KiB heap buffer freed before return. Uptime, CPU
+ * and memory are required; network, disk and processes degrade to empty
+ * results. The caller must already have authenticated the request.
+ *
+ * @param connection Connection the reply is sent on.
+ * @param request Parsed HTTP request.
+ * @return 0 when the URI is not the snapshot endpoint (nothing sent), 1 when
+ *         a reply was sent: 200 with the snapshot, 405 for a non-GET method,
+ *         500 on allocation failure, 503 when required statistics are
+ *         unavailable, or 507 when the snapshot exceeds the buffer.
+ */
 int monitor_handle(struct mg_connection *connection,
 		   struct mg_http_message *request)
 {

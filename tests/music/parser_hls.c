@@ -8,6 +8,12 @@
 static unsigned events;
 static hls_metadata output;
 
+/**
+ * @brief Records the latest metadata event and counts events.
+ *
+ * @param unused Callback context; unused.
+ * @param m Parsed metadata, copied into the static output.
+ */
 static void emit(void *unused, const hls_metadata *m)
 {
 	(void)unused;
@@ -15,6 +21,19 @@ static void emit(void *unused, const hls_metadata *m)
 	events++;
 }
 
+/**
+ * @brief Benchmarks the sbproxy HLS ID3 parser on one file.
+ *
+ * Feeds the file through hls_id3_feed() in 4 KiB chunks the requested
+ * number of times, then prints one JSON line with the event count, whether
+ * the title matched the expected Unicode fixture, the artwork size, CPU time
+ * per file, peak RSS (VmHWM) and the parser heap size.
+ *
+ * @param argc Argument count; must be 3.
+ * @param argv argv[1] is the fixture path; argv[2] the iteration count
+ *             (1 to 10000).
+ * @return 0 on success; 2 on bad usage; 3 on allocation or open failure.
+ */
 int main(int argc, char **argv)
 {
 	if (argc != 3)

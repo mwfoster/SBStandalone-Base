@@ -1,3 +1,8 @@
+/*
+ * Music library database: a single SQLite connection owned by a dedicated
+ * worker thread, driven through a one-slot request/result mailbox with a
+ * pipe wakeup descriptor, plus synchronous brokers for worker-side clients.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include "music_library.h"
 #include "schema.h"
@@ -36,6 +41,12 @@ typedef struct {
 	}
 static pthread_once_t memory_policy_once = PTHREAD_ONCE_INIT;
 
+/**
+ * @brief Caps the process-wide SQLite heap at 8 MiB (pthread_once callback).
+ *
+ * The limit is shared by this vendored SQLite instance, so an existing
+ * stricter (smaller, non-zero) cap is never raised.
+ */
 static void memory_policy(void)
 {
 	/* Shared by this vendored SQLite instance, never raise a stricter cap.
@@ -72,6 +83,11 @@ struct sb_music_library {
 	uint64_t sql_inserts, sql_updates, sql_deletes, temporary_writes;
 };
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point (CLOCK_MONOTONIC).
+ */
 static uint64_t milliseconds(void)
 {
 	struct timespec t;
@@ -79,6 +95,14 @@ static uint64_t milliseconds(void)
 	return (uint64_t)t.tv_sec * 1000 + (unsigned long)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Records a failure status and message in the pending result.
+ *
+ * @param h Library handle; h->result.status and h->result.error are set.
+ * @param status Status to report.
+ * @param message Error text, truncated to the result's error buffer.
+ * @return @p status, for use in return statements.
+ */
 static sb_ml_status
 failure(sb_music_library *h, sb_ml_status status, const char *message)
 {
@@ -87,6 +111,18 @@ failure(sb_music_library *h, sb_ml_status status, const char *message)
 	return status;
 }
 
+/**
+ * @brief Maps an SQLite result code to a library status and records it.
+ *
+ * Stores the raw code in h->result.sqlite_code and sqlite3_errmsg() as the
+ * error text. An SQLITE_IOERR additionally marks the library unavailable
+ * (requiring an explicit reopen), takes every registered source offline and
+ * bumps the in-memory revision once.
+ *
+ * @param h Library handle (worker thread only).
+ * @param rc SQLite primary or extended result code.
+ * @return Always 0, so callers can "return sql_error(...)" as failure.
+ */
 static int sql_error(sb_music_library *h, int rc)
 {
 	int code = rc & 255;
@@ -116,6 +152,19 @@ static int sql_error(sb_music_library *h, int rc)
 	return 0;
 }
 
+/**
+ * @brief Prepares one SQL statement and binds its parameters in order.
+ *
+ * Text values are bound as NUL-terminated strings and blob values as 16-byte
+ * source IDs, both copied (SQLITE_TRANSIENT).
+ *
+ * @param h Library handle with an open connection.
+ * @param sql Single SQL statement; only trusted fragments may be included.
+ * @param values Parameters bound to ?1..?count; may be NULL when count is 0.
+ * @param count Number of entries in @p values.
+ * @return Prepared statement the caller must finalize, or NULL with the
+ *         failure recorded in h->result.
+ */
 static sqlite3_stmt *prepare(sb_music_library *h,
 			     const char *sql,
 			     const binding *values,
@@ -151,6 +200,17 @@ static sqlite3_stmt *prepare(sb_music_library *h,
 	return s;
 }
 
+/**
+ * @brief Prepares, binds and runs one statement to completion, discarding
+ *        any result rows.
+ *
+ * @param h Library handle with an open connection.
+ * @param sql Single SQL statement.
+ * @param values Parameters to bind; may be NULL when count is 0.
+ * @param count Number of entries in @p values.
+ * @return 1 when the statement reached SQLITE_DONE, 0 with the failure
+ *         recorded in h->result otherwise.
+ */
 static int execute(sb_music_library *h,
 		   const char *sql,
 		   const binding *values,
@@ -169,6 +229,14 @@ static int execute(sb_music_library *h,
 	return ok;
 }
 
+/**
+ * @brief Runs a trusted multi-statement SQL script without bindings.
+ *
+ * @param h Library handle with an open connection.
+ * @param sql Semicolon-separated statements, executed in order.
+ * @return 1 when every statement completed, 0 on the first failure (with
+ *         the error recorded) or when SQLite makes no parsing progress.
+ */
 static int script(sb_music_library *h, const char *sql)
 {
 	while (*sql) {
@@ -197,6 +265,19 @@ static int scalar(sb_music_library *,
 		  unsigned,
 		  sqlite3_int64 *);
 
+/**
+ * @brief Reloads the persistent library revision and advances the
+ *        in-memory revision when the database changed underneath.
+ *
+ * The in-memory revision is kept strictly increasing: when the stored
+ * revision differs from the last one seen, h->revision becomes the stored
+ * value or, if that is not larger, the current value plus one.
+ *
+ * @param h Library handle, normally inside a read or write transaction.
+ * @return 1 on success; 0 with SB_ML_CORRUPT when the meta row is missing
+ *         or out of range, SB_ML_LIMIT when the revision is exhausted, or
+ *         the SQL error.
+ */
 static int refresh_revision(sb_music_library *h)
 {
 	sqlite3_int64 revision = 0;
@@ -228,6 +309,16 @@ static int refresh_revision(sb_music_library *h)
 	return 1;
 }
 
+/**
+ * @brief Increments the stored library revision inside the current write
+ *        transaction.
+ *
+ * The new value (at least h->revision + 1) is kept in h->pending_revision
+ * until revision_committed() is called after COMMIT.
+ *
+ * @param h Library handle inside a write transaction.
+ * @return 1 on success, 0 with SB_ML_LIMIT or the SQL error on failure.
+ */
 static int bump_revision(sb_music_library *h)
 {
 	if (h->revision >= INT64_MAX - 1) {
@@ -247,12 +338,28 @@ static int bump_revision(sb_music_library *h)
 	return 1;
 }
 
+/**
+ * @brief Adopts the pending revision after a successful COMMIT.
+ *
+ * @param h Library handle whose revision and data_revision are updated.
+ */
 static void revision_committed(sb_music_library *h)
 {
 	h->revision = h->pending_revision;
 	h->data_revision = h->pending_revision;
 }
 
+/**
+ * @brief Looks up or inserts a per-media name row and returns its ID.
+ *
+ * @param h Library handle inside a write transaction.
+ * @param table Trusted table name ("contributors" or "genres"); it is
+ *              formatted into the SQL text, not bound.
+ * @param media Database media row ID.
+ * @param name Name to find or insert.
+ * @param id Receives the row ID on success.
+ * @return 1 on success, 0 with the failure recorded otherwise.
+ */
 static int name_id(sb_music_library *h,
 		   const char *table,
 		   sqlite3_int64 media,
@@ -275,6 +382,21 @@ static int name_id(sb_music_library *h,
 	return scalar(h, sql, values, 2, id);
 }
 
+/**
+ * @brief Ensures a folder row exists for every component of a directory
+ *        path and returns the ID of the deepest one.
+ *
+ * The media's root folder (path "") is created first; each prefix is then
+ * inserted with its parent's ID.
+ *
+ * @param h Library handle inside a write transaction.
+ * @param media Database media row ID.
+ * @param path Relative directory path without a leading or trailing slash;
+ *             "" selects the root folder.
+ * @param id Receives the folder row ID on success (intermediate IDs are
+ *           written while walking).
+ * @return 1 on success, 0 with the failure recorded otherwise.
+ */
 static int folder_id(sb_music_library *h,
 		     sqlite3_int64 media,
 		     const char *path,
@@ -328,6 +450,24 @@ static int folder_id(sb_music_library *h,
 	return 1;
 }
 
+/**
+ * @brief Registers a media source or changes its generation or online state.
+ *
+ * Up to 16 sources are tracked in memory. Going offline only updates the
+ * in-memory slot and bumps the revision, without touching the vanished
+ * filesystem. Bringing a source online requires a generation not older than
+ * the known one (and a newer one after an offline period). For
+ * single-source stores the database must not hold another source, and a
+ * missing one is accepted only when creating. Read-only stores require the
+ * source to exist; writable stores upsert the media row in its own
+ * transaction, bumping the stored revision when it changed.
+ *
+ * @param h Library handle; must not be inside a metadata transaction.
+ * @param media Source identity, generation (1..INT64_MAX) and online flag.
+ * @return 1 on success or no change, 0 with SB_ML_CONFLICT, SB_ML_INVALID,
+ *         SB_ML_BUSY (slot limit), SB_ML_STALE, SB_ML_INTERNAL, SB_ML_IO,
+ *         SB_ML_NOT_FOUND or an SQL error recorded otherwise.
+ */
 static int source_update(sb_music_library *h, const sb_music_media *media)
 {
 	if (h->transaction) {
@@ -480,6 +620,22 @@ static int source_update(sb_music_library *h, const sb_music_media *media)
 	return 1;
 }
 
+/**
+ * @brief Inserts or updates a track and its folder, album, artwork,
+ *        contributor and genre links.
+ *
+ * The album key is "key:<album_key>" when the tag supplies one, otherwise a
+ * length-prefixed "auto:" key built from directory, album title and album
+ * artist. A non-zero identity.track_id renames that existing track to the
+ * new path first. Contributor and genre links are replaced. Sets
+ * h->result.record_id to the track ID and marks the transaction dirty.
+ *
+ * @param h Library handle inside a write transaction.
+ * @param track Validated track metadata (see sb_music_library_track_valid).
+ * @param media Database media row ID.
+ * @return 1 on success, 0 with SB_ML_NOT_FOUND (unknown track ID) or an SQL
+ *         error recorded.
+ */
 static int
 upsert_track(sb_music_library *h, const sb_ml_track *track, sqlite3_int64 media)
 {
@@ -679,6 +835,18 @@ upsert_track(sb_music_library *h, const sb_ml_track *track, sqlite3_int64 media)
 	return 1;
 }
 
+/**
+ * @brief Runs a statement and returns the integer in the first column of
+ *        its first row.
+ *
+ * @param h Library handle with an open connection.
+ * @param sql Single SQL statement.
+ * @param values Parameters to bind; may be NULL when count is 0.
+ * @param count Number of entries in @p values.
+ * @param out Receives the value when a row is returned.
+ * @return 1 when a row was returned, 0 with SB_ML_NOT_FOUND recorded when
+ *         there was no row, or 0 with the SQL error recorded.
+ */
 static int scalar(sb_music_library *h,
 		  const char *sql,
 		  const binding *values,
@@ -702,6 +870,16 @@ static int scalar(sb_music_library *h,
 	return ok;
 }
 
+/**
+ * @brief Checks that a fixed buffer holds NUL-terminated, well-formed UTF-8
+ *        without control characters.
+ *
+ * Rejects overlong encodings, surrogates and code points above U+10FFFF.
+ *
+ * @param s Buffer to check.
+ * @param capacity Size of @p s in bytes; the NUL must occur within it.
+ * @return 1 when valid, 0 otherwise.
+ */
 static int text_valid(const char *s, size_t capacity)
 {
 	const unsigned char *p = (const unsigned char *)s;
@@ -731,6 +909,15 @@ static int text_valid(const char *s, size_t capacity)
 	return 1;
 }
 
+/**
+ * @brief Checks that a track path is a safe relative path.
+ *
+ * Requires valid text, no leading or trailing slash, no backslash, no empty,
+ * "." or ".." component, and at most 64 components.
+ *
+ * @param path Relative path within the media root.
+ * @return 1 when valid, 0 otherwise.
+ */
 static int path_valid(const char *path)
 {
 	if (!text_valid(path, SB_ML_PATH_MAX) || !path[0] || path[0] == '/' ||
@@ -753,6 +940,16 @@ static int path_valid(const char *path)
 	return 0;
 }
 
+/**
+ * @brief Validates a track record before it is written to the library.
+ *
+ * Checks the path, every text field and name list for valid bounded UTF-8,
+ * name counts against SB_ML_NAMES_MAX, 64-bit values against INT64_MAX, and
+ * that the audio range lies within the file size.
+ *
+ * @param t Track to validate; may be NULL.
+ * @return 1 when valid, 0 otherwise.
+ */
 int sb_music_library_track_valid(const sb_ml_track *t)
 {
 	if (!t)
@@ -785,6 +982,16 @@ int sb_music_library_track_valid(const sb_ml_track *t)
 	return 1;
 }
 
+/**
+ * @brief Finds the registered, online slot for a source at a specific
+ *        generation.
+ *
+ * @param h Library handle (worker thread only).
+ * @param id Source identity to find.
+ * @param generation Expected media generation; 0 always fails as stale.
+ * @return The matching slot, or NULL with SB_ML_OFFLINE (unknown or offline
+ *         source) or SB_ML_STALE (generation mismatch) recorded.
+ */
 static media_slot *media_find(sb_music_library *h,
 			      const sb_music_source_id *id,
 			      uint64_t generation)
@@ -810,6 +1017,17 @@ static media_slot *media_find(sb_music_library *h,
 	return NULL;
 }
 
+/**
+ * @brief SQLite progress handler that interrupts the running statement on
+ *        cancellation or deadline.
+ *
+ * Uses trylock so the worker never blocks on the control thread; a busy
+ * lock only skips the cancel check for this callback.
+ *
+ * @param context The sb_music_library handle.
+ * @return Non-zero to interrupt (cancel requested or h->deadline passed),
+ *         0 to continue.
+ */
 static int progress(void *context)
 {
 	sb_music_library *h = context;
@@ -821,6 +1039,19 @@ static int progress(void *context)
 	return cancel || (h->deadline && milliseconds() >= h->deadline);
 }
 
+/**
+ * @brief Counts executed INSERT, UPDATE and DELETE statements
+ *        (SQLITE_TRACE_STMT callback).
+ *
+ * Statements whose write destination is a temp. table are counted as
+ * temporary writes instead.
+ *
+ * @param event Trace event code (unused; only statement events are set).
+ * @param context The sb_music_library handle.
+ * @param statement The sqlite3_stmt being run.
+ * @param text Expanded SQL text (unused).
+ * @return Always 0, as required by sqlite3_trace_v2().
+ */
 static int
 trace_statement(unsigned event, void *context, void *statement, void *text)
 {
@@ -856,6 +1087,18 @@ trace_statement(unsigned event, void *context, void *statement, void *text)
 	return 0;
 }
 
+/**
+ * @brief Counts row inserts, updates and deletes in the main database
+ *        (sqlite3_update_hook callback).
+ *
+ * Updates to the tracks table are also counted separately.
+ *
+ * @param context The sb_music_library handle.
+ * @param operation SQLITE_INSERT, SQLITE_UPDATE or SQLITE_DELETE.
+ * @param database Database name; rows outside "main" are ignored.
+ * @param table Table name.
+ * @param row Rowid of the changed row (unused).
+ */
 static void changed_row(void *context,
 			int operation,
 			const char *database,
@@ -876,6 +1119,22 @@ static void changed_row(void *context,
 		h->track_updates++;
 }
 
+/**
+ * @brief Opens, validates and (when writable) creates or migrates the
+ *        database at h->options.path.
+ *
+ * Applies connection limits, statement counters and the memory policy,
+ * enforces maximum_bytes via max_page_count, creates schema 4 only when
+ * creation was requested and the file is empty, migrates schemas 1-3
+ * transactionally on writable opens (schema 3 stays readable read-only),
+ * refuses newer or foreign schemas, checks required indexes, the meta row
+ * and PRAGMA quick_check, then sets the journal mode and loads the revision.
+ * h->result.record_id reports the pre-migration schema version. On failure
+ * the connection may remain open; the worker closes it.
+ *
+ * @param h Library handle (worker thread only).
+ * @return 1 on success, 0 with the failure recorded in h->result.
+ */
 static int open_database(sb_music_library *h)
 {
 	pthread_once(&memory_policy_once, memory_policy);
@@ -1120,7 +1379,17 @@ static int open_database(sb_music_library *h)
 	return 1;
 }
 
-/* Only trusted fragments enter SQL construction; values are always bound. */
+/**
+ * @brief Appends album, folder, artist and genre filters to a query.
+ *
+ * Only trusted fragments enter SQL construction; values are always bound.
+ *
+ * @param sql Query text to append to; must have room for the fragments.
+ * @param v Binding array; one entry is appended per active filter.
+ * @param n Number of bindings in @p v; incremented per filter.
+ * @param q Query whose non-zero IDs select the filters.
+ * @param alias SQL alias of the tracks table the filters refer to.
+ */
 static void add_filter(char *sql,
 		       binding *v,
 		       unsigned *n,
@@ -1158,6 +1427,13 @@ static void add_filter(char *sql,
 	}
 }
 
+/**
+ * @brief Builds a LIKE prefix pattern, escaping '%', '_' and '\' with '\'.
+ *
+ * @param out Receives input with escapes followed by '%'; 514 bytes holds a
+ *            fully escaped 255-byte search string.
+ * @param input NUL-terminated search text.
+ */
 static void prefix_pattern(char out[514], const char *input)
 {
 	size_t n = 0;
@@ -1170,6 +1446,20 @@ static void prefix_pattern(char out[514], const char *input)
 	out[n] = 0;
 }
 
+/**
+ * @brief Appends a title, album and/or artist search clause for the
+ *        tracks alias "t".
+ *
+ * Does nothing when the query has no search text. SB_SEARCH_ANY ORs all
+ * three fields.
+ *
+ * @param sql Query text to append to.
+ * @param v Binding array; one pattern binding is appended per field.
+ * @param n Number of bindings in @p v; incremented accordingly.
+ * @param q Query providing search text and field.
+ * @param pattern Escaped LIKE pattern from prefix_pattern(); must stay valid
+ *                until the statement is prepared.
+ */
 static void search_filter(char *sql,
 			  binding *v,
 			  unsigned *n,
@@ -1204,6 +1494,25 @@ static void search_filter(char *sql,
 	strcat(sql, ")");
 }
 
+/**
+ * @brief Builds the unpaged SQL and bindings for a browse query kind.
+ *
+ * Every kind yields the columns id, name, secondary, duration, artwork,
+ * kind, disc, number and recent. Folder pages are a UNION of child folders
+ * and tracks in the parent folder (the media root when folder_id is 0) and
+ * accept name filtering only. An empty source without a root folder gets an
+ * always-empty query.
+ *
+ * @param h Library handle.
+ * @param q Validated query.
+ * @param media Database media row ID.
+ * @param sql Receives the SQL text.
+ * @param v Receives the bindings.
+ * @param count Receives the number of bindings.
+ * @param pattern Receives the escaped search pattern referenced by @p v.
+ * @return 1 on success, 0 with SB_ML_UNSUPPORTED (playlists or mixed
+ *         folder filters) or an SQL error recorded.
+ */
 static int query_sql(sb_music_library *h,
 		     const sb_music_query *q,
 		     sqlite3_int64 media,
@@ -1338,6 +1647,15 @@ static int query_sql(sb_music_library *h,
 	return 1;
 }
 
+/**
+ * @brief Copies a text column into a fixed buffer, truncating on a UTF-8
+ *        character boundary.
+ *
+ * @param s Statement positioned on a row.
+ * @param index Zero-based column index.
+ * @param out Receives the NUL-terminated text ("" for NULL).
+ * @param capacity Size of @p out in bytes; must be at least 1.
+ */
 static void column_text(sqlite3_stmt *s, int index, char *out, size_t capacity)
 {
 	const unsigned char *text = sqlite3_column_text(s, index);
@@ -1355,6 +1673,22 @@ static void column_text(sqlite3_stmt *s, int index, char *out, size_t capacity)
 	out[n] = 0;
 }
 
+/**
+ * @brief Runs a paged browse query into h->result (or its query plan).
+ *
+ * Validates the query, the optional revision guard and the media
+ * generation, computes the total row count, then fetches one page ordered
+ * by name, album track order or recency. For SB_ML_BROWSE requests each row
+ * also gets artist, disc, track, year and codec mask in the info array.
+ *
+ * @param h Library handle inside a read transaction.
+ * @param q Query to run.
+ * @param explain Non-zero to store up to 16 EXPLAIN QUERY PLAN lines in
+ *                h->result.data.plan instead of rows.
+ * @return 1 on success, 0 with SB_ML_INVALID, SB_ML_STALE,
+ *         SB_ML_UNSUPPORTED, SB_ML_OFFLINE, SB_ML_INTERNAL or an SQL error
+ *         recorded.
+ */
 static int
 query_library(sb_music_library *h, const sb_music_query *q, int explain)
 {
@@ -1504,6 +1838,14 @@ query_library(sb_music_library *h, const sb_music_query *q, int explain)
 	return rc == SQLITE_DONE ? 1 : sql_error(h, rc);
 }
 
+/**
+ * @brief Counts tracks, non-empty albums and credited artists for a source.
+ *
+ * @param h Library handle inside a read transaction.
+ * @param q Query providing the media source and generation.
+ * @return 1 with h->result.data.summary filled, 0 with the failure
+ *         (offline, stale, count overflow or SQL error) recorded.
+ */
 static int browse_summary(sb_music_library *h, const sb_music_query *q)
 {
 	media_slot *media =
@@ -1536,6 +1878,19 @@ static int browse_summary(sb_music_library *h, const sb_music_query *q)
 	return 1;
 }
 
+/**
+ * @brief Loads one track's full metadata, artists and genres into
+ *        h->result.data.track.
+ *
+ * At most SB_ML_NAMES_MAX artists (in credit order) and genres (by name)
+ * are returned. The album key is returned only for tag-supplied keys.
+ *
+ * @param h Library handle inside a read transaction.
+ * @param id Source and track ID to load.
+ * @param generation Expected media generation.
+ * @return 1 on success, 0 with SB_ML_OFFLINE, SB_ML_STALE, SB_ML_INVALID,
+ *         SB_ML_NOT_FOUND or an SQL error recorded.
+ */
 static int track_detail(sb_music_library *h,
 			const sb_music_track_id *id,
 			uint64_t generation)
@@ -1637,6 +1992,13 @@ static int track_detail(sb_music_library *h,
 	return rc == SQLITE_DONE ? 1 : sql_error(h, rc);
 }
 
+/**
+ * @brief Fills h->result.data.stats with database size, index size,
+ *        journal mode, SQLite memory use, schema and write counters.
+ *
+ * @param h Library handle inside a read transaction.
+ * @return 1 on success, 0 with the SQL error recorded.
+ */
 static int statistics(sb_music_library *h)
 {
 	sb_ml_stats *out = &h->result.data.stats;
@@ -1685,6 +2047,16 @@ static int statistics(sb_music_library *h)
 	return 1;
 }
 
+/**
+ * @brief Rolls back the current transaction while keeping the original
+ *        failure in h->result.
+ *
+ * The progress handler is disabled during ROLLBACK so a cancellation or
+ * expired deadline cannot interrupt it. Clears the transaction and dirty
+ * state.
+ *
+ * @param h Library handle.
+ */
 static void rollback_preserving_error(sb_music_library *h)
 {
 	sb_ml_status status = h->result.status;
@@ -1703,6 +2075,21 @@ static void rollback_preserving_error(sb_music_library *h)
 	}
 }
 
+/**
+ * @brief Asks the refresh provider for a new snapshot and switches the
+ *        connection to it.
+ *
+ * Only allowed on an idle read-only library with a provider. BUSY, LIMIT
+ * and CANCELLED from the provider keep the current view; other failures
+ * mark every source offline. A changed candidate (an absolute path other
+ * than the active one) is opened and its source registered; on success the
+ * revision is advanced past the old one and record_id is set to 1. On
+ * failure the previous database, sources and revision are restored and the
+ * candidate's failure is reported.
+ *
+ * @param h Library handle (worker thread only); h->options.path changes on
+ *          success.
+ */
 static void refresh_database(sb_music_library *h)
 {
 	if (!h->options.read_only || !h->options.refresh || h->transaction ||
@@ -1793,6 +2180,19 @@ static void refresh_database(sb_music_library *h)
 
 #include "music_library_scan.inc"
 
+/**
+ * @brief Executes the request in h->request on the worker thread and fills
+ *        h->result.
+ *
+ * Dispatches open, refresh, close, source changes, scan operations,
+ * integrity checks, read queries (each in its own read transaction unless
+ * one is open), explicit transactions and track upsert/delete (each in an
+ * automatic write transaction unless one is open). Scan-tagged upserts also
+ * clear the rejection row and mark the track as seen. Failures roll back
+ * and leave the status in h->result.
+ *
+ * @param h Library handle (worker thread only).
+ */
 static void process_request(sb_music_library *h)
 {
 	const sb_ml_request *r = &h->request;
@@ -2045,6 +2445,17 @@ static void process_request(sb_music_library *h)
 		rollback_preserving_error(h);
 }
 
+/**
+ * @brief Worker thread main loop that owns the SQLite connection.
+ *
+ * Waits for a pending request, runs it with a deadline (none for OPEN,
+ * otherwise query_ms or 2000 ms), publishes the result, sets ready and
+ * writes one byte to the wakeup pipe. Exits after CLOSE or a failed OPEN,
+ * closing the connection.
+ *
+ * @param context The sb_music_library handle.
+ * @return Always NULL.
+ */
 static void *database_worker(void *context)
 {
 	sb_music_library *h = context;
@@ -2090,6 +2501,13 @@ static void *database_worker(void *context)
 	}
 }
 
+/**
+ * @brief Returns a stable lowercase name for a library status.
+ *
+ * @param status Status value.
+ * @return Static string such as "ok" or "not_found"; "invalid_status" for
+ *         an out-of-range value. Never NULL.
+ */
 const char *sb_music_library_status(sb_ml_status status)
 {
 	static const char *names[] = {"ok",
@@ -2113,6 +2531,20 @@ const char *sb_music_library_status(sb_ml_status status)
 		       : "invalid_status";
 }
 
+/**
+ * @brief Creates a library handle and starts its worker thread, which opens
+ *        the database.
+ *
+ * Explicit construction only. The open result is delivered as a normal
+ * completion with request_id 0 and operation SB_ML_OPEN. Options are
+ * validated: absolute UTF-8 path, busy_ms <= 200, query_ms <= 5000,
+ * maximum_bytes 0 or 4 KiB..512 MiB, WAL only when wal_safe, and not both
+ * read_only and create.
+ *
+ * @param options Options, copied into the handle.
+ * @return New handle (release with sb_music_library_destroy()), or NULL on
+ *         invalid options or resource failure.
+ */
 sb_music_library *sb_music_library_start(const sb_ml_options *options)
 {
 	if (!options || options->path[0] != '/' ||
@@ -2182,11 +2614,33 @@ sb_music_library *sb_music_library_start(const sb_ml_options *options)
 	return h;
 }
 
+/**
+ * @brief Returns the non-blocking wakeup descriptor that becomes readable
+ *        when a result is ready.
+ *
+ * @param h Library handle; may be NULL.
+ * @return Read end of the wakeup pipe (owned by the handle), or -1 when
+ *         @p h is NULL.
+ */
 int sb_music_library_fd(const sb_music_library *h)
 {
 	return h ? h->pipe[0] : -1;
 }
 
+/**
+ * @brief Queues one request in the single-slot mailbox without waiting.
+ *
+ * Copies the request. Request IDs must be non-zero and strictly increasing
+ * (UINT64_MAX is reserved for CLOSE). Uses trylock, so it never blocks on
+ * database work.
+ *
+ * @param h Library handle.
+ * @param request Request to copy; OPEN cannot be submitted.
+ * @return SB_ML_OK when queued; SB_ML_BUSY when the lock is contended or a
+ *         request or unreceived result is outstanding; SB_ML_STALE for a
+ *         non-increasing ID; SB_ML_INVALID for bad arguments or an exited
+ *         worker.
+ */
 sb_ml_status sb_music_library_submit(sb_music_library *h,
 				     const sb_ml_request *request)
 {
@@ -2214,6 +2668,16 @@ sb_ml_status sb_music_library_submit(sb_music_library *h,
 	return status;
 }
 
+/**
+ * @brief Collects a completed result without waiting.
+ *
+ * Drains the wakeup byte when a result is taken.
+ *
+ * @param h Library handle.
+ * @param result Receives the result.
+ * @return SB_ML_OK when a result was copied, SB_ML_BUSY when none is ready
+ *         or the lock is contended, SB_ML_INVALID for NULL arguments.
+ */
 sb_ml_status sb_music_library_receive(sb_music_library *h, sb_ml_result *result)
 {
 	if (!h || !result)
@@ -2235,6 +2699,17 @@ sb_ml_status sb_music_library_receive(sb_music_library *h, sb_ml_result *result)
 	return status;
 }
 
+/**
+ * @brief Requests cooperative cancellation of the pending request.
+ *
+ * The running statement is interrupted by the progress handler.
+ *
+ * @param h Library handle.
+ * @param request_id ID of the request to cancel.
+ * @return SB_ML_OK when flagged, SB_ML_STALE when that request is not
+ *         pending, SB_ML_BUSY when the lock is contended, SB_ML_INVALID for
+ *         a NULL handle.
+ */
 sb_ml_status sb_music_library_cancel(sb_music_library *h, uint64_t request_id)
 {
 	if (!h)
@@ -2250,6 +2725,16 @@ sb_ml_status sb_music_library_cancel(sb_music_library *h, uint64_t request_id)
 	return status;
 }
 
+/**
+ * @brief Requests cancellation of the pending request when it belongs to a
+ *        scan.
+ *
+ * @param h Library handle.
+ * @param token Scan token of the request to cancel; must be non-zero.
+ * @return SB_ML_OK when flagged, SB_ML_STALE when no pending request has
+ *         that token, SB_ML_BUSY when the lock is contended, SB_ML_INVALID
+ *         for bad arguments.
+ */
 sb_ml_status sb_music_library_cancel_scan(sb_music_library *h, uint64_t token)
 {
 	if (!h || !token)
@@ -2265,6 +2750,17 @@ sb_ml_status sb_music_library_cancel_scan(sb_music_library *h, uint64_t token)
 	return status;
 }
 
+/**
+ * @brief Joins the worker and frees the handle.
+ *
+ * Only allowed after the worker has exited (OPEN failure or completed
+ * CLOSE) and its final result has been received.
+ *
+ * @param h Library handle; freed on success.
+ * @return SB_ML_OK when freed, SB_ML_BUSY when the worker is still running,
+ *         a result is unreceived or the lock is contended, SB_ML_INVALID for
+ *         NULL.
+ */
 sb_ml_status sb_music_library_destroy(sb_music_library *h)
 {
 	if (!h)
@@ -2285,6 +2781,15 @@ sb_ml_status sb_music_library_destroy(sb_music_library *h)
 	return SB_ML_OK;
 }
 
+/**
+ * @brief Submits a browse query as an SB_ML_QUERY request (provider
+ *        callback).
+ *
+ * @param context The sb_music_library handle.
+ * @param request_id Request ID chosen by the provider's caller.
+ * @param query Query to copy; NULL is rejected.
+ * @return sb_ml_status of sb_music_library_submit(), or SB_ML_INVALID.
+ */
 static int
 provider_submit(void *context, uint64_t request_id, const sb_music_query *query)
 {
@@ -2297,18 +2802,44 @@ provider_submit(void *context, uint64_t request_id, const sb_music_query *query)
 	return sb_music_library_submit(context, &request);
 }
 
+/**
+ * @brief Cancels a provider query request (provider callback).
+ *
+ * @param context The sb_music_library handle.
+ * @param request_id Request ID to cancel; the result is ignored.
+ */
 static void provider_cancel(void *context, uint64_t request_id)
 {
 	(void)sb_music_library_cancel(context, request_id);
 }
 
+/**
+ * @brief Returns an asynchronous query provider backed by this handle.
+ *
+ * @param h Library handle; borrowed by the provider.
+ * @return Provider whose callbacks submit and cancel SB_ML_QUERY requests.
+ */
 sb_music_library_provider sb_music_library_queries(sb_music_library *h)
 {
 	return (sb_music_library_provider){h, provider_submit, provider_cancel};
 }
 
-/* Serial broker for blocking worker clients only. Existing async API is
- * retained unchanged; a handle must use one consumption mode at a time. */
+/**
+ * @brief Submits one request and blocks until its result arrives.
+ *
+ * Serial broker for blocking worker clients only; the asynchronous API is
+ * unchanged and a handle must use one consumption mode at a time. The
+ * caller must hold h->broker, which is released on every path that passes
+ * argument validation. Assigns the next request ID, retries submission
+ * every 1 ms and polls the wakeup descriptor for the result.
+ *
+ * @param h Library handle.
+ * @param request Request to run; request_id is overwritten.
+ * @param result Receives the result.
+ * @return The result's status on completion; SB_ML_BUSY when a request or
+ *         result is outstanding or IDs are exhausted; SB_ML_IO when poll()
+ *         fails; otherwise the submit/receive error.
+ */
 sb_ml_status static_exchange(sb_music_library *h,
 			     sb_ml_request *request,
 			     sb_ml_result *result)
@@ -2346,6 +2877,13 @@ sb_ml_status static_exchange(sb_music_library *h,
 	return status == SB_ML_OK ? result->status : status;
 }
 
+/**
+ * @brief Registers the single browse dispatcher for this handle.
+ *
+ * @param h Library handle; may be NULL.
+ * @return 1 when attached, 0 when already attached, the worker exited, the
+ *         lock is contended or @p h is NULL.
+ */
 int sb_music_library_browse_attach(sb_music_library *h)
 {
 	if (!h || pthread_mutex_trylock(&h->lock))
@@ -2357,6 +2895,12 @@ int sb_music_library_browse_attach(sb_music_library *h)
 	return ok;
 }
 
+/**
+ * @brief Unregisters the browse dispatcher and drops its read-turn
+ *        reservation.
+ *
+ * @param h Library handle; may be NULL.
+ */
 void sb_music_library_browse_detach(sb_music_library *h)
 {
 	if (h) {
@@ -2367,6 +2911,16 @@ void sb_music_library_browse_detach(sb_music_library *h)
 	}
 }
 
+/**
+ * @brief Requests cancellation of the pending request when it belongs to a
+ *        browse.
+ *
+ * @param h Library handle.
+ * @param token Browse token of the request to cancel; must be non-zero.
+ * @return SB_ML_OK when flagged, SB_ML_STALE when no pending request has
+ *         that token, SB_ML_BUSY when the lock is contended, SB_ML_INVALID
+ *         for bad arguments.
+ */
 sb_ml_status sb_music_library_cancel_browse(sb_music_library *h, uint64_t token)
 {
 	if (!h || !token)
@@ -2382,6 +2936,20 @@ sb_ml_status sb_music_library_cancel_browse(sb_music_library *h, uint64_t token)
 	return s;
 }
 
+/**
+ * @brief Runs one browse request synchronously for the attached dispatcher.
+ *
+ * Reserves a 20 ms read turn that makes sb_music_library_exchange() callers
+ * yield, then try-acquires the broker; it never waits behind another
+ * exchange.
+ *
+ * @param h Library handle with an attached browse dispatcher.
+ * @param r Request (BROWSE, DETAIL, BROWSE_SUMMARY, REFRESH or SOURCE) with
+ *          a non-zero browse_token; request_id is overwritten.
+ * @param out Receives the result.
+ * @return Result status on completion; SB_ML_BUSY when the broker is in
+ *         use; SB_ML_INVALID for bad arguments or no attached dispatcher.
+ */
 sb_ml_status sb_music_library_exchange_browse(sb_music_library *h,
 					      sb_ml_request *r,
 					      sb_ml_result *out)
@@ -2407,6 +2975,20 @@ sb_ml_status sb_music_library_exchange_browse(sb_music_library *h,
 	return s;
 }
 
+/**
+ * @brief Runs one request synchronously, serialised with other exchange
+ *        callers.
+ *
+ * Worker-only: blocks on the broker mutex and sleeps in 1 ms steps while a
+ * browse read turn is reserved. Never mix with raw submit/receive on the
+ * same handle, and never call it from protocol or Jive control loops.
+ *
+ * @param h Library handle.
+ * @param r Request to run; request_id is assigned by the broker.
+ * @param out Receives the result.
+ * @return Result status on completion, or the broker error (see
+ *         static_exchange()); SB_ML_INVALID for NULL arguments.
+ */
 sb_ml_status sb_music_library_exchange(sb_music_library *h,
 				       sb_ml_request *r,
 				       sb_ml_result *out)

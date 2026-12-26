@@ -5,8 +5,12 @@
 #include "hls.h"
 #include <string.h>
 
-/** Initialize caller-owned framing state and its complete-frame callback.
- * @param a State; output callback; opaque callback context.
+/**
+ * @brief Zeroes elementary-stream framing state and sets its frame callback.
+ *
+ * @param a Caller-owned framing state to initialize.
+ * @param output Callback that receives each complete, validated frame.
+ * @param opaque Context pointer passed unchanged to output.
  */
 void hls_audio_init(hls_audio *a, hls_output output, void *opaque)
 {
@@ -15,9 +19,21 @@ void hls_audio_init(hls_audio *a, hls_output output, void *opaque)
 	a->opaque = opaque;
 }
 
-/** Determine the next elementary frame or ID3 length.
- * @param a Framing state; frame length output; codec/config outputs.
- * @return 0 need more bytes, 1 frame, 2 ID3, -1 invalid/unsupported input.
+/**
+ * @brief Parses the header at the start of the buffer to size the next unit.
+ *
+ * Recognizes an ID3v2.2-2.4 tag (length includes the 10-byte header and a
+ * v2.4 footer; tags over 1 MiB are rejected), an ADTS AAC header or an
+ * MPEG-1/2/2.5 Layer III header. codec and config are only written for
+ * audio frames; config encodes the stream parameters so that a mid-stream
+ * change can be detected.
+ *
+ * @param a Framing state whose buffered bytes are inspected; not modified.
+ * @param length Receives the total length in bytes of the frame or tag.
+ * @param codec Receives HLS_AAC or HLS_MP3 for an audio frame.
+ * @param config Receives a codec-specific configuration fingerprint.
+ * @return 0 when more bytes are needed, 1 for an audio frame, 2 for an ID3
+ *         tag, -1 for invalid or unsupported input.
  */
 static int
 frame_header(hls_audio *a, size_t *length, int *codec, unsigned *config)
@@ -88,8 +104,20 @@ frame_header(hls_audio *a, size_t *length, int *codec, unsigned *config)
 	return 1;
 }
 
-/** Consume incremental elementary bytes, skipping ID3 without storing its body.
- * @param a State; data/size input bytes. Returns zero or -1 with a->error.
+/**
+ * @brief Consumes elementary ADTS/MP3 bytes and emits complete audio frames.
+ *
+ * Accepts arbitrary chunk boundaries. ID3 tags are removed from the audio:
+ * their bytes are passed to a->metadata (when set) and skipped without being
+ * stored, even when larger than the buffer. Each audio frame is passed to
+ * a->output and advances a->frames and a->elapsed_us.
+ *
+ * @param a Framing state, updated in place.
+ * @param data Input bytes; may be NULL only when size is 0.
+ * @param size Number of bytes in data.
+ * @return 0 when all input was consumed, -1 with a->error set to a fixed
+ *         string on malformed input, a codec/configuration change or when
+ *         the output callback returns non-zero.
  */
 int hls_audio_feed(hls_audio *a, const unsigned char *data, size_t size)
 {
@@ -189,8 +217,14 @@ int hls_audio_feed(hls_audio *a, const unsigned char *data, size_t size)
 	return 0;
 }
 
-/** Initialize transport-stream demux state; preserves the separate audio state.
- * @param ts State; audio destination framing state.
+/**
+ * @brief Zeroes MPEG-TS demux state and links it to an audio framer.
+ *
+ * All PIDs and continuity counters start at -1 (unknown). The audio framing
+ * state itself is not reset.
+ *
+ * @param ts Caller-owned demux state to initialize.
+ * @param audio Framing state that receives the extracted audio payload.
  */
 void hls_ts_init(hls_ts *ts, hls_audio *audio)
 {
@@ -201,9 +235,24 @@ void hls_ts_init(hls_ts *ts, hls_audio *audio)
 	ts->metadata_pid = ts->metadata_cc = -1;
 }
 
-/** Validate a complete PSI section and select its program/audio PID.
- * @param ts Demux; data/size section including CRC; pat selects PAT vs PMT.
- * @return Zero or -1 for malformed/unsupported program tables.
+/**
+ * @brief Validates a complete PAT or PMT section and records its selection.
+ *
+ * Checks the MPEG CRC-32, table id and section syntax; multi-section tables
+ * are rejected. A PAT selects the first non-zero program and its PMT PID. A
+ * PMT selects the first AAC/MP3 elementary stream (types 0x0f, 0x03, 0x04)
+ * and the first timed-ID3 stream (type 0x15, or private type 0x06 with an
+ * "ID3 " registration descriptor). A later table that changes the program,
+ * PMT PID or audio PID is an error; a change of metadata PID resets the
+ * metadata parser instead. Sections without current_next_indicator are
+ * ignored.
+ *
+ * @param ts Demux state, updated with the selected PIDs.
+ * @param data Complete section bytes including the trailing CRC.
+ * @param size Number of bytes in data.
+ * @param pat Non-zero to parse a PAT, zero to parse a PMT.
+ * @return 0 on success or when the section is ignored, -1 for malformed or
+ *         unsupported tables.
  */
 static int
 table_section(hls_ts *ts, const unsigned char *data, size_t size, int pat)
@@ -288,10 +337,21 @@ table_section(hls_ts *ts, const unsigned char *data, size_t size, int pat)
 	return 0;
 }
 
-/** Accumulate PSI sections across TS packets, including pointer-field tails.
- * @param ts Demux; s section state; data/size payload; start PUSI; pat PAT
- * flag.
- * @return Zero or -1 on invalid section boundaries/CRC.
+/**
+ * @brief Reassembles PSI sections from TS payloads and validates each one.
+ *
+ * On a payload_unit_start packet the pointer field is honored: its leading
+ * bytes complete the pending section, and a section still unfinished after
+ * that is an error. Stuffing bytes (0xff) end the packet's sections. Each
+ * complete section is passed to table_section().
+ *
+ * @param ts Demux state passed through to table_section().
+ * @param s Reassembly buffer for this table, updated in place.
+ * @param data TS payload bytes after the header and adaptation field.
+ * @param size Number of bytes in data.
+ * @param start Non-zero when payload_unit_start_indicator is set.
+ * @param pat Non-zero for the PAT, zero for the PMT.
+ * @return 0 on success, -1 on invalid section length, pointer field or table.
  */
 static int section_feed(hls_ts *ts,
 			hls_section *s,
@@ -340,10 +400,15 @@ static int section_feed(hls_ts *ts,
 	return 0;
 }
 
-/** Strip one audio PES header incrementally and feed only its payload.
- * @param ts Demux; data/size TS payload; start PUSI flag. Returns 0 or -1.
+/**
+ * @brief Decodes the 33-bit PTS from a PES header after checking marker bits.
+ *
+ * @param h PES header bytes, starting at the packet start code.
+ * @param n Number of header bytes available in h.
+ * @param value Receives the PTS in 90 kHz ticks; written only on success.
+ * @return 1 when a valid PTS was decoded, 0 when the header has no PTS, is
+ *         too short or has invalid marker bits.
  */
-/** Validate MPEG's 33-bit timestamp marker bits before decoding PTS. */
 static int pts(const unsigned char *h, size_t n, uint64_t *value)
 {
 	if (n < 14 || !(h[7] & 128) || h[8] < 5 || !(h[9] & 1) ||
@@ -355,6 +420,20 @@ static int pts(const unsigned char *h, size_t n, uint64_t *value)
 	return 1;
 }
 
+/**
+ * @brief Strips audio PES headers incrementally and feeds the payload on.
+ *
+ * Accepts MPEG audio stream ids 0xc0-0xdf. Records the PTS together with the
+ * audio position at that moment for metadata timing. The payload is limited
+ * to the PES length when one is given and forwarded to hls_audio_feed().
+ *
+ * @param ts Demux state, updated in place.
+ * @param data TS payload bytes after the header and adaptation field.
+ * @param size Number of bytes in data.
+ * @param start Non-zero when payload_unit_start_indicator is set.
+ * @return 0 on success, -1 for a malformed or truncated PES header or when
+ *         the audio framer fails (ts->error is then copied from it).
+ */
 static int
 pes_feed(hls_ts *ts, const unsigned char *data, size_t size, int start)
 {
@@ -411,10 +490,20 @@ pes_feed(hls_ts *ts, const unsigned char *data, size_t size, int start)
 	return 0;
 }
 
-/** Process a complete TS packet with continuity, adaptation and PID checks.
- * @param ts Demux; b exactly 188 bytes. Returns zero or -1.
+/**
+ * @brief Parses timed-metadata PES packets and feeds their ID3 payload.
+ *
+ * Isolated from audio handling: a malformed header only deactivates metadata
+ * until the next PES start and never fails the stream. Accepts only private
+ * stream 1 (0xbd) and records its PTS, if present. Does nothing when
+ * ts->metadata is NULL.
+ *
+ * @param ts Demux state, updated in place.
+ * @param p TS payload bytes after the header and adaptation field.
+ * @param n Number of bytes in p.
+ * @param start Non-zero when payload_unit_start_indicator is set; resets
+ *              the ID3 parser.
  */
-/** Isolate timed-metadata PES parsing from audio errors and continuity loss. */
 static void
 metadata_pes(hls_ts *ts, const unsigned char *p, size_t n, int start)
 {
@@ -467,6 +556,19 @@ metadata_pes(hls_ts *ts, const unsigned char *p, size_t n, int start)
 		ts->metadata_remaining -= (int)n;
 }
 
+/**
+ * @brief Processes one 188-byte TS packet for the PAT, PMT, audio or ID3 PID.
+ *
+ * Checks the sync byte, transport error and scrambling bits, the adaptation
+ * field and continuity counters; duplicate packets are ignored. Errors on
+ * the metadata PID only reset metadata parsing and never fail the stream.
+ * Packets on other PIDs are ignored.
+ *
+ * @param ts Demux state, updated in place.
+ * @param b Exactly 188 packet bytes.
+ * @return 0 on success or when the packet is ignored, -1 on an invalid
+ *         packet, a continuity gap or a section/PES error.
+ */
 static int packet(hls_ts *ts, const unsigned char *b)
 {
 	if (b[0] != 71)
@@ -533,8 +635,17 @@ static int packet(hls_ts *ts, const unsigned char *b)
 	return pes_feed(ts, b + offset, 188 - offset, start);
 }
 
-/** Consume arbitrary network chunks of 188-byte MPEG-TS packets.
- * @param ts State; data/size bytes. Returns zero or -1 with a fixed error.
+/**
+ * @brief Consumes arbitrary chunks of an MPEG-TS stream packet by packet.
+ *
+ * Bytes are buffered until a full 188-byte packet is available, so chunk
+ * boundaries need not align with packets.
+ *
+ * @param ts Demux state, updated in place.
+ * @param data Input bytes; may be NULL only when size is 0.
+ * @param size Number of bytes in data.
+ * @return 0 when all input was consumed, -1 on the first invalid packet with
+ *         ts->error set to a fixed string.
  */
 int hls_ts_feed(hls_ts *ts, const unsigned char *data, size_t size)
 {

@@ -1,3 +1,6 @@
+/* Native music library browser: SlimBrowser browselibrary/info calls served
+ * through the shared async library dispatcher, plus My Music menu nodes. */
+
 #ifndef SB_MUSIC_BROWSE_H
 #define SB_MUSIC_BROWSE_H
 #include "lms_command.h"

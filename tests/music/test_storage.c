@@ -1,3 +1,8 @@
+/*
+ * Tests for the music storage foundation: removable-media state machine,
+ * mount table parsing, anchored root access, discovery worker, Fab4 adapter
+ * and the bridge to the music library database. "bench" prints metrics.
+ */
 #define _GNU_SOURCE
 #include "music_storage.h"
 #include "music_storage_adapter.h"
@@ -19,6 +24,12 @@
 
 static uint64_t seq = 0;
 
+/**
+ * @brief Reads a clock and converts it to milliseconds.
+ *
+ * @param id Clock to read, e.g. CLOCK_MONOTONIC or CLOCK_PROCESS_CPUTIME_ID.
+ * @return Current value of the clock in milliseconds.
+ */
 static double clock_ms(clockid_t id)
 {
 	struct timespec t;
@@ -26,6 +37,13 @@ static double clock_ms(clockid_t id)
 	return t.tv_sec * 1000. + t.tv_nsec / 1e6;
 }
 
+/**
+ * @brief Reads the resident set size of this process from /proc/self/status.
+ *
+ * Asserts that the status file can be opened.
+ *
+ * @return VmRSS in KiB, or 0 when the VmRSS line is not found.
+ */
 static unsigned rss_kib(void)
 {
 	FILE *f = fopen("/proc/self/status", "r");
@@ -39,6 +57,15 @@ static unsigned rss_kib(void)
 	return n;
 }
 
+/**
+ * @brief Counts the open file descriptors of this process.
+ *
+ * Lists /proc/self/fd and subtracts the descriptor held by the directory
+ * stream itself, so the result can be compared before and after a test to
+ * detect descriptor leaks.
+ *
+ * @return Number of open descriptors, excluding the one used for counting.
+ */
 static int fds(void)
 {
 	DIR *d = opendir("/proc/self/fd");
@@ -52,12 +79,24 @@ static int fds(void)
 	return n;
 }
 
+/**
+ * @brief Sleeps for one millisecond; used as the back-off in busy loops.
+ */
 static void pause_ms(void)
 {
 	struct timespec t = {0, 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Builds a synthetic vfat mount description for fixture slot i.
+ *
+ * The mount ID is 50 + i, the device number 8:(i + 1), the path
+ * /media/fixture<i> and the device /dev/sd<letter>1.
+ *
+ * @param i Fixture index; selects the IDs, path and device letter.
+ * @return The filled mount record by value.
+ */
 static sb_storage_mount fixture_mount(unsigned i)
 {
 	sb_storage_mount m = {0};
@@ -71,6 +110,18 @@ static sb_storage_mount fixture_mount(unsigned i)
 	return m;
 }
 
+/**
+ * @brief Builds a storage event for a slot with the next global sequence.
+ *
+ * Increments the file-scope sequence counter and derives now_ms from it.
+ * When the slot already exists in the model, the event carries that slot's
+ * current generation, mount and identity evidence so it is not stale.
+ *
+ * @param m Storage model to read the slot state from; not modified.
+ * @param slot Slot index the event targets; may be beyond m->count.
+ * @param kind Event kind to set.
+ * @return The initialised event by value.
+ */
 static sb_storage_event
 event(sb_storage_model *m, unsigned slot, sb_storage_event_kind kind)
 {
@@ -87,6 +138,13 @@ event(sb_storage_model *m, unsigned slot, sb_storage_event_kind kind)
 	return e;
 }
 
+/**
+ * @brief Applies an event to the model and asserts that it is accepted.
+ *
+ * @param m Storage model to update.
+ * @param e Event to apply.
+ * @return The change record reported by sb_storage_apply().
+ */
 static sb_storage_change apply(sb_storage_model *m, sb_storage_event *e)
 {
 	sb_storage_change c;
@@ -94,6 +152,18 @@ static sb_storage_change apply(sb_storage_model *m, sb_storage_event *e)
 	return c;
 }
 
+/**
+ * @brief Inserts media into a slot through an SB_STORAGE_INSERT event.
+ *
+ * Slot 0 is reported as USB, any other slot as SD; the mount comes from
+ * fixture_mount(). Asserts that the event is accepted.
+ *
+ * @param m Storage model to update.
+ * @param slot Slot index to insert into.
+ * @param identity Number used to build the UUID and hardware partition.
+ * @param reliable Non-zero to attach UUID and serial evidence, zero to
+ *                 insert media without a persistent identity.
+ */
 static void
 insert(sb_storage_model *m, unsigned slot, unsigned identity, int reliable)
 {
@@ -113,12 +183,29 @@ insert(sb_storage_model *m, unsigned slot, unsigned identity, int reliable)
 	apply(m, &e);
 }
 
+/**
+ * @brief Marks a slot's mount as validated, which brings the media online.
+ *
+ * @param m Storage model to update.
+ * @param slot Slot index to validate.
+ */
 static void validate(sb_storage_model *m, unsigned slot)
 {
 	sb_storage_event e = event(m, slot, SB_STORAGE_VALIDATED);
 	apply(m, &e);
 }
 
+/**
+ * @brief Tests the storage state machine across the media lifecycle.
+ *
+ * Covers USB and SD insertion, delayed mount completion that keeps the
+ * generation, duplicate and stale events, removal and reinsertion with a new
+ * generation for the same source, eject and unmount, I/O failure, changed
+ * filesystem identity, duplicate UUIDs with different serials, exact clones
+ * that quarantine the old source, media without reliable identity, explicit
+ * identity registry import, disabled gates, the slot limit and generation
+ * overflow.
+ */
 static void lifecycle(void)
 {
 	sb_storage_model m;
@@ -256,6 +343,15 @@ static void lifecycle(void)
 	     "limits OK");
 }
 
+/**
+ * @brief Tests parsing of mountinfo and mounts fixtures.
+ *
+ * Checks the row count, read-only flag and octal escape decoding in the
+ * fixture files, and that truncated input, invalid escapes, missing fields
+ * and embedded NUL bytes are rejected.
+ *
+ * @param directory Directory containing mountinfo.txt and mounts.txt.
+ */
 static void parsers(const char *directory)
 {
 	char path[2048];
@@ -293,6 +389,17 @@ typedef struct {
 	sb_storage_status error;
 } reader_fixture;
 
+/**
+ * @brief Mount table reader that returns a scripted table.
+ *
+ * Counts calls; returns the configured error if one is set, otherwise copies
+ * the fixture table and empties it once the call count reaches the
+ * "disappear" threshold (when non-zero).
+ *
+ * @param context Pointer to a reader_fixture; its call counter is updated.
+ * @param out Receives the mount table on success.
+ * @return The fixture's error status, or SB_STORAGE_OK.
+ */
 static sb_storage_status read_fixture(void *context, sb_storage_mounts *out)
 {
 	reader_fixture *f = context;
@@ -305,6 +412,16 @@ static sb_storage_status read_fixture(void *context, sb_storage_mounts *out)
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Tests anchored root validation and relative opens on real tmpfs.
+ *
+ * Uses the real /dev/shm mount to validate a root and open files relative
+ * to it (CLOEXEC and O_NOATIME checked), then verifies that traversal,
+ * absolute and malformed paths, symlinks and FIFOs are refused, that stale
+ * or offline media fail root checks, and that a vanished, reused,
+ * unsupported or nested mount reported by a fixture reader is rejected.
+ * Asserts no descriptor leaks.
+ */
 static void roots(void)
 {
 	int before = fds();
@@ -467,6 +584,15 @@ static void roots(void)
 	     "old-source refusal, FD stability OK");
 }
 
+/**
+ * @brief Waits for the next result from the music library worker.
+ *
+ * Polls the library descriptor for up to 10 s per attempt and asserts on
+ * timeout or any status other than OK or BUSY.
+ *
+ * @param h Running music library handle.
+ * @return The received result.
+ */
 static sb_ml_result wait_db(sb_music_library *h)
 {
 	sb_ml_result r;
@@ -482,6 +608,16 @@ static sb_ml_result wait_db(sb_music_library *h)
 
 static uint64_t request = 0;
 
+/**
+ * @brief Submits a library request and waits for its matching result.
+ *
+ * Assigns the next request ID to the request, retries submission while the
+ * queue is busy, and asserts that the result carries the same request ID.
+ *
+ * @param h Running music library handle.
+ * @param r Request to submit; its request_id field is overwritten.
+ * @return The result for this request.
+ */
 static sb_ml_result call_db(sb_music_library *h, sb_ml_request *r)
 {
 	r->request_id = ++request;
@@ -492,6 +628,14 @@ static sb_ml_result call_db(sb_music_library *h, sb_ml_request *r)
 	return out;
 }
 
+/**
+ * @brief Publishes a media state to the library and waits for it to apply.
+ *
+ * Asserts that both the submission and the resulting operation succeed.
+ *
+ * @param h Running music library handle.
+ * @param media Media identity, generation and online state to publish.
+ */
 static void publish(sb_music_library *h, const sb_music_media *media)
 {
 	uint64_t id = ++request;
@@ -504,12 +648,29 @@ static void publish(sb_music_library *h, const sb_music_media *media)
 
 static unsigned revoked;
 
+/**
+ * @brief Resource provider callback that counts media revocations.
+ *
+ * @param id Revoked source; must not be NULL.
+ * @param generation Revoked media generation; must be non-zero.
+ */
 static void resource_revoked(const sb_music_source_id *id, uint64_t generation)
 {
 	assert(id && generation);
 	revoked++;
 }
 
+/**
+ * @brief Tests the bridge between storage state and the library database.
+ *
+ * Verifies that a track survives removal and reinsertion of the same media,
+ * that queries on offline media return SB_ML_OFFLINE, that resource
+ * revocation fires, that publishing does not block behind an exclusive
+ * SQLite lock and that a late completion is not admitted as current, and
+ * that going offline makes an open transaction's commit fail as stale.
+ *
+ * @param path Path of the SQLite database to create.
+ */
 static void database(const char *path)
 {
 	sb_ml_options options = {0};
@@ -608,6 +769,15 @@ static void database(const char *path)
 	     "completion guard, resource revocation, rollback bridge OK");
 }
 
+/**
+ * @brief Waits for the next discovery result from a storage worker.
+ *
+ * Polls the worker descriptor for up to 5 s per attempt and asserts on
+ * timeout or unexpected status.
+ *
+ * @param w Running storage worker.
+ * @param out Receives the discovery result.
+ */
 static void wait_worker(sb_storage_worker *w, sb_storage_discovery *out)
 {
 	for (;;) {
@@ -620,6 +790,13 @@ static void wait_worker(sb_storage_worker *w, sb_storage_discovery *out)
 	}
 }
 
+/**
+ * @brief Submits a discovery request, retrying while the worker is busy.
+ *
+ * @param w Running storage worker.
+ * @param id Request ID; must increase between requests.
+ * @return Final submission status other than SB_STORAGE_BUSY.
+ */
 static sb_storage_status submit_worker(sb_storage_worker *w, uint64_t id)
 {
 	sb_storage_status s;
@@ -628,6 +805,14 @@ static sb_storage_status submit_worker(sb_storage_worker *w, uint64_t id)
 	return s;
 }
 
+/**
+ * @brief Pumps the storage adapter until it is no longer busy.
+ *
+ * Asserts that the final status is SB_STORAGE_OK.
+ *
+ * @param a Running storage adapter.
+ * @param now Current time in milliseconds passed to the adapter.
+ */
 static void pump_adapter(sb_storage_adapter *a, uint64_t now)
 {
 	sb_storage_status s;
@@ -636,6 +821,15 @@ static void pump_adapter(sb_storage_adapter *a, uint64_t now)
 	assert(s == SB_STORAGE_OK);
 }
 
+/**
+ * @brief Tests the storage worker and adapter start-up and coalescing.
+ *
+ * Checks that disabled and non-Fab4 configurations allocate nothing, that
+ * the worker answers asynchronously and rejects reused request IDs, that
+ * destroy requires a stop first, and that 200 hotplug hints collapse into a
+ * single mount table read with a deferred deadline. Asserts no descriptor
+ * leaks.
+ */
 static void workers(void)
 {
 	int before = fds();
@@ -706,6 +900,17 @@ typedef struct {
 	sb_storage_mounts table;
 } gated_fixture;
 
+/**
+ * @brief Mount table reader that can be held inside the read on demand.
+ *
+ * While the fixture gate is set, signals that it has entered and blocks on
+ * the condition variable until the gate is cleared, then copies the table.
+ * Runs on the worker thread.
+ *
+ * @param context Pointer to a gated_fixture.
+ * @param out Receives a copy of the fixture table.
+ * @return Always SB_STORAGE_OK.
+ */
 static sb_storage_status gated_read(void *context, sb_storage_mounts *out)
 {
 	gated_fixture *g = context;
@@ -721,6 +926,14 @@ static sb_storage_status gated_read(void *context, sb_storage_mounts *out)
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Pumps the adapter until slot 0 exists with the wanted online state.
+ *
+ * Gives up with an assertion after 1000 attempts spaced 1 ms apart.
+ *
+ * @param a Running storage adapter.
+ * @param online Non-zero to wait for online media, zero for offline.
+ */
 static void pump_until(sb_storage_adapter *a, int online)
 {
 	for (unsigned i = 0; i < 1000; i++) {
@@ -733,6 +946,16 @@ static void pump_until(sb_storage_adapter *a, int online)
 	assert(0);
 }
 
+/**
+ * @brief Tests the Fab4 adapter against hotplug races on a real tmpfs mount.
+ *
+ * A removal hint arrives while discovery is blocked in gated_read(); the
+ * test verifies the media goes offline at once, the late discovery result
+ * is discarded, an older add hint is stale, a newer add creates a new
+ * generation, mountpoint reuse by another device with a read-only flag
+ * replaces the media, and eject is idempotent and leaves the slot
+ * quiescing. Asserts no descriptor leaks.
+ */
 static void adapter_lifecycle(void)
 {
 	int before = fds();
@@ -833,6 +1056,13 @@ static void adapter_lifecycle(void)
 	     "reuse/read-only OK");
 }
 
+/**
+ * @brief Measures state machine, discovery and worker costs.
+ *
+ * Times 100000 insert events, one mount table read, one root validation,
+ * idle worker CPU over 200 ms and the worst worker submit latency, and
+ * prints the results with RSS and descriptor counts as one JSON line.
+ */
 static void performance(void)
 {
 	sb_storage_model m;
@@ -927,6 +1157,15 @@ static void performance(void)
 	       fds());
 }
 
+/**
+ * @brief Runs the storage test suite or the benchmark.
+ *
+ * @param argc Argument count: at least 2; exactly 4 for the test suite.
+ * @param argv argv[1] "bench" runs performance() only; otherwise argv[2] is
+ *             the fixture directory for parsers() and argv[3] the
+ *             database path for database().
+ * @return 0 when every test passes; failures abort through assert().
+ */
 int main(int argc, char **argv)
 {
 	assert(argc >= 2);

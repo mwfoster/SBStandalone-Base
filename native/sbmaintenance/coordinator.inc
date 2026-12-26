@@ -5,12 +5,22 @@ static volatile sig_atomic_t coordinator_cancel;
 static int coordinator_capture_peers(const restart_profile *);
 static int coordinator_owner(identity *);
 
+/**
+ * @brief Signal handler that requests cancellation of the running action.
+ *
+ * @param signal_number Received signal; unused.
+ */
 static void coordinator_signal(int signal_number)
 {
 	(void)signal_number;
 	coordinator_cancel = 1;
 }
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds from CLOCK_MONOTONIC.
+ */
 static uint64_t coordinator_clock(void)
 {
 	struct timespec t;
@@ -18,6 +28,15 @@ static uint64_t coordinator_clock(void)
 	return (uint64_t)t.tv_sec * 1000 + (unsigned)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Returns the deadline to use for a coordinator step.
+ *
+ * Test builds may shorten it via SB_TEST_COORDINATOR_TIMEOUT (100 ms up to
+ * limit - 1).
+ *
+ * @param limit Production deadline in milliseconds.
+ * @return Deadline in milliseconds.
+ */
 static unsigned coordinator_timeout(unsigned limit)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -29,6 +48,13 @@ static unsigned coordinator_timeout(unsigned limit)
 	return limit;
 }
 
+/**
+ * @brief Returns the coordinator runtime state directory.
+ *
+ * Test builds honour SB_TEST_COORDINATOR_RUN.
+ *
+ * @return Pointer to a static or environment string; never NULL.
+ */
 static const char *coordinator_run(void)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -39,6 +65,13 @@ static const char *coordinator_run(void)
 	return "/var/run/standalonebase";
 }
 
+/**
+ * @brief Returns the path of the restart actions shell script.
+ *
+ * Test builds honour SB_TEST_COORDINATOR_ACTIONS.
+ *
+ * @return Pointer to a static or environment string; never NULL.
+ */
 static const char *coordinator_actions(void)
 {
 #ifdef SB_MAINTENANCE_TEST
@@ -49,11 +82,30 @@ static const char *coordinator_actions(void)
 	return "/usr/share/jive/applets/StandaloneBase/restart-actions.sh";
 }
 
+/**
+ * @brief Builds the path of a file in the coordinator runtime directory.
+ *
+ * @param out Buffer receiving "<run>/<leaf>".
+ * @param cap Size of out in bytes.
+ * @param leaf File name within the runtime directory.
+ * @return 1 when the path fits, 0 when it was truncated.
+ */
 static int coordinator_path(char *out, size_t cap, const char *leaf)
 {
 	return snprintf(out, cap, "%s/%s", coordinator_run(), leaf) < (int)cap;
 }
 
+/**
+ * @brief Tests whether a path is owned by the effective user and not writable
+ * by others.
+ *
+ * Uses lstat(), so a symlink is never trusted. Directories must deny all
+ * group/other access (mode & 0077); files must not be group/world writable.
+ *
+ * @param path Path to check.
+ * @param directory Nonzero to require a directory, zero for a regular file.
+ * @return 1 when trusted, else 0.
+ */
 static int coordinator_trusted(const char *path, int directory)
 {
 	struct stat st;
@@ -62,6 +114,16 @@ static int coordinator_trusted(const char *path, int directory)
 	       (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
 }
 
+/**
+ * @brief Atomically replaces a runtime-directory file with the given text.
+ *
+ * Writes to a mkstemp() temporary next to the target and rename()s it into
+ * place; the temporary is unlinked on failure. No fsync is performed.
+ *
+ * @param leaf File name within the runtime directory.
+ * @param text NUL-terminated contents to write.
+ * @return 1 on success, 0 on failure.
+ */
 static int coordinator_write(const char *leaf, const char *text)
 {
 	char path[640], temporary[680];
@@ -84,6 +146,16 @@ static int coordinator_write(const char *leaf, const char *text)
 	return 1;
 }
 
+/**
+ * @brief Publishes the coordinator state as JSON in restart.status.
+ *
+ * Write failures are ignored.
+ *
+ * @param state State name, e.g. "PREFLIGHT" or "FAILED_HELD".
+ * @param owner Coordinator identity reported as pid/start.
+ * @param reason Optional explanation; NULL writes an empty string. Neither
+ *               state nor reason is JSON-escaped.
+ */
 static void
 coordinator_status(const char *state, const identity *owner, const char *reason)
 {
@@ -101,6 +173,13 @@ coordinator_status(const char *state, const identity *owner, const char *reason)
 	(void)coordinator_write("restart.status", json);
 }
 
+/**
+ * @brief Tests whether the watched PID file still names the coordinator.
+ *
+ * @param owner Coordinator identity expected in the PID file.
+ * @return 1 when the PID file holds owner->pid and that incarnation is still
+ *         alive, else 0.
+ */
 static int coordinator_pid(const identity *owner)
 {
 	char value[64];
@@ -112,6 +191,13 @@ static int coordinator_pid(const identity *owner)
 	       same(owner->pid, owner->start);
 }
 
+/**
+ * @brief Tests whether the recorded watchdog feeder still holds the device.
+ *
+ * @param p Profile with the feeder identity and its watchdog descriptor.
+ * @return 1 when the feeder incarnation is alive and its descriptor still
+ *         refers to the watchdog node, else 0.
+ */
 static int coordinator_feeder(const restart_profile *p)
 {
 	if (!same(p->feeder.pid, p->feeder.start))
@@ -132,6 +218,13 @@ static int coordinator_feeder(const restart_profile *p)
 #endif
 }
 
+/**
+ * @brief Terminates a timed-out action child and its process group.
+ *
+ * Sends SIGTERM, waits 200 ms, sends SIGKILL and reaps without blocking.
+ *
+ * @param child PID of the action child (a session leader after setsid()).
+ */
 static void coordinator_reap(pid_t child)
 {
 	int group = getpgid(child) == child;
@@ -143,6 +236,22 @@ static void coordinator_reap(pid_t child)
 	(void)waitpid(child, NULL, WNOHANG);
 }
 
+/**
+ * @brief Runs one restart-actions.sh step under a deadline.
+ *
+ * Forks "sh <actions> <action> <pid> <start>" in its own session and polls it
+ * every 50 ms. The child is killed if the deadline passes, cancellation is
+ * requested, the feeder loses the watchdog, or (when owns is set) the PID
+ * file stops naming the coordinator.
+ *
+ * @param action Action name passed to the script, e.g. "stop" or "health".
+ * @param watched Jive incarnation whose pid/start are passed to the script.
+ * @param owner Coordinator identity checked against the PID file.
+ * @param profile Preflight profile used to check the feeder.
+ * @param timeout Deadline in milliseconds (see coordinator_timeout()).
+ * @param owns Nonzero when the coordinator must stay named in the PID file.
+ * @return 1 when the script exited with status 0 in time, else 0.
+ */
 static int coordinator_action(const char *action,
 			      const identity *watched,
 			      const identity *owner,
@@ -188,6 +297,15 @@ static int coordinator_action(const char *action,
 	return 0;
 }
 
+/**
+ * @brief Creates a random 256-bit nonce and publishes it in restart.challenge.
+ *
+ * The UI health witness must echo this nonce, binding its samples to this
+ * restart attempt.
+ *
+ * @param nonce Receives 64 lowercase hex digits and a terminating NUL.
+ * @return 1 on success, 0 when /dev/urandom or the write fails.
+ */
 static int coordinator_challenge(char nonce[65])
 {
 	unsigned char bytes[32];
@@ -209,6 +327,13 @@ static int coordinator_challenge(char nonce[65])
 	return coordinator_write("restart.challenge", line);
 }
 
+/**
+ * @brief Reads and validates the replacement Jive recorded in restart.new.
+ *
+ * @param out Receives the live identity on success.
+ * @return 1 when the trusted record names a live Jive with matching start
+ *         time, else 0.
+ */
 static int coordinator_new_identity(identity *out)
 {
 	char path[640], bytes[128];
@@ -228,8 +353,19 @@ static int coordinator_new_identity(identity *out)
 	return 1;
 }
 
-/* Health checks must independently inspect the replacement UI witness, IPC,
- * operational Base and process identities. No hook exit status alone suffices.
+/**
+ * @brief Reads one UI health witness sample from jive.health.
+ *
+ * Health checks must independently inspect the replacement UI witness, IPC,
+ * operational Base and process identities; no hook exit status alone
+ * suffices. The file must contain "SBUI1 <nonce> <pid> <start> <tick> <seq>"
+ * matching the challenge and replacement, with a nonzero sequence.
+ *
+ * @param replacement Jive incarnation that must have written the sample.
+ * @param nonce Current 64-hex-digit challenge.
+ * @param ticks Receives the sample tick counter.
+ * @param sequence Receives the sample sequence number.
+ * @return 1 when a valid sample was read, else 0.
  */
 static int coordinator_ui_sample(const identity *replacement,
 				 const char *nonce,
@@ -260,6 +396,21 @@ static int coordinator_ui_sample(const identity *replacement,
 	return 1;
 }
 
+/**
+ * @brief Checks that a Jive incarnation holds its firmware watchdog
+ * registrations.
+ *
+ * Inspects the 20-slot semaphore set (key 1234): no slot may be uncertain,
+ * no allocated countdown may be zero, and exactly FAB4_JIVE_KEEPALIVES
+ * allocated slots must name the replacement as last actor.
+ *
+ * @param replacement Jive incarnation expected to own the registrations.
+ * @param expected Required semaphore set ID, or -1 to accept any.
+ * @param minimum Optional; receives the lowest allocated countdown value
+ *                (UINT_MAX if none or on early failure). May be NULL.
+ * @return 1 when the registrations are present and the process is alive,
+ *         else 0.
+ */
 static int
 coordinator_ui_ipc(const identity *replacement, int expected, unsigned *minimum)
 {
@@ -297,6 +448,14 @@ coordinator_ui_ipc(const identity *replacement, int expected, unsigned *minimum)
 	       same(replacement->pid, replacement->start);
 }
 
+/**
+ * @brief Implements "verify-ui": checks a Jive health sample and IPC.
+ *
+ * @param pid Jive process ID.
+ * @param start Expected start time of that incarnation.
+ * @param nonce 64 lowercase hex digit challenge to match.
+ * @return 0 after printing the sample as JSON, 2 on any mismatch.
+ */
 static int
 coordinator_verify_ui(uint64_t pid, uint64_t start, const char *nonce)
 {
@@ -321,6 +480,16 @@ coordinator_verify_ui(uint64_t pid, uint64_t start, const char *nonce)
 	return 0;
 }
 
+/**
+ * @brief Starts a replacement Jive and records it in restart.new.
+ *
+ * Requires a trusted runtime directory and that this coordinator owns the
+ * PID file. If the record cannot be written, the new Jive is sent SIGTERM.
+ *
+ * @param result Receives the child identity once spawned (also on a failed
+ *               record write).
+ * @return 0 on success, 2 on failure.
+ */
 static int coordinator_launch_jive(identity *result)
 {
 	identity owner, child;
@@ -342,6 +511,13 @@ static int coordinator_launch_jive(identity *result)
 	return 0;
 }
 
+/**
+ * @brief Records a reaped replacement Jive exit status in jive.exit.
+ *
+ * Does nothing unless waitpid() with WNOHANG reaps that child now.
+ *
+ * @param child Replacement Jive identity.
+ */
 static void coordinator_child_exit(const identity *child)
 {
 	int status;
@@ -360,6 +536,15 @@ static void coordinator_child_exit(const identity *child)
 	(void)coordinator_write("jive.exit", text);
 }
 
+/**
+ * @brief Tests whether a process holds a socket with the given inode.
+ *
+ * @param process Process whose /proc/<pid>/fd entries are scanned (at most
+ *                512).
+ * @param inode Socket inode from /proc/net.
+ * @return 1 when the socket is held and the incarnation is still alive,
+ *         else 0.
+ */
 static int stack_socket(const identity *process, uint64_t inode)
 {
 	char path[128];
@@ -392,6 +577,17 @@ static int stack_socket(const identity *process, uint64_t inode)
 	return found && same(process->pid, process->start);
 }
 
+/**
+ * @brief Verifies that each service owns exactly its expected listeners.
+ *
+ * Parses /proc/net/tcp{,6} for LISTEN sockets on 3483 and 9000 (Base), 8765
+ * (proxy) and 80 (web server), and /proc/net/udp{,6} for UDP 3483 (Base).
+ * Each port must appear exactly once across tables and belong to the
+ * expected service. Missing IPv6 tables are tolerated.
+ *
+ * @param services Identities indexed by role - 1 (Base, proxy, web, session).
+ * @return 1 when all five listeners are present and correctly owned, else 0.
+ */
 static int stack_listeners(const identity services[4])
 {
 	unsigned ports[4] = {3483, 9000, 8765, 80}, seen[5] = {0};
@@ -468,6 +664,18 @@ static int stack_listeners(const identity services[4])
 	return 1;
 }
 
+/**
+ * @brief Implements "verify-stack": checks the StandaloneBase service stack.
+ *
+ * Requires exactly one Base, proxy and web server (and at most one music
+ * session) started after the given Jive, consistent generation hashes, the
+ * session as parent of Base and web server when present, and the expected
+ * listeners.
+ *
+ * @param pid Jive process ID.
+ * @param start Expected Jive start time.
+ * @return 0 after printing the service identities as JSON, 2 on failure.
+ */
 static int coordinator_verify_stack(uint64_t pid, uint64_t start)
 {
 	identity ui, services[4];
@@ -542,6 +750,22 @@ static int coordinator_verify_stack(uint64_t pid, uint64_t start)
 	return 0;
 }
 
+/**
+ * @brief Qualifies a replacement Jive within a 15 s deadline.
+ *
+ * Every 200 ms checks PID file ownership, the feeder, the replacement's
+ * liveness and IPC countdowns (failing when one reaches 1, or stays at 2 for
+ * 500 ms), and requires two strictly advancing UI samples, each followed by a
+ * successful health action, with no more than 2.5 s between advances.
+ *
+ * @param replacement Jive incarnation being qualified.
+ * @param owner Coordinator identity that must own the PID file.
+ * @param p Preflight profile (feeder and semaphore set).
+ * @param nonce Current challenge.
+ * @param recovery Nonzero to run the "health-recovery" action instead of
+ *                 "health".
+ * @return 1 when qualified, 0 on failure, timeout or cancellation.
+ */
 static int coordinator_health(const identity *replacement,
 			      const identity *owner,
 			      const restart_profile *p,
@@ -593,6 +817,12 @@ static int coordinator_health(const identity *replacement,
 	return 0;
 }
 
+/**
+ * @brief Removes the per-attempt files from the runtime directory.
+ *
+ * Deletes restart.challenge, jive.health, restart.new, restart.old and
+ * restart.peers; restart.status and the lock are kept.
+ */
 static void coordinator_cleanup(void)
 {
 	const char *leaves[] = {"restart.challenge",
@@ -606,6 +836,17 @@ static void coordinator_cleanup(void)
 			unlink(path);
 }
 
+/**
+ * @brief Checks within 1.5 s whether the original Jive is still healthy.
+ *
+ * @param old Original Jive incarnation.
+ * @param owner Coordinator identity that must own the PID file.
+ * @param p Preflight profile.
+ * @param nonce Current challenge.
+ * @return 1 when the original Jive produced an advancing sample with healthy
+ *         IPC (countdowns of at least 3) and a passing health-recovery
+ *         action, else 0.
+ */
 static int coordinator_old_healthy(const identity *old,
 				   const identity *owner,
 				   const restart_profile *p,
@@ -632,6 +873,20 @@ static int coordinator_old_healthy(const identity *old,
 	return 0;
 }
 
+/**
+ * @brief Implements "coordinate": runs a supervised Jive restart.
+ *
+ * Takes restart.lock, runs preflight, captures peers, swaps the watched PID
+ * to itself, stops and restarts services, launches and qualifies a new Jive,
+ * and hands the PID file to it. On failure it tries to hand back to a
+ * healthy original Jive, then makes one bounded known-good recovery attempt
+ * (which never qualifies a reboot). If that fails it stays as FAILED_HELD,
+ * polling every 500 ms for an explicit owner handoff to a verified UI, and
+ * never lets the monitored PID expire into a watchdog reset.
+ *
+ * @return 0 when the restart completed, 2 on refusal, recovery or after an
+ *         owner handoff from the held state.
+ */
 static int coordinate_restart(void)
 {
 	identity owner, replacement = {0};

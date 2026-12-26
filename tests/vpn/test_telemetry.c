@@ -1,3 +1,4 @@
+/* Host tests for sbvpn traffic counters and public IP/location checks. */
 #include "traffic.h"
 #include "verification.h"
 #include <assert.h>
@@ -6,12 +7,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @brief Builds a traffic sample with fixed packet counts and source 1.
+ *
+ * @param rx Received byte counter.
+ * @param tx Transmitted byte counter.
+ * @param index Interface index; a change simulates a recreated interface.
+ * @return The filled sample.
+ */
 static VpnTrafficSample sample(uint64_t rx, uint64_t tx, unsigned index)
 {
 	VpnTrafficSample s = {rx, tx, 10, 20, index, 1};
 	return s;
 }
 
+/**
+ * @brief Verifies VPN traffic accounting and verification parsers.
+ *
+ * Checks strict 64-bit counter parsing, /proc/net/dev lookup that matches
+ * only the exact interface name, rate calculation, totals kept across
+ * pause and reattach, missing-interface reporting, frozen totals after
+ * completion, 32-bit counter wrap, counter resets, fresh state on profile
+ * switch and manager restart, public IPv4 extraction, and location parsing
+ * that requires a matching IP and tolerates missing or null fields.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	uint64_t n;

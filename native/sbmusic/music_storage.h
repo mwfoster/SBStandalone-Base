@@ -1,3 +1,6 @@
+/* Removable-storage types and APIs for sbmusic: the media state model,
+ * mount table parsing, validated storage roots and the discovery worker.
+ */
 #ifndef SB_MUSIC_STORAGE_H
 #define SB_MUSIC_STORAGE_H
 #include "../common/music_contracts.h"

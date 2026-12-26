@@ -10,6 +10,17 @@ typedef struct {
 	const char *reason;
 } layout_t;
 
+/**
+ * @brief Reads a sysfs-style file holding one unsigned decimal number.
+ *
+ * Uses read_text(), so the path is resolved below the test root and the
+ * trailing newline is removed.
+ *
+ * @param path_name Absolute path of the file (before root prefixing).
+ * @param result Receives the value on success.
+ * @return 1 when the file contains only digits and the value fits in 32
+ *         bits, 0 otherwise.
+ */
 static int layout_number(const char *path_name, unsigned long *result)
 {
 	char b[64];
@@ -26,12 +37,29 @@ static int layout_number(const char *path_name, unsigned long *result)
 	return 1;
 }
 
+/**
+ * @brief Checks that a small text file has exactly the expected content.
+ *
+ * @param p Absolute path of the file (before root prefixing).
+ * @param expected Expected content without the trailing newline.
+ * @return 1 when the file was read and matches, 0 otherwise.
+ */
 static int layout_text(const char *p, const char *expected)
 {
 	char b[256];
 	return !read_text(p, b, sizeof b) && !strcmp(b, expected);
 }
 
+/**
+ * @brief Checks /proc/cpuinfo text for a Squeezebox Radio (Baby) board.
+ *
+ * Requires exactly one "Hardware" line naming "Baby" or "Logitech MX25 Baby
+ * Board", and either an ARM926EJ-S "Processor" line or an architecture of
+ * "armv5tejl".
+ *
+ * @param text Contents of /proc/cpuinfo; modified in place by strtok_r().
+ * @return 1 for a supported platform, 0 otherwise.
+ */
 static int layout_cpu(char *text)
 {
 	char *save, *line;
@@ -63,9 +91,18 @@ static int layout_cpu(char *text)
 					       "armv5tejl"));
 }
 
-/* Image contains 14 LEBs and has max_leb_cnt=521. Existing allocations in
- * that interval can be read without enlarging or rewriting the filesystem.
- * Creation and destructive reinitialization retain the 521-LEB policy. */
+/**
+ * @brief Checks that volume ubi0_5 is a qualified sbdata allocation.
+ *
+ * The image contains 14 LEBs and has max_leb_cnt=521. Existing allocations
+ * in that interval can be read without enlarging or rewriting the
+ * filesystem. Creation and destructive reinitialization retain the 521-LEB
+ * policy. Name, type, alignment, LEB size, I/O size, corruption and update
+ * markers must also match.
+ *
+ * @return 1 when ubi0_5 is a healthy dynamic "sbdata" volume of 14 to 521
+ *         LEBs with consistent data_bytes, 0 otherwise.
+ */
 static int layout_target(void)
 {
 	unsigned long lebs, bytes;
@@ -82,8 +119,17 @@ static int layout_target(void)
 	       bytes == lebs * 129024UL;
 }
 
-/* A correctly named but stale character node must never redirect the writer
- * to a stock volume. Sysfs dev_t, rather than the pathname, is authoritative.
+/**
+ * @brief Verifies that a /dev UBI node matches the sysfs device number.
+ *
+ * A correctly named but stale character node must never redirect the
+ * writer to a stock volume, so the sysfs dev_t, not the pathname, is
+ * authoritative. Under a test root a regular file is accepted instead.
+ *
+ * @param target Non-zero to check /dev/ubi0_5 (sbdata), zero to check the
+ *               /dev/ubi0 controller.
+ * @return 1 when the node exists and is the character device named by
+ *         sysfs, 0 otherwise.
  */
 static int layout_device_node(int target)
 {
@@ -114,9 +160,24 @@ static int layout_device_node(int target)
 	       minor(st.st_rdev) == minor_number;
 }
 
-/* CramFS stores its own image length; UBI data_bytes is only capacity.
- * A variable backup allocation must contain a recognizable, bounded CramFS
- * superblock. This is a read, never a mount or an image update. */
+/**
+ * @brief Checks that the backup cramfs volume holds a plausible image.
+ *
+ * CramFS stores its own image length while UBI data_bytes is only
+ * capacity, so a variable backup allocation must contain a recognizable,
+ * bounded CramFS superblock. The gluebi MTD node for the volume is read
+ * (never mounted or written); SqueezeOS uses /dev/mtd/6ro while other
+ * supported userspaces expose /dev/mtd6ro, so read-only character nodes
+ * are preferred and no node is ever created. The node must have MTD major
+ * 90 and the matching minor (regular files are accepted under a test
+ * root).
+ *
+ * @param id UBI volume index of the backup cramfs; its MTD number is id + 2.
+ * @param capacity Volume capacity in bytes; the image length must not
+ *                 exceed it.
+ * @return 1 when the superblock magic, signature, flags, length and root
+ *         directory inode are valid, 0 otherwise.
+ */
 static int layout_backup_image(unsigned id, unsigned long capacity)
 {
 	unsigned char b[76];
@@ -163,6 +224,24 @@ static int layout_backup_image(unsigned id, unsigned long capacity)
 	       ((b[65] & 0xf0) == 0x40); /* root inode is a directory */
 }
 
+/**
+ * @brief Qualifies the running device's UBI layout for sbdata use.
+ *
+ * Read-only. Checks platform, kernel 2.6.26.8-rt16 and firmware (7.7.2,
+ * 7.7.3 or 9.0.1, where 9.0.1's active cramfs is 113 LEBs), the UBI
+ * geometry (1014 PEBs, 10 reserved for bad blocks), the exact volume set
+ * ubi0_0..ubi0_4 plus optional ubi0_5, each volume's name, type, size and
+ * health, UBI accounting, /proc/mtd geometry and the backup cramfs image,
+ * and finally that enough free LEBs remain for a new 521-LEB sbdata volume
+ * and for replacing the backup firmware at the running size. Qualified A/B
+ * firmware identifies the active bank by role rather than volume order, so
+ * a complete kernel/cramfs pair swap is accepted.
+ *
+ * @param l Receives the measured layout; always zeroed first, and
+ *          l->reason is set on every path.
+ * @return 1 when the layout is valid (reason "validated_dynamic_layout"),
+ *         0 otherwise with l->reason naming the first failed check.
+ */
 static int layout_validate(layout_t *l)
 {
 	char firmware[64], p[PATH_MAX], b[4096], name[64], tail;
@@ -362,6 +441,17 @@ static int layout_validate(layout_t *l)
 #undef VNUM
 }
 
+/**
+ * @brief Prints the layout qualification result as KEY=VALUE lines.
+ *
+ * Always prints a SHA-256 fingerprint of the reason, UBI counters and
+ * volume names/sizes, plus DYNAMIC_LAYOUT_COMPATIBLE and LAYOUT_REASON. On
+ * success it also prints the allocation plan and per-volume sizes; on
+ * failure only ALLOCATION_PLAN_VALID=0, so unread or rejected metadata is
+ * never presented as measured zeroes.
+ *
+ * @return 0 when the layout validated, 2 otherwise.
+ */
 static int layout_report(void)
 {
 	layout_t l;

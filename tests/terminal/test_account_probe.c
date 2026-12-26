@@ -7,6 +7,19 @@
 #include <string.h>
 #include <fcntl.h>
 
+/**
+ * @brief Authenticates via inherited fd 3 inside a chrooted synthetic fixture.
+ *
+ * Refuses to run unless it is root, can chroot into argv[1], and finds the
+ * /SB_TERMINAL_SYNTHETIC_ACCOUNT_FIXTURE marker there, so it can never probe
+ * a real account database. It prints a single JSON line with the result,
+ * reason, stage, errno and the authenticated uid/gid.
+ *
+ * @param argc Argument count; must be 2.
+ * @param argv argv[1] is the fixture root directory to chroot into.
+ * @return 0 after printing the result; 77 when the preconditions are not met;
+ *         78 when the fixture marker file is missing.
+ */
 int main(int argc, char **argv)
 {
 	if (argc != 2 || getuid() != 0 || chroot(argv[1]) || chdir("/"))

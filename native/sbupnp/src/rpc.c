@@ -1,3 +1,6 @@
+/* ContentDirectory SOAP client for the sbupnp control-point worker: performs
+ * Browse, Search and capability actions over bounded HTTP and returns the
+ * results as compact JSON for the IPC reply. */
 #define _POSIX_C_SOURCE 200809L
 #include "rpc.h"
 #include <upnp.h>
@@ -14,6 +17,15 @@ typedef struct {
 	int valid;
 } writer;
 
+/**
+ * @brief Appends formatted text to a bounded JSON writer.
+ *
+ * Once an append does not fit, the writer is marked invalid and all later
+ * appends are ignored.
+ *
+ * @param w Writer to append to.
+ * @param fmt printf-style format string, followed by its arguments.
+ */
 static void emit(writer *w, const char *fmt, ...)
 {
 	if (!w->valid)
@@ -28,6 +40,15 @@ static void emit(writer *w, const char *fmt, ...)
 		w->used += (size_t)n;
 }
 
+/**
+ * @brief Appends a string to the writer as a JSON string literal.
+ *
+ * Escapes '"' and '\\' and writes control characters as \u00XX; other
+ * bytes, including UTF-8 sequences, are copied unchanged.
+ *
+ * @param w Writer to append to.
+ * @param s NUL-terminated string.
+ */
 static void string(writer *w, const char *s)
 {
 	emit(w, "\"");
@@ -42,6 +63,11 @@ static void string(writer *w, const char *s)
 	emit(w, "\"");
 }
 
+/**
+ * @brief Returns CLOCK_MONOTONIC time in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point.
+ */
 static uint64_t now(void)
 {
 	struct timespec t;
@@ -49,11 +75,25 @@ static uint64_t now(void)
 	return (uint64_t)t.tv_sec * 1000 + (unsigned)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Returns the text of a named child element.
+ *
+ * @param n Parent element.
+ * @param key Local name of the child.
+ * @return Text owned by the document, or "" when absent; never NULL.
+ */
 static const char *text(IXML_Node *n, const char *key)
 {
 	return sbupnp_text(sbupnp_child(n, key));
 }
 
+/**
+ * @brief Parses a decimal string that must fit in 32 bits.
+ *
+ * @param s Text to parse, or NULL.
+ * @param out Receives the value on success.
+ * @return 1 on success, 0 for NULL, empty, non-digit or overflowing input.
+ */
 static int number(const char *s, unsigned *out)
 {
 	uint64_t n = 0;
@@ -69,6 +109,22 @@ static int number(const char *s, unsigned *out)
 	return 1;
 }
 
+/**
+ * @brief Sends one SOAP action to a server's control URL and parses the reply.
+ *
+ * Wraps the serialized action (without its XML declaration) in a SOAP
+ * envelope and posts it with libupnp's HTTP client. The control URL must
+ * pass the URL policy for the server's location. Only a 200 response of at
+ * most SBUPNP_XML_MAX bytes, read completely within 10 seconds, is parsed
+ * with sbupnp_xml().
+ *
+ * @param s Server whose control URL and service type are used.
+ * @param action Action name for the SOAPAction header.
+ * @param request Action document built with UpnpMakeAction/UpnpAddToAction;
+ *                not freed.
+ * @return Response document to free with ixmlDocument_free(), or NULL on any
+ *         failure.
+ */
 static IXML_Document *
 soap(const sbupnp_server *s, const char *action, IXML_Document *request)
 {
@@ -157,6 +213,17 @@ done:
 	return response;
 }
 
+/**
+ * @brief Finds the "<action>Response" element in a SOAP response.
+ *
+ * The envelope must use the SOAP 1.1 namespace and the response element the
+ * service type as its namespace.
+ *
+ * @param d Parsed SOAP response.
+ * @param action Action name.
+ * @param service Expected service type URN.
+ * @return The response element, or NULL when the structure does not match.
+ */
 static IXML_Node *
 result(IXML_Document *d, const char *action, const char *service)
 {
@@ -178,6 +245,18 @@ result(IXML_Document *d, const char *action, const char *service)
 	return ns && !strcmp(ns, service) ? r : NULL;
 }
 
+/**
+ * @brief Calls an argument-less action and returns one output argument.
+ *
+ * Used for GetSearchCapabilities, GetSortCapabilities and GetSystemUpdateID.
+ *
+ * @param s Server to call.
+ * @param action Action name.
+ * @param key Name of the output argument.
+ * @param out Receives the argument text on success.
+ * @param cap Size of out in bytes.
+ * @return 1 on success, 0 when the call fails or the value does not fit.
+ */
 static int scalar(const sbupnp_server *s,
 		  const char *action,
 		  const char *key,
@@ -206,6 +285,15 @@ static int scalar(const sbupnp_server *s,
 	return ok;
 }
 
+/**
+ * @brief Appends one item record to the writer as a JSON object.
+ *
+ * The field order is relied upon by sbupnp_rpc(), which searches for
+ * "\"container\":true,\"searchable\":true" in the output.
+ *
+ * @param w Writer to append to.
+ * @param i Item to serialize.
+ */
 static void item(writer *w, const sbupnp_item *i)
 {
 	emit(w, "{\"id\":");
@@ -237,6 +325,27 @@ static void item(writer *w, const sbupnp_item *i)
 	     (unsigned long long)i->size);
 }
 
+/**
+ * @brief Executes one ContentDirectory request and writes a JSON reply.
+ *
+ * Supports capabilities, the system update ID, Browse (children or
+ * metadata) and Search. The request's generation must match the server's,
+ * so a changed server is never queried with stale ids. Search requires a
+ * supported property and a container that BrowseMetadata reports as
+ * searchable (checked with a recursive metadata request). Sorting accepts
+ * one +/- property listed in SortCaps. Browse/Search replies are checked for
+ * consistent counts and decoded with sbupnp_didl(). Runs only in the worker
+ * process.
+ *
+ * @param s Server to query, or NULL when it is no longer registered.
+ * @param r Request from the IPC client.
+ * @param out Receives the NUL-terminated JSON reply (an error object on
+ *            failure).
+ * @param cap Size of out in bytes.
+ * @return HTTP-style status: 200 on success, 400 for an unsupported request,
+ *         409 when the server changed or is gone, 502 for an invalid or
+ *         missing server response.
+ */
 unsigned sbupnp_rpc(const sbupnp_server *s,
 		    const sb_upnp_request *r,
 		    char *out,

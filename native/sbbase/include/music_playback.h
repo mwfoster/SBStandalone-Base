@@ -1,3 +1,6 @@
+/* Native Music playback controller: queue, resource IPC, physical-owner
+ * arbitration, SlimProto stream control and LMS status pages. */
+
 #ifndef SB_MUSIC_PLAYBACK_H
 #define SB_MUSIC_PLAYBACK_H
 #include "music_file.h"

@@ -1,3 +1,5 @@
+/* sbupnp control-socket IPC: request encoding/decoding, reply headers and
+ * same-user AF_UNIX SOCK_SEQPACKET listen/connect/accept helpers. */
 #define _GNU_SOURCE
 #include "upnp_ipc.h"
 #include <sys/socket.h>
@@ -9,12 +11,24 @@
 #include <string.h>
 #include <stdlib.h>
 
+/**
+ * @brief Stores a 64-bit value in big-endian byte order.
+ *
+ * @param p Destination; 8 bytes are written.
+ * @param v Value to store.
+ */
 static void put(unsigned char *p, uint64_t v)
 {
 	for (unsigned i = 0; i < 8; i++)
 		p[i] = (unsigned char)(v >> (56 - 8 * i));
 }
 
+/**
+ * @brief Loads a 64-bit big-endian value.
+ *
+ * @param p Source; 8 bytes are read.
+ * @return The decoded value.
+ */
 static uint64_t get(const unsigned char *p)
 {
 	uint64_t v = 0;
@@ -23,6 +37,15 @@ static uint64_t get(const unsigned char *p)
 	return v;
 }
 
+/**
+ * @brief Makes a new descriptor close-on-exec and non-blocking.
+ *
+ * Convenient for wrapping socket()/accept() results directly.
+ *
+ * @param fd Descriptor to configure; negative values pass through.
+ * @return fd on success, or -1 when fd was negative or fcntl() failed (fd
+ *         is closed in that case).
+ */
 static int flags(int fd)
 {
 	if (fd < 0)
@@ -35,6 +58,21 @@ static int flags(int fd)
 	return fd;
 }
 
+/**
+ * @brief Encodes a control request into its fixed-size wire form.
+ *
+ * Layout: "SBUPNP1\0", then big-endian request, session, generation,
+ * operation, offset and limit at bytes 8-55, then from byte 64 the server,
+ * object, field, text and sort strings, each as an 8-byte length followed
+ * by the bytes without a terminator. Unused bytes are zero.
+ *
+ * @param r Request; request and session must be non-zero, operation a
+ *          known SB_UPNP_* value, limit at most 50 and every string
+ *          NUL-terminated within its field.
+ * @param out Receives SB_UPNP_REQUEST_BYTES bytes (may be partly written
+ *            on failure).
+ * @return 1 on success, 0 when the request is invalid.
+ */
 int sb_upnp_encode(const sb_upnp_request *r,
 		   unsigned char out[SB_UPNP_REQUEST_BYTES])
 {
@@ -68,6 +106,19 @@ int sb_upnp_encode(const sb_upnp_request *r,
 	return 1;
 }
 
+/**
+ * @brief Decodes and validates a fixed-size control request.
+ *
+ * Rejects a wrong size or magic, zero request or session IDs, unknown
+ * operations, offset above UINT32_MAX - 50, limit above 50, and strings
+ * that are too long for their field, overrun the buffer or contain NUL.
+ *
+ * @param p Received bytes.
+ * @param n Number of bytes received; must equal SB_UPNP_REQUEST_BYTES.
+ * @param r Receives the request with NUL-terminated strings; zeroed first
+ *          once the magic matches.
+ * @return 1 when the request is valid, 0 otherwise.
+ */
 int sb_upnp_decode(const unsigned char *p, size_t n, sb_upnp_request *r)
 {
 	if (n != SB_UPNP_REQUEST_BYTES || memcmp(p, "SBUPNP1\0", 8))
@@ -105,6 +156,12 @@ int sb_upnp_decode(const unsigned char *p, size_t n, sb_upnp_request *r)
 	return 1;
 }
 
+/**
+ * @brief Checks that the peer of a Unix socket runs as the effective user.
+ *
+ * @param fd Connected AF_UNIX socket.
+ * @return 1 when SO_PEERCRED reports the same uid, 0 otherwise.
+ */
 int sb_upnp_peer(int fd)
 {
 	struct ucred c;
@@ -113,6 +170,13 @@ int sb_upnp_peer(int fd)
 	       n == sizeof c && c.uid == geteuid();
 }
 
+/**
+ * @brief Fills a Unix socket address for a path.
+ *
+ * @param path Socket path; NULL or too long for sun_path fails.
+ * @param a Address to initialise.
+ * @return 1 on success, 0 on failure.
+ */
 static int address(const char *path, struct sockaddr_un *a)
 {
 	if (!path || strlen(path) >= sizeof a->sun_path)
@@ -123,6 +187,16 @@ static int address(const char *path, struct sockaddr_un *a)
 	return 1;
 }
 
+/**
+ * @brief Ensures the parent directory of a socket path is private.
+ *
+ * Creates the parent (one level only) with mode 0700 if missing. An
+ * existing directory is not repaired.
+ *
+ * @param path Socket path; must contain a "/" after its first character.
+ * @return 1 when the parent is a real directory (not a symlink) owned by
+ *         the effective user with no group or other permissions, else 0.
+ */
 static int directory(const char *path)
 {
 	char parent[108];
@@ -140,6 +214,14 @@ static int directory(const char *path)
 	       s.st_uid == geteuid() && !(s.st_mode & 0077);
 }
 
+/**
+ * @brief Connects to the sbupnp control socket.
+ *
+ * @param path Socket path, normally SB_UPNP_SOCKET.
+ * @return Non-blocking, close-on-exec connected descriptor owned by the
+ *         caller, or -1 when the path is invalid, connect() fails (errno
+ *         set) or the peer runs as another user.
+ */
 int sb_upnp_connect(const char *path)
 {
 	struct sockaddr_un a;
@@ -155,6 +237,17 @@ int sb_upnp_connect(const char *path)
 	return fd;
 }
 
+/**
+ * @brief Creates the sbupnp control socket listener.
+ *
+ * Refuses to start when another listener answers on path. A stale socket
+ * is replaced only if it is a socket owned by the effective user. The new
+ * socket is chmod 0600 inside a private 0700 directory, with backlog 4.
+ *
+ * @param path Socket path, normally SB_UPNP_SOCKET.
+ * @return Non-blocking, close-on-exec listening descriptor owned by the
+ *         caller, or -1 (errno EADDRINUSE when a listener is live).
+ */
 int sb_upnp_listen(const char *path)
 {
 	struct sockaddr_un a;
@@ -185,6 +278,14 @@ int sb_upnp_listen(const char *path)
 	return fd;
 }
 
+/**
+ * @brief Accepts a control connection from a same-user peer.
+ *
+ * @param listener Listener from sb_upnp_listen().
+ * @return Non-blocking, close-on-exec connected descriptor owned by the
+ *         caller, or -1 when accept() fails or the peer is another user
+ *         (that connection is closed).
+ */
 int sb_upnp_accept(int listener)
 {
 	int fd = flags(accept(listener, NULL, NULL));
@@ -195,6 +296,18 @@ int sb_upnp_accept(int listener)
 	return fd;
 }
 
+/**
+ * @brief Writes a 40-byte reply header.
+ *
+ * Layout: "SBUPNR1\0", then big-endian request, session, status and
+ * payload size.
+ *
+ * @param p Destination; 40 bytes are written.
+ * @param request Request ID being answered.
+ * @param session Session ID of the request.
+ * @param status HTTP-like status code (at most 599 to be accepted).
+ * @param size Number of payload bytes following the header.
+ */
 void sb_upnp_header(unsigned char *p,
 		    uint64_t request,
 		    uint64_t session,
@@ -209,6 +322,19 @@ void sb_upnp_header(unsigned char *p,
 	put(p + 32, size);
 }
 
+/**
+ * @brief Validates a reply header against the request it answers.
+ *
+ * @param p Received reply bytes.
+ * @param n Number of bytes received, header included.
+ * @param request Expected request ID.
+ * @param session Expected session ID.
+ * @param status Receives the status code on success.
+ * @param size Receives the payload size (n - 40) on success.
+ * @return 1 when the magic and IDs match, status is at most 599 and the
+ *         declared size equals the payload actually received (at most
+ *         SB_UPNP_REPLY_MAX); 0 otherwise.
+ */
 int sb_upnp_response(const unsigned char *p,
 		     size_t n,
 		     uint64_t request,

@@ -1,3 +1,5 @@
+/* Network interface selection for sbupnp: picks the LAN interface for SSDP
+ * and counts failed presence checks so the supervisor can restart sbupnp. */
 #define _GNU_SOURCE
 #include "netif.h"
 #include "core.h"
@@ -7,6 +9,19 @@
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Tells whether an interface may carry sbupnp's SSDP traffic.
+ *
+ * The interface must be up and multicast-capable, not loopback or
+ * point-to-point, and not a tunnel (tun, tap, wg, tailscale), so OpenVPN and
+ * routed overlays never become the SSDP LAN. Its address must pass the UPnP
+ * URL policy (private or link-local IPv4).
+ *
+ * @param name Interface name.
+ * @param flags Interface flags (IFF_*).
+ * @param ipv4 Interface address in dotted-quad form.
+ * @return 1 when allowed, 0 otherwise or when an argument is NULL.
+ */
 int sbupnp_interface_allowed(const char *name, unsigned flags, const char *ipv4)
 {
 	char url[64];
@@ -24,6 +39,15 @@ int sbupnp_interface_allowed(const char *name, unsigned flags, const char *ipv4)
 	return sbupnp_url(url, NULL);
 }
 
+/**
+ * @brief Finds the first allowed IPv4 interface, optionally by name.
+ *
+ * @param requested Interface name to require, or NULL to accept any allowed
+ *                  interface.
+ * @param name Receives the chosen interface name.
+ * @param capacity Size of name in bytes.
+ * @return 1 when an interface was found, 0 otherwise.
+ */
 int sbupnp_choose_interface(const char *requested, char *name, size_t capacity)
 {
 	struct ifaddrs *addresses = NULL;
@@ -50,6 +74,18 @@ int sbupnp_choose_interface(const char *requested, char *name, size_t capacity)
 	return found;
 }
 
+/**
+ * @brief Counts consecutive failed interface presence checks.
+ *
+ * Used by the 5-second interface check. A successful check resets the
+ * count; the count stops at SBUPNP_IFACE_MAX_FAILURES.
+ *
+ * @param failures Failure counter, updated in place; NULL returns 0.
+ * @param present Non-zero when the interface is present.
+ * @return Non-zero once SBUPNP_IFACE_MAX_FAILURES consecutive checks failed,
+ *         meaning the daemon must exit for a supervisor restart instead of
+ *         wedging in place; 0 otherwise.
+ */
 int sbupnp_iface_account(unsigned *failures, int present)
 {
 	if (!failures)

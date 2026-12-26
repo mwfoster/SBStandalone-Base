@@ -1,3 +1,4 @@
+/* Remembered-browser session persistence; included by auth.c. */
 /* Only hashes of explicitly remembered browser credentials reach disk. */
 static int remembered_store_present;
 #ifndef _WIN32
@@ -7,6 +8,20 @@ static int remembered_store_present;
 #include <sys/stat.h>
 #include <unistd.h>
 
+/**
+ * @brief Opens the directory that holds the remembered-browser store.
+ *
+ * Uses $SBWEBSERVER_CONFIG_DIR or /mnt/storage/sbwebserver. The configured
+ * path is trusted launcher input and may be the firmware's managed
+ * /mnt/storage/standalonebase -> /etc alias, so it is resolved once with
+ * realpath() and the real directory is then opened with O_NOFOLLOW and
+ * validated. Credential files below it still never follow symlinks.
+ *
+ * @param create Nonzero to create the directory (mode 0700) if missing.
+ * @return Directory descriptor owned by the caller, or -1 when it cannot be
+ *         created, resolved or opened, or is not owned by the effective user
+ *         or is group/world writable.
+ */
 static int session_directory(int create)
 {
 	const char *dir = getenv("SBWEBSERVER_CONFIG_DIR");
@@ -32,6 +47,15 @@ static int session_directory(int create)
 	return fd;
 }
 
+/**
+ * @brief Atomically writes the hashes of remembered sessions to disk.
+ *
+ * Writes "SBREMEMBER1" plus one hex hash per line to a random temporary
+ * file, fsyncs it, renames it to remembered-browsers.conf and fsyncs the
+ * directory. The temporary file is removed on failure.
+ *
+ * @return 1 on success, 0 on any failure.
+ */
 static int save_sessions(void)
 {
 	int dir = session_directory(1);
@@ -106,6 +130,14 @@ static int save_sessions(void)
 	return ok;
 }
 
+/**
+ * @brief Loads remembered session hashes from remembered-browsers.conf.
+ *
+ * Sets remembered_store_present when the file exists even if it is later
+ * rejected. The file must be a regular, single-link file owned by the
+ * effective user with no group/other permissions and a valid format;
+ * otherwise nothing is loaded. Loaded sessions get serials 1..count.
+ */
 static void load_sessions(void)
 {
 	remembered_store_present = 0;
@@ -175,11 +207,19 @@ static void load_sessions(void)
 	memset(data, 0, sizeof data);
 }
 #else
+/**
+ * @brief Stub for platforms without session persistence.
+ *
+ * @return Always 0 (not saved).
+ */
 static int save_sessions(void)
 {
 	return 0;
 }
 
+/**
+ * @brief Stub for platforms without session persistence; does nothing.
+ */
 static void load_sessions(void)
 {
 }

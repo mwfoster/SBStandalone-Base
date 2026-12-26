@@ -22,6 +22,17 @@ static struct {
 
 static pthread_mutex_t renderer_configuration = PTHREAD_MUTEX_INITIALIZER;
 
+/**
+ * @brief Escapes a string for use inside a JSON string literal.
+ *
+ * Escapes '"' and '\\' and writes control characters as \u00XX. Quotes are
+ * not added.
+ *
+ * @param in NUL-terminated input.
+ * @param out Receives the NUL-terminated escaped text.
+ * @param capacity Size of out in bytes.
+ * @return 1 on success, 0 when the result does not fit.
+ */
 static int escape_json(const char *in, char *out, size_t capacity)
 {
 	size_t used = 0;
@@ -47,6 +58,22 @@ static int escape_json(const char *in, char *out, size_t capacity)
 	return 1;
 }
 
+/**
+ * @brief Sends one networkmusic command to sbbase's authenticated adapter.
+ *
+ * Reads the 64-character token from the "token" file next to the IPC socket
+ * and posts a JSON-RPC style request to http://127.0.0.1:9000/api/network-
+ * music with the X-Standalone-UPnP header. Only a 200 reply that fits in out
+ * and arrives within about 3 seconds counts as success.
+ *
+ * @param op Operation name, e.g. "renderplay" or "rendercontrol".
+ * @param command Command argument, or NULL for none.
+ * @param value Value argument, or NULL for none.
+ * @param uri Stream URI, or NULL for none; JSON-escaped here.
+ * @param out Receives the NUL-terminated response body.
+ * @param capacity Size of out in bytes.
+ * @return 1 on success, 0 on failure.
+ */
 static int base_call(const char *op,
 		     const char *command,
 		     const char *value,
@@ -133,6 +160,17 @@ done:
 	return ok;
 }
 
+/**
+ * @brief Finds the value of a key in flat JSON text.
+ *
+ * A plain substring search for "\"name\":"; no JSON parsing or nesting
+ * awareness.
+ *
+ * @param json JSON text.
+ * @param name Key name.
+ * @return Pointer to the text right after the colon, or "" when the key is
+ *         absent; never NULL.
+ */
 static const char *json_value(const char *json, const char *name)
 {
 	char key[64];
@@ -141,6 +179,14 @@ static const char *json_value(const char *json, const char *name)
 	return p ? p + strlen(key) : "";
 }
 
+/**
+ * @brief Updates the cached renderer state from sbbase.
+ *
+ * The caller must hold renderer.lock. Calls "renderstate" and stores the
+ * transport state (one of the four AVTransport states; STOPPED otherwise),
+ * position, duration and volume. When the call fails, the renderer is
+ * marked unavailable and reported as stopped.
+ */
 static void renderer_refresh(void)
 {
 	char out[8192];
@@ -163,6 +209,12 @@ static void renderer_refresh(void)
 	renderer.volume = atoi(json_value(out, "volume"));
 }
 
+/**
+ * @brief Formats a duration as UPnP "H:MM:SS" text.
+ *
+ * @param out Receives the text (32 bytes).
+ * @param ms Duration in milliseconds; fractions of a second are dropped.
+ */
 static void time_text(char out[32], uint64_t ms)
 {
 	uint64_t seconds = ms / 1000;
@@ -174,6 +226,16 @@ static void time_text(char out[32], uint64_t ms)
 		 (unsigned)(seconds % 60));
 }
 
+/**
+ * @brief Escapes text for an XML attribute value.
+ *
+ * Escapes '&', '<', '>' and '"'.
+ *
+ * @param s NUL-terminated input.
+ * @param out Receives the NUL-terminated escaped text.
+ * @param cap Size of out in bytes.
+ * @return 1 on success, 0 when the result does not fit.
+ */
 static int xml_text(const char *s, char *out, size_t cap)
 {
 	size_t used = 0;
@@ -196,6 +258,16 @@ static int xml_text(const char *s, char *out, size_t cap)
 	return 1;
 }
 
+/**
+ * @brief Builds a LastChange event document from the cached renderer state.
+ *
+ * The caller must hold renderer.lock.
+ *
+ * @param rendering_control Non-zero for the RenderingControl event (volume
+ *                          and mute), zero for the AVTransport event.
+ * @return malloc'd XML text the caller must free, or NULL when memory runs
+ *         out or the URI or metadata do not fit.
+ */
 static char *renderer_change(int rendering_control)
 {
 	char *out = malloc(65536);
@@ -246,6 +318,13 @@ static char *renderer_change(int rendering_control)
 	return out;
 }
 
+/**
+ * @brief Returns the text of a named argument of a SOAP action request.
+ *
+ * @param request Incoming action request.
+ * @param name Argument name.
+ * @return Text owned by the request document, or "" when absent; never NULL.
+ */
 static const char *arg_value(UpnpActionRequest *request, const char *name)
 {
 	IXML_Node *root = ixmlNode_getFirstChild(
@@ -253,12 +332,29 @@ static const char *arg_value(UpnpActionRequest *request, const char *name)
 	return sbupnp_text(sbupnp_child(root, name));
 }
 
+/**
+ * @brief Marks an action request as failed with a UPnP error.
+ *
+ * @param r Action request.
+ * @param code UPnP error code.
+ * @param message Error description.
+ */
 static void fault(UpnpActionRequest *r, int code, const char *message)
 {
 	UpnpActionRequest_set_ErrCode(r, code);
 	UpnpActionRequest_strcpy_ErrStr(r, message);
 }
 
+/**
+ * @brief Adds one output argument to an action response.
+ *
+ * Sets a 501 fault when the argument cannot be added.
+ *
+ * @param r Action request whose response is extended.
+ * @param type Service type URN.
+ * @param name Argument name.
+ * @param value Argument value.
+ */
 static void output(UpnpActionRequest *r,
 		   const char *type,
 		   const char *name,
@@ -276,6 +372,16 @@ static void output(UpnpActionRequest *r,
 	UpnpActionRequest_set_ActionResult(r, response);
 }
 
+/**
+ * @brief Tells whether a control point may make the renderer play a URI.
+ *
+ * The URI must pass the UPnP URL policy and be served either by the
+ * requesting control point itself or by a server in the registry.
+ *
+ * @param uri Requested stream URI.
+ * @param peer Address of the control point.
+ * @return 1 when allowed, 0 otherwise.
+ */
 static int renderer_uri_allowed(const char *uri,
 				const struct sockaddr_storage *peer)
 {
@@ -300,6 +406,22 @@ static int renderer_uri_allowed(const char *uri,
 	return allowed;
 }
 
+/**
+ * @brief libupnp device callback for renderer subscriptions and actions.
+ *
+ * Runs on SDK threads under renderer.lock. Accepts GENA subscriptions with
+ * the current LastChange (or ConnectionManager state variables). Implements
+ * the AVTransport, RenderingControl and ConnectionManager actions the
+ * renderer supports; SetAVTransportURI accepts only allowed MP3 URIs with
+ * matching DIDL-Lite metadata, and playback, pause, stop and volume are
+ * forwarded to sbbase through base_call(). Seek, Next and Previous are
+ * refused. Errors are reported as UPnP faults on the request.
+ *
+ * @param type SDK event type.
+ * @param data UpnpSubscriptionRequest or UpnpActionRequest.
+ * @param cookie Registration cookie; unused.
+ * @return Always 0.
+ */
 static int renderer_event(Upnp_EventType type, void *data, void *cookie)
 {
 	(void)cookie;
@@ -624,6 +746,13 @@ done:
 	return 0;
 }
 
+/**
+ * @brief Disables the renderer, stops playback and unregisters the device.
+ *
+ * Clears the current URI and metadata. When a device was registered, sends
+ * a stop command to sbbase and unregisters the root device outside the
+ * renderer lock.
+ */
 static void renderer_shutdown(void)
 {
 	pthread_mutex_lock(&renderer.lock);
@@ -644,6 +773,22 @@ static void renderer_shutdown(void)
 	}
 }
 
+/**
+ * @brief Enables or disables the UPnP MediaRenderer device.
+ *
+ * Any existing renderer is shut down first. To enable, the request carries
+ * "1" in text, a lowercase "uuid:" UDN of 41 characters in server and a
+ * friendly name of at most 64 characters in object. The SCPD files are
+ * written to a private "renderer" directory next to the socket, which must
+ * be owned by this user with mode 0700, and the device description is
+ * registered and advertised.
+ *
+ * @param r Configuration request.
+ * @param socket IPC socket path; the renderer directory and token are
+ *               located next to it.
+ * @return 200 on success, 400 for an invalid request, 503 when the directory,
+ *         files or device registration fail.
+ */
 static unsigned renderer_configure(const sb_upnp_request *r, const char *socket)
 {
 	if (strcmp(r->text, "0") && strcmp(r->text, "1"))
@@ -765,6 +910,14 @@ static unsigned renderer_configure(const sb_upnp_request *r, const char *socket)
 	return 200;
 }
 
+/**
+ * @brief Polls sbbase and sends renderer events when the state changed.
+ *
+ * Called from the discovery thread; does nothing unless the renderer is
+ * enabled and at least 2 seconds have passed since the last poll. Sends an
+ * AVTransport LastChange when the transport state changed or the URI was
+ * set, and a RenderingControl LastChange when the volume changed.
+ */
 static void renderer_tick(void)
 {
 	pthread_mutex_lock(&renderer.lock);

@@ -1,3 +1,5 @@
+/* Trust and platform policy for the sbterminal helper: root-controlled file
+ * checks and detection of the supported SqueezeOS local-files login setup. */
 #ifndef SBT_POLICY_H
 #define SBT_POLICY_H
 #include <unistd.h>
@@ -9,6 +11,17 @@
 #include <limits.h>
 #include "diagnostic.h"
 
+/**
+ * @brief Checks that every directory containing a path is root-controlled.
+ *
+ * Each ancestor directory, including "/", must be a directory owned by
+ * root without group or world write permission, so no unprivileged user
+ * can replace the file.
+ *
+ * @param path Absolute file path.
+ * @return 1 when all ancestors are trusted, 0 otherwise (including NULL,
+ *         relative or overlong paths).
+ */
 static inline int sbt_trusted_parents(const char *path)
 {
 	char parent[PATH_MAX];
@@ -33,6 +46,17 @@ static inline int sbt_trusted_parents(const char *path)
 	}
 }
 
+/**
+ * @brief Checks that a file is root-controlled along both its paths.
+ *
+ * The file must be a regular file owned by root without group/world write
+ * permission (and without any world access when secret is set), and both
+ * the given path and its realpath() must have trusted ancestors.
+ *
+ * @param path Absolute file path.
+ * @param secret Non-zero to also forbid world read/write/execute.
+ * @return 1 when trusted, 0 otherwise.
+ */
 static inline int sbt_trusted(const char *path, int secret)
 {
 	struct stat st;
@@ -43,6 +67,18 @@ static inline int sbt_trusted(const char *path, int secret)
 	       sbt_trusted_parents(resolved);
 }
 
+/**
+ * @brief Verifies that the host uses the supported SqueezeOS login setup.
+ *
+ * Requires /bin/login to be a BusyBox symlink, trusted
+ * /etc/squeezeos.version and /etc/passwd, no PAM configuration, and an
+ * nsswitch.conf (if present) that is trusted and uses only "files" for
+ * passwd, shadow and group.
+ *
+ * @return SBT_OK when supported, otherwise SBT_E_ENV_LOGIN,
+ *         SBT_E_ENV_VERSION, SBT_E_ENV_PASSWD, SBT_E_ENV_PAM or
+ *         SBT_E_ENV_NSS.
+ */
 static inline sbt_reason sbt_platform_reason(void)
 {
 	/* Refuse generic/PAM hosts: this adapter is for the verified
@@ -99,15 +135,28 @@ static inline sbt_reason sbt_platform_reason(void)
 	return SBT_OK;
 }
 
+/**
+ * @brief Reports whether the platform policy accepts this host.
+ *
+ * @return 1 when sbt_platform_reason() returns SBT_OK, else 0.
+ */
 static inline int sbt_platform_policy(void)
 {
 	return sbt_platform_reason() == SBT_OK;
 }
 
-/* Observed factory SqueezeOS profile, not a generic relaxation of shadow
- * trust. Read permission is not a BusyBox account-denial policy. Accept the
- * factory 0644 file only on this verified profile, with unchanged ownership,
- * canonical-parent integrity and no group/world write access. Never chmod it.
+/**
+ * @brief Decides whether /etc/shadow may be used for authentication.
+ *
+ * A trusted file without world access is always accepted. Otherwise only
+ * the observed factory SqueezeOS profile is accepted, not as a generic
+ * relaxation of shadow trust: read permission is not a BusyBox
+ * account-denial policy, so the factory 0644 root:root file is allowed
+ * only on firmware "9.0.2 r17160", with unchanged ownership,
+ * canonical-parent integrity and no group/world write access. The file is
+ * never chmodded.
+ *
+ * @return 1 when /etc/shadow is trusted, 0 otherwise.
  */
 static inline int sbt_shadow_trusted(void)
 {

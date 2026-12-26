@@ -6,8 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 
-/** Parse an isolated fixture and assert its expected acceptance.
- * @param source Fixture; accepted expected boolean. Returns parsed view.
+/**
+ * @brief Parses a playlist fixture and asserts whether it is accepted.
+ *
+ * The fixture is copied into a static buffer because hls_parse() modifies
+ * its input; the returned view points into that buffer and is overwritten
+ * by the next call.
+ *
+ * @param source NUL-terminated playlist text, at most HLS_MANIFEST bytes.
+ * @param accepted Nonzero when hls_parse() is expected to succeed.
+ * @return The parsed playlist (meaningful only when accepted).
  */
 static hls_playlist parse(const char *source, int accepted)
 {
@@ -19,8 +27,17 @@ static hls_playlist parse(const char *source, int accepted)
 	return p;
 }
 
-/** Count complete emitted frames.
- * @param context Counter; data/size frame; codec actual format. Returns zero.
+/**
+ * @brief Counts each complete audio frame emitted by the HLS framer.
+ *
+ * Asserts that every frame starts with a sync byte, is at least 7 bytes and
+ * is tagged as AAC or MP3.
+ *
+ * @param context Pointer to the unsigned frame counter to increment.
+ * @param data Frame bytes.
+ * @param size Frame length in bytes.
+ * @param codec Codec detected for the frame (HLS_AAC or HLS_MP3).
+ * @return Always 0 so framing continues.
  */
 static int
 emit(void *context, const unsigned char *data, size_t size, int codec)
@@ -31,8 +48,19 @@ emit(void *context, const unsigned char *data, size_t size, int codec)
 	return 0;
 }
 
-/** Validate parser bounds, deterministic selection, framing and config changes.
- * @return Test process status.
+/**
+ * @brief Verifies HLS playlist parsing, URL resolution and audio framing.
+ *
+ * Checks media-playlist fields; rejection of non-HLS, missing or zero
+ * target durations, overflowing sequences, fMP4 maps, encryption, byte
+ * ranges, video-only variants, exponent durations and too many segments;
+ * lowest-bandwidth audio variant and default audio rendition selection;
+ * relative URL resolution and refusal of file:, credential and non-default
+ * port URLs; ADTS frames fed byte by byte, ID3 skipping, oversized ID3 and
+ * sample-rate changes; rejection of MP4 input. Ends with a deterministic
+ * random-input sweep through the ADTS and TS parsers for sanitizer builds.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
  */
 int main(void)
 {

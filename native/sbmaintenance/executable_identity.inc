@@ -14,6 +14,18 @@ typedef struct {
 	const char *failure;
 } executable_proof;
 
+/**
+ * @brief Checks that the process maps its executable from the hashed inode.
+ *
+ * Every executable mapping named after the process executable must refer to
+ * proof->file's device and inode, and at least one must exist. Input is
+ * bounded to 4096 lines and 256 KiB.
+ *
+ * @param pid Process ID whose /proc/<pid>/maps is read.
+ * @param proof Proof with process.exe and file filled; receives failure and
+ *              mapping_error on failure.
+ * @return 1 when the mapping correlates, else 0.
+ */
 static int executable_maps(uint64_t pid, executable_proof *proof)
 {
 	char path[64], line[2048];
@@ -91,6 +103,11 @@ static int executable_maps(uint64_t pid, executable_proof *proof)
 	return ok;
 }
 
+/**
+ * @brief Returns the monotonic clock in microseconds.
+ *
+ * @return Microseconds from CLOCK_MONOTONIC, or 0 on error.
+ */
 static uint64_t executable_clock(void)
 {
 	struct timespec t;
@@ -99,6 +116,17 @@ static uint64_t executable_clock(void)
 	return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
+/**
+ * @brief Hashes an executable through an open descriptor.
+ *
+ * Requires a trusted regular file of 1 byte to 2 MiB, reads it from offset 0
+ * and fails if the file changed while hashing.
+ *
+ * @param fd Open descriptor for the executable; its offset is changed.
+ * @param proof Receives file metadata, bytes, digest, and on failure the
+ *              failure reason and errno fields.
+ * @return 1 on success, 0 on failure.
+ */
 static int executable_hash(int fd, executable_proof *proof)
 {
 	struct stat before, after;
@@ -164,6 +192,24 @@ static int executable_hash(int fd, executable_proof *proof)
 	return 1;
 }
 
+/**
+ * @brief Proves that a live service process runs the expected executable bytes.
+ *
+ * Opens /proc/<pid>/exe, hashes it, compares size and SHA-256, optionally
+ * rehashes after a pause through the same descriptor (pin), then correlates
+ * the live exe inode and mappings with the hashed file and re-checks the
+ * process identity. Only full correlation yields level 1; anything else
+ * remains level 3.
+ *
+ * @param pid Service process ID.
+ * @param start Expected process start time.
+ * @param parent Expected parent PID, or negative to skip the check.
+ * @param size Expected file size, or 0 to skip the check.
+ * @param expected Expected SHA-256 as 64 lowercase hex digits.
+ * @param pin Nonzero to rehash after a pause.
+ * @param proof Receives the full proof, including failure reason and timing.
+ * @return 1 when the proof reached level 1, else 0.
+ */
 static int executable_inspect(uint64_t pid,
 			      uint64_t start,
 			      int64_t parent,
@@ -317,6 +363,18 @@ done:
 	return proof->level == 1;
 }
 
+/**
+ * @brief Implements "inspect-exe"/"inspect-pin": prints an executable proof
+ * as JSON.
+ *
+ * @param pid Service process ID.
+ * @param start Expected process start time.
+ * @param parent Expected parent PID, or negative to skip the check.
+ * @param size Expected file size, or 0 to skip the check.
+ * @param sha Expected SHA-256 as 64 lowercase hex digits.
+ * @param pin Nonzero to rehash after a pause.
+ * @return 0 when the proof reached level 1, 2 otherwise.
+ */
 static int executable_report(uint64_t pid,
 			     uint64_t start,
 			     int64_t parent,

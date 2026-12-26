@@ -14,11 +14,34 @@
 #include <poll.h>
 #include <unistd.h>
 
+/**
+ * @brief Checks that a string is a 32-character lower-case hex identifier.
+ *
+ * @param s String to check; NULL is rejected.
+ * @return 1 when s is a valid profile identifier, otherwise 0.
+ */
 int vpn_id(const char *s)
 {
 	return s && strlen(s) == 32 && strspn(s, "0123456789abcdef") == 32;
 }
 
+/**
+ * @brief Verifies that every component of a directory path is trustworthy.
+ *
+ * Walks the absolute path one component at a time with openat() and
+ * O_NOFOLLOW, so no symlink is followed, and rejects "." and "..". Each
+ * directory must be owned by root or the effective user and must not be
+ * group- or world-writable unless it is root-owned and sticky. The only
+ * symlink allowed is the firmware alias /mnt/storage/standalonebase, and
+ * only when it is root-owned and points at /etc/standalonebase; both
+ * physical trees are still checked normally.
+ *
+ * @param path    Absolute directory path, at most 511 characters.
+ * @param private Non-zero to also create the final component with mode
+ *                0700 if missing and require that it is owned by the
+ *                effective user with no group or other permissions.
+ * @return 0 when the path is trusted, -1 otherwise.
+ */
 static int trusted_dir(const char *path, int private)
 {
 	if (!path || path[0] != '/' || strlen(path) > 511)
@@ -88,16 +111,39 @@ static int trusted_dir(const char *path, int private)
 	return 0;
 }
 
+/**
+ * @brief Ensures a private directory exists on a trusted path.
+ *
+ * Creates the last component with mode 0700 when it is missing.
+ *
+ * @param path Absolute directory path.
+ * @return 0 when the directory is private and trusted, -1 otherwise.
+ */
 int vpn_private_dir(const char *path)
 {
 	return trusted_dir(path, 1);
 }
 
+/**
+ * @brief Checks that an existing directory path is trusted.
+ *
+ * @param path Absolute directory path.
+ * @return 0 when every component passes the ownership and permission
+ *         checks, -1 otherwise.
+ */
 int vpn_trusted_dir(const char *path)
 {
 	return trusted_dir(path, 0);
 }
 
+/**
+ * @brief Opens a private state directory for use with the store helpers.
+ *
+ * The directory is created (0700) if needed and validated first.
+ *
+ * @param p Absolute directory path.
+ * @return Directory descriptor (O_CLOEXEC) owned by the caller, or -1.
+ */
 int vpn_store_open(const char *p)
 {
 	if (vpn_private_dir(p))
@@ -105,6 +151,18 @@ int vpn_store_open(const char *p)
 	return open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
+/**
+ * @brief Reads a private state file into a newly allocated string.
+ *
+ * The file must be a regular file owned by the effective user with no
+ * group or other permissions; symlinks are not followed.
+ *
+ * @param dir   Directory descriptor from vpn_store_open().
+ * @param name  File name inside dir; names with '/' or ".." are rejected.
+ * @param limit Maximum accepted file size in bytes.
+ * @return NUL-terminated contents that the caller must free(), or NULL
+ *         when the file is missing, unsafe, too large or a read fails.
+ */
 char *vpn_store_read(int dir, const char *name, size_t limit)
 {
 	if (strchr(name, '/') || strstr(name, ".."))
@@ -141,6 +199,19 @@ char *vpn_store_read(int dir, const char *name, size_t limit)
 	return s;
 }
 
+/**
+ * @brief Atomically replaces a private state file.
+ *
+ * Writes to a randomly named temporary file (mode 0600), fsyncs it, renames
+ * it over name and fsyncs the directory. Writes larger than 8 KiB also
+ * require 1 MiB of free space beyond the data. The temporary file is
+ * removed on failure.
+ *
+ * @param dir  Directory descriptor from vpn_store_open().
+ * @param name Target file name; names with '/' or ".." are rejected.
+ * @param data NUL-terminated contents, at most VPN_LIMIT bytes.
+ * @return 0 on success, -1 on any failure.
+ */
 int vpn_store_write(int dir, const char *name, const char *data)
 {
 	size_t bytes = strlen(data);
@@ -190,6 +261,14 @@ int vpn_store_write(int dir, const char *name, const char *data)
 	return failed ? -1 : 0;
 }
 
+/**
+ * @brief Removes a state file and makes the removal durable.
+ *
+ * @param dir  Directory descriptor from vpn_store_open().
+ * @param name File name; names with '/' or ".." are rejected.
+ * @return Result of fsync() on dir (0 on success) when the file was removed
+ *         or did not exist; -1 when the name is invalid or unlink fails.
+ */
 int vpn_store_delete(int dir, const char *name)
 {
 	if (strchr(name, '/') || strstr(name, ".."))
@@ -200,6 +279,18 @@ int vpn_store_delete(int dir, const char *name)
 	return fsync(dir);
 }
 
+/**
+ * @brief Builds the client-visible JSON summary of a stored profile.
+ *
+ * Copies a fixed set of descriptive string fields (missing ones become ""),
+ * adds the id and reports only whether a password is configured. The
+ * password copy is wiped before it is freed.
+ *
+ * @param object Stored profile JSON.
+ * @param id     Profile identifier to include as "id".
+ * @return JSON object string that the caller must free(), or NULL when
+ *         allocation fails or the summary would exceed about 3900 bytes.
+ */
 char *vpn_public_profile(struct mg_str object, const char *id)
 {
 	const char *keys[] = {"name",
@@ -244,6 +335,18 @@ char *vpn_public_profile(struct mg_str object, const char *id)
 	return out;
 }
 
+/**
+ * @brief Connects to the manager's SOCK_SEQPACKET control socket.
+ *
+ * The peer is accepted only when SO_PEERCRED reports the same effective
+ * user as this process.
+ *
+ * @param path     Filesystem path of the Unix socket.
+ * @param nonblock Non-zero to put the socket in non-blocking mode before
+ *                 connecting.
+ * @return Connected descriptor owned by the caller, or -1 on failure (the
+ *         descriptor is closed on every failure path).
+ */
 int vpn_rpc_connect(const char *path, int nonblock)
 {
 	struct sockaddr_un sa;
@@ -272,6 +375,18 @@ int vpn_rpc_connect(const char *path, int nonblock)
 	return fd;
 }
 
+/**
+ * @brief Sends one request to the manager and waits for one reply.
+ *
+ * Waits up to 3 s for the socket to become writable and up to 3 s for the
+ * reply; the socket is always closed before returning.
+ *
+ * @param path    Filesystem path of the manager's Unix socket.
+ * @param request NUL-terminated request message.
+ * @return NUL-terminated reply that the caller must free(), or NULL on
+ *         timeout, I/O failure, an empty reply or one larger than
+ *         VPN_LIMIT bytes.
+ */
 char *vpn_rpc(const char *path, const char *request)
 {
 	int fd = vpn_rpc_connect(path, 1);
@@ -303,6 +418,17 @@ char *vpn_rpc(const char *path, const char *request)
 	return out;
 }
 
+/**
+ * @brief Creates a close-on-exec socket with a send buffer of 2*VPN_LIMIT.
+ *
+ * Failures of the fcntl() and setsockopt() adjustments are ignored.
+ *
+ * @param family   Address family passed to socket().
+ * @param type     Socket type passed to socket().
+ * @param protocol Protocol passed to socket().
+ * @param nonblock Non-zero to set O_NONBLOCK.
+ * @return Socket descriptor owned by the caller, or -1 if socket() failed.
+ */
 int vpn_socket(int family, int type, int protocol, int nonblock)
 {
 	int fd = socket(family, type, protocol);

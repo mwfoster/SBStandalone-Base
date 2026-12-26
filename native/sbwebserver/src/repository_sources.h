@@ -1,3 +1,7 @@
+/*
+ * XML repository sources, the unified applet view and the remote package
+ * cache served through the local HTTPS proxy (repository_sources.c).
+ */
 #ifndef SB_REPOSITORY_SOURCES_H
 #define SB_REPOSITORY_SOURCES_H
 #include "mongoose.h"

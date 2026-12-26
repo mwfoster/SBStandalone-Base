@@ -1,3 +1,4 @@
+/* Line-driven host driver for the read-only music library snapshot view. */
 #define _GNU_SOURCE
 #include "music_snapshot_view.h"
 #include "music_async.h"
@@ -24,6 +25,11 @@
 static int offline, foreign;
 static const char *selected;
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point.
+ */
 static uint64_t milliseconds(void)
 {
 	struct timespec t;
@@ -31,12 +37,22 @@ static uint64_t milliseconds(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Sleeps for one millisecond between polling attempts.
+ */
 static void pause_ms(void)
 {
 	struct timespec t = {0, 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Reads the real mount table, hiding /dev/shm while "offline" is set.
+ *
+ * @param context Callback context; unused.
+ * @param table Receives the mount rows.
+ * @return Status from sb_storage_read_mounts().
+ */
 static sb_storage_status mounts(void *context, sb_storage_mounts *table)
 {
 	(void)context;
@@ -54,6 +70,18 @@ static sb_storage_status mounts(void *context, sb_storage_mounts *table)
 	return status;
 }
 
+/**
+ * @brief Supplies fixed volume evidence for the selected test directory.
+ *
+ * The hardware partition is the selected path, with "-foreign" appended
+ * while the "foreign" command is in effect, so a refresh sees another
+ * volume.
+ *
+ * @param context Callback context; unused.
+ * @param mount Mount being identified; unused.
+ * @param e Receives the evidence; cleared first.
+ * @return Always SB_STORAGE_OK.
+ */
 static sb_storage_status
 identity(void *context, const sb_storage_mount *mount, sb_storage_evidence *e)
 {
@@ -69,6 +97,21 @@ identity(void *context, const sb_storage_mount *mount, sb_storage_evidence *e)
 	return SB_STORAGE_OK;
 }
 
+/**
+ * @brief Opens a snapshot view on /dev/shm and serves stdin commands.
+ *
+ * Validates the selected directory as a storage root, loads the
+ * .standalone-music snapshot into a private work directory and starts a
+ * read-only library that refreshes through the view, then prints READY.
+ * Each stdin line ("offline", "online", "foreign", "summary" or anything
+ * else) is followed by a REFRESH (or BROWSE_SUMMARY for "summary") and a
+ * JSON status line; "exit" stops. CHECK() is used instead of assert() so
+ * setup still runs when NDEBUG is defined.
+ *
+ * @param argc Argument count; must be 2.
+ * @param argv argv[1] is the test directory below /dev/shm.
+ * @return 0 on clean shutdown; 1 when any CHECK fails.
+ */
 int main(int argc, char **argv)
 {
 	CHECK(argc == 2);

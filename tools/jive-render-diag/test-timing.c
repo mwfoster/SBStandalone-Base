@@ -1,4 +1,6 @@
-/* Compile with -I pointing to the instrumented squeezeplay/src/ui directory. */
+/* Host test for jive_render_diag.c timing and auto-disable, using a fake
+ * clock_gettime(). Compile with -I pointing to the instrumented
+ * squeezeplay/src/ui directory. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <time.h>
@@ -8,6 +10,16 @@
 static long wall_sec, cpu_ns;
 static int clock_reads, fail_clock;
 
+/**
+ * @brief Replaces clock_gettime() with controllable test clocks.
+ *
+ * CLOCK_MONOTONIC returns wall_sec seconds; any other clock returns cpu_ns
+ * nanoseconds. Every call increments clock_reads.
+ *
+ * @param id Clock requested by the code under test.
+ * @param t Receives the fake time.
+ * @return 0, or -1 when fail_clock is set.
+ */
 static int fake_clock_gettime(clockid_t id, struct timespec *t)
 {
 	clock_reads++;
@@ -21,6 +33,18 @@ static int fake_clock_gettime(clockid_t id, struct timespec *t)
 #define clock_gettime fake_clock_gettime
 #include "jive_render_diag.c"
 
+/**
+ * @brief Verifies jive render diagnostics in one of three scenarios.
+ *
+ * "disabled": without JIVE_RENDER_DIAG no clock is read. "clock-failure":
+ * a failing clock disables diagnostics and stops further reads. Any other
+ * value: a draw is timed and accumulated, totals reset at the 5 s report,
+ * and diagnostics switch themselves off after 120 s with no further reads.
+ *
+ * @param argc Argument count; must be 2.
+ * @param argv argv[1] names the scenario.
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(int argc, char **argv)
 {
 	struct jive_diag_stamp s;

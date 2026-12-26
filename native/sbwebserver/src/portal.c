@@ -1,4 +1,8 @@
-/* One process, persistent per-device identity. Never log private material. */
+/*
+ * HTTPS secure portal: persistent per-device TLS identity, listener startup
+ * and connection limits for the management UI. One process owns the
+ * identity; never log private key material.
+ */
 #include "portal.h"
 #include "auth.h"
 #include <stdlib.h>
@@ -38,6 +42,19 @@ static struct {
 #include <openssl/x509v3.h>
 #include <openssl/rand.h>
 
+/**
+ * @brief Reads a small private file below a directory descriptor.
+ *
+ * The file must be a regular, single-link file owned by the effective user
+ * with no group/other permissions, non-empty and smaller than @p cap.
+ * Symlinks are not followed.
+ *
+ * @param dir Directory descriptor.
+ * @param name File name relative to @p dir.
+ * @param out Receives the NUL-terminated contents.
+ * @param cap Size of @p out in bytes.
+ * @return 1 on success, 0 otherwise.
+ */
 static int read_private(int dir, const char *name, char *out, size_t cap)
 {
 	int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -61,6 +78,17 @@ static int read_private(int dir, const char *name, char *out, size_t cap)
 	return ok;
 }
 
+/**
+ * @brief Creates a new 0600 file and writes and fsyncs its contents.
+ *
+ * Fails if the file already exists (O_EXCL) or is a symlink.
+ *
+ * @param dir Directory descriptor.
+ * @param name File name relative to @p dir.
+ * @param data Bytes to write.
+ * @param size Number of bytes in @p data.
+ * @return 1 on success, 0 otherwise.
+ */
 static int
 save_private(int dir, const char *name, const char *data, size_t size)
 {
@@ -89,6 +117,15 @@ save_private(int dir, const char *name, const char *data, size_t size)
 	return ok;
 }
 
+/**
+ * @brief Checks the PEM certificate and key in P and records its fingerprint.
+ *
+ * The key must match the certificate, the self-signature must verify and the
+ * current time must lie within the validity period. On success the SHA-256
+ * fingerprint is stored in P.fingerprint as colon-separated hex.
+ *
+ * @return 1 when the identity is usable, 0 otherwise.
+ */
 static int identity_valid(void)
 {
 	BIO *cb = BIO_new_mem_buf(P.cert, -1), *kb = BIO_new_mem_buf(P.key, -1);
@@ -123,6 +160,20 @@ static int identity_valid(void)
 	return ok;
 }
 
+/**
+ * @brief Ensures the OS RNG is seeded before the device key is generated.
+ *
+ * P-256 provides 128-bit security, so on legacy kernels this reads 128
+ * credited bits from /dev/random (only when the kernel reports at least that
+ * many) and mixes them into the kernel CSPRNG via /dev/urandom, which
+ * wolfSSL uses; wolfSSL RAND_seed alone does not incorporate caller bytes.
+ * No entropy count is fabricated. A private boot-ID witness in
+ * $SB_WEB_ENTROPY_DIR (default /tmp/sb-web-entropy) avoids draining the pool
+ * again on webserver restarts within the same boot; a witness from an earlier
+ * boot is replaced and an unsafe one makes the function fail closed.
+ *
+ * @return 1 when the RNG is ready, 0 otherwise (retry later).
+ */
 static int os_seed(void)
 {
 	/* P-256 provides 128-bit security. Obtain 128 credited entropy bits on
@@ -226,6 +277,17 @@ static int os_seed(void)
 #include <wolfssl/wolfcrypt/ecc.h>
 #include <wolfssl/wolfcrypt/random.h>
 
+/**
+ * @brief Generates a P-256 key and self-signed server certificate (wolfSSL).
+ *
+ * The certificate is valid for five years, names P.hostname as CN, and lists
+ * the hostname, "localhost" and every IPv4 interface address as
+ * subjectAltNames. Results are stored as PEM in P.cert and P.key and checked
+ * with identity_valid().
+ *
+ * @param serial Random 16-byte certificate serial number.
+ * @return 1 on success, 0 on failure.
+ */
 static int make_identity(const unsigned char serial[16])
 {
 	Cert cert;
@@ -326,6 +388,17 @@ static int make_identity(const unsigned char serial[16])
 	return ok;
 }
 #else
+/**
+ * @brief Generates a P-256 key and self-signed server certificate (OpenSSL).
+ *
+ * The certificate is valid from one day ago for five years, names P.hostname
+ * as CN, and lists the hostname, "localhost", 127.0.0.1 and every IPv4
+ * interface address as subjectAltNames. Results are stored as PEM in P.cert
+ * and P.key and checked with identity_valid().
+ *
+ * @param serial Random 16-byte certificate serial number.
+ * @return 1 on success, 0 on failure.
+ */
 static int make_identity(const unsigned char serial[16])
 {
 	EC_KEY *ec = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
@@ -433,6 +506,17 @@ static int make_identity(const unsigned char serial[16])
 	return ok;
 }
 #endif
+/**
+ * @brief Creates a new device identity and stores it in the tls directory.
+ *
+ * Refuses while the clock is unset (before 2024) or the RNG is not ready.
+ * The certificate and key are written into a single .tls-new transaction
+ * directory that is renamed to "tls" only when complete, so a partial
+ * identity is never activated.
+ *
+ * @param parent Descriptor of the configuration directory.
+ * @return 1 on success, 0 on failure.
+ */
 static int generate(int parent)
 {
 	/* No identity generation with an unset clock or unseeded OS RNG. */
@@ -470,6 +554,15 @@ static int generate(int parent)
 	return ok;
 }
 
+/**
+ * @brief Loads the persistent device identity, generating one if missing.
+ *
+ * Uses $SBWEBSERVER_CONFIG_DIR or /mnt/storage/sbwebserver, which must be
+ * owned by the effective user and not group/world writable. Fails while a
+ * .tls-rotation marker shows an interrupted rotation.
+ *
+ * @return 1 when P holds a valid identity, 0 otherwise.
+ */
 static int identity(void)
 {
 	const char *path = getenv("SBWEBSERVER_CONFIG_DIR");
@@ -509,6 +602,12 @@ static int identity(void)
 	return ok;
 }
 
+/**
+ * @brief Deletes device.crt and device.key from a subdirectory and removes it.
+ *
+ * @param parent Descriptor of the configuration directory.
+ * @param name Subdirectory name, e.g. "tls.previous" or ".tls-new".
+ */
 static void remove_pair(int parent, const char *name)
 {
 	int fd = openat(
@@ -522,6 +621,16 @@ static void remove_pair(int parent, const char *name)
 	}
 }
 
+/**
+ * @brief Replaces the device identity and revokes all browser sessions.
+ *
+ * Writes a .tls-rotation marker, moves tls to tls.previous, revokes every
+ * session and generates a new identity. On failure the previous identity is
+ * restored on disk and in memory; the marker is kept only when the restore
+ * rename failed.
+ *
+ * @return 1 when a new identity is active, 0 when the old one was kept.
+ */
 static int rotate_identity(void)
 {
 	if (!P.rng_ready)
@@ -595,6 +704,18 @@ static int rotate_identity(void)
 }
 
 #endif
+/**
+ * @brief Checks that the Host header names this device.
+ *
+ * The port must match the local port (or be omitted for 80/443). The host
+ * must be the local address of the connection, "localhost", the hostname,
+ * hostname.local or any local IPv4 interface address. This blocks DNS
+ * rebinding.
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 when the Host is acceptable, 0 otherwise.
+ */
 int portal_host_ok(struct mg_connection *c, struct mg_http_message *m)
 {
 	struct mg_str *h = mg_http_get_header(m, "Host");
@@ -642,6 +763,16 @@ int portal_host_ok(struct mg_connection *c, struct mg_http_message *m)
 }
 
 #if MG_TLS != MG_TLS_NONE
+/**
+ * @brief Timer callback that starts the HTTPS portal listener when possible.
+ *
+ * Does nothing once the portal is available. Otherwise seeds the RNG, loads
+ * or creates the identity and opens a plain listener on the HTTPS port
+ * flagged with data[0]; TLS is started per connection in portal_event(). On
+ * failure P.error explains why and the private key is wiped from memory.
+ *
+ * @param unused Timer argument; ignored.
+ */
 static void portal_try_start(void *unused)
 {
 	(void)unused;
@@ -679,6 +810,18 @@ static void portal_try_start(void *unused)
 }
 #endif
 
+/**
+ * @brief Configures the secure portal and schedules its startup.
+ *
+ * Derives a certificate hostname (".local" appended when it has no dot) and
+ * the HTTPS port from $SBWEBSERVER_HTTPS_PORT, or 443 when the HTTP port is
+ * 80. Tries to start immediately and retries every 5 seconds.
+ *
+ * @param mgr Mongoose manager to listen on.
+ * @param http_port Port of the plain HTTP listener.
+ * @param fn Event handler for portal connections.
+ * @param data User data passed to @p fn.
+ */
 void portal_init(struct mg_mgr *mgr,
 		 int http_port,
 		 mg_event_handler_t fn,
@@ -717,6 +860,12 @@ void portal_init(struct mg_mgr *mgr,
 #endif
 }
 #if MG_TLS != MG_TLS_NONE
+/**
+ * @brief Counts connections that are in a TLS handshake.
+ *
+ * @param mgr Mongoose manager whose connections are counted.
+ * @return Number of open connections with a handshake in progress.
+ */
 static unsigned handshakes(struct mg_mgr *mgr)
 {
 	unsigned count = 0;
@@ -726,6 +875,15 @@ static unsigned handshakes(struct mg_mgr *mgr)
 	return count;
 }
 
+/**
+ * @brief Starts TLS on an accepted portal connection.
+ *
+ * Clears the queued flag, initializes TLS with the device identity and
+ * restricts ciphers to ECDHE-ECDSA AES-GCM; the connection is closed if the
+ * cipher list cannot be set.
+ *
+ * @param c Accepted portal connection.
+ */
 static void start_tls(struct mg_connection *c)
 {
 	c->is_full = 0;
@@ -743,6 +901,23 @@ static void start_tls(struct mg_connection *c)
 	}
 }
 #endif
+/**
+ * @brief Applies portal connection policy to every Mongoose event.
+ *
+ * On accept, resolves the real local address (Mongoose copies the wildcard
+ * listener address) so Host checks need not enumerate interfaces. For HTTPS
+ * connections it caps open connections at 12 and tracked ones at 24, allows
+ * two concurrent TLS handshakes (others wait without a TLS allocation and
+ * without reading their ClientHello as HTTP), closes handshakes after 10
+ * seconds and idle connections after 60, and rejects receive buffers over
+ * 2 MiB.
+ *
+ * @param c Connection that received the event.
+ * @param ev Mongoose event number.
+ * @param data Event data; unused.
+ * @return 1 when the connection was closed and the event is consumed,
+ *         0 otherwise.
+ */
 int portal_event(struct mg_connection *c, int ev, void *data)
 {
 	(void)data;
@@ -822,6 +997,21 @@ int portal_event(struct mg_connection *c, int ev, void *data)
 	return 0;
 }
 
+/**
+ * @brief Handles the secure-portal status and certificate endpoints.
+ *
+ * GET /api/secure-portal (public) and the internal
+ * /api/internal/web-access/certificate endpoint report availability, port,
+ * hostname, fingerprint and error. The fingerprint shown in a browser is
+ * informational only; physical verification is mandatory. Internal POST
+ * /api/internal/web-access/certificate-reset rotates the identity, starts the
+ * listener if needed and closes all TLS connections.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request.
+ * @param internal Nonzero when the caller is the trusted applet.
+ * @return 1 when the URI was a portal endpoint and was answered, 0 otherwise.
+ */
 int portal_handle(struct mg_connection *c,
 		  struct mg_http_message *m,
 		  int internal)
@@ -912,6 +1102,11 @@ int portal_handle(struct mg_connection *c,
 	return 1;
 }
 
+/**
+ * @brief Returns the HTTPS portal port.
+ *
+ * @return The port while the portal listener is running, otherwise 0.
+ */
 int portal_https_port(void)
 {
 	return P.available ? P.port : 0;

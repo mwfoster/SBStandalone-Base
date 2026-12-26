@@ -19,12 +19,22 @@
 
 static volatile sig_atomic_t stopping;
 
+/**
+ * @brief Signal handler that asks the supervisor loop to stop.
+ *
+ * @param sig Signal received (SIGTERM, SIGINT or SIGHUP); unused.
+ */
 static void stop(int sig)
 {
 	(void)sig;
 	stopping = 1;
 }
 
+/**
+ * @brief Returns the monotonic clock in milliseconds.
+ *
+ * @return Milliseconds since an arbitrary fixed point.
+ */
 static uint64_t now_ms(void)
 {
 	struct timespec t;
@@ -32,12 +42,38 @@ static uint64_t now_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Signals a process group unless it is invalid or our own group.
+ *
+ * @param pg Process group ID; values <= 1 and the caller's group are skipped.
+ * @param sig Signal number to deliver.
+ */
 static void group_signal(pid_t pg, int sig)
 {
 	if (pg > 1 && pg != getpgrp())
 		kill(-pg, sig);
 }
 
+/**
+ * @brief Runs one unprivileged /bin/sh session on a PTY, bridged to fd.
+ *
+ * Refuses to run with any root identity, sets no_new_privs, requires fd to
+ * be an AF_UNIX SOCK_SEQPACKET socket, closes every other descriptor,
+ * disables core dumps and dies with its parent. After an empty START packet
+ * it forks an interactive shell with a fixed minimal environment on a new
+ * PTY session, sends READY with the shell PID, and then relays INPUT,
+ * RESIZE (2..300 rows, 2..500 columns) and CLOSE packets to the PTY and PTY
+ * output back as OUTPUT packets, announcing foreground group changes with
+ * GROUP. On exit it hangs up and terminates only the shell's own process
+ * groups and session, escalating to SIGKILL after 250 ms, reaps children
+ * for up to 1 s and wipes the input buffer. Closes fd.
+ *
+ * @param fd Connected SOCK_SEQPACKET socket to the harness.
+ * @return 0 when the shell exits or the peer closes; 77 when privileged or
+ *         no_new_privs fails; 78 when fd is not a Unix seqpacket socket;
+ *         79-82 for setup, START or PTY failures; 86-94 for wait, poll,
+ *         socket, protocol or PTY errors during the session.
+ */
 int sb_supervisor_run(int fd)
 {
 	if (!wp1_unprivileged())
@@ -279,6 +315,17 @@ int sb_supervisor_run(int fd)
 	return result;
 }
 
+/**
+ * @brief Starts the supervisor on inherited descriptor 3.
+ *
+ * In SB_TERMINAL_POC_LINK_CHECK builds it does nothing, so ARM link checks
+ * stay non-operational.
+ *
+ * @param argc Argument count; must be 3.
+ * @param argv Must be exactly "--ipc-fd" "3".
+ * @return sb_supervisor_run() status; 64 on bad usage; 77 in link-check
+ *         builds.
+ */
 int main(int argc, char **argv)
 {
 #ifdef SB_TERMINAL_POC_LINK_CHECK

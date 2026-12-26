@@ -49,10 +49,11 @@ static struct {
 } A;
 
 /**
- * @brief Handle eq.
- * @param a Input value for a.
- * @param b Input text for b.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Compares a Mongoose string with a C string for exact equality.
+ *
+ * @param a Length-delimited string to test; need not be NUL-terminated.
+ * @param b NUL-terminated string to compare against; must not be NULL.
+ * @return 1 when both have the same length and bytes, 0 otherwise.
  */
 static int eq(struct mg_str a, const char *b)
 {
@@ -60,10 +61,15 @@ static int eq(struct mg_str a, const char *b)
 }
 
 /**
- * @brief Handle headers.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @param extra Input text for extra.
+ * @brief Formats the common JSON response headers for auth replies.
+ *
+ * Emits Content-Type, Cache-Control: no-store, X-Content-Type-Options and
+ * Referrer-Policy lines, followed by @p extra. Output is truncated silently
+ * when @p n is too small.
+ *
+ * @param out Buffer that receives the CRLF-terminated header lines.
+ * @param n Size of @p out in bytes, including the terminating NUL.
+ * @param extra Additional CRLF-terminated header lines to append, or NULL.
  */
 static void headers(char *out, size_t n, const char *extra)
 {
@@ -76,11 +82,13 @@ static void headers(char *out, size_t n, const char *extra)
 }
 
 /**
- * @brief Handle json.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param b Input text for b.
- * @param extra Input text for extra.
+ * @brief Sends a JSON reply with the common auth headers.
+ *
+ * @param c Connection to reply on.
+ * @param code HTTP status code.
+ * @param b JSON body, sent verbatim.
+ * @param extra Additional CRLF-terminated header lines (for example a
+ *              Set-Cookie line), or NULL.
  */
 static void
 json(struct mg_connection *c, int code, const char *b, const char *extra)
@@ -91,10 +99,13 @@ json(struct mg_connection *c, int code, const char *b, const char *extra)
 }
 
 /**
- * @brief Handle failure.
- * @param c Mongoose connection handling the request.
- * @param code Status or response code.
- * @param m Input text for m.
+ * @brief Sends a JSON error reply of the form {"error":"m"}.
+ *
+ * The message is not JSON-escaped, so callers pass only fixed literals.
+ *
+ * @param c Connection to reply on.
+ * @param code HTTP status code.
+ * @param m Error message; must not contain quotes or backslashes.
  */
 static void failure(struct mg_connection *c, int code, const char *m)
 {
@@ -104,10 +115,12 @@ static void failure(struct mg_connection *c, int code, const char *m)
 }
 
 /**
- * @brief Handle secure random.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Fills a buffer with bytes read from /dev/urandom.
+ *
+ * @param out Buffer that receives the random bytes.
+ * @param n Number of bytes to read.
+ * @return 0 when all @p n bytes were read, -1 when the device could not be
+ *         opened or returned a short read.
  */
 static int secure_random(void *out, size_t n)
 {
@@ -119,11 +132,12 @@ static int secure_random(void *out, size_t n)
 }
 
 /**
- * @brief Handle constant eq.
- * @param a Input text for a.
- * @param b Input text for b.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Compares two byte arrays in time independent of their contents.
+ *
+ * @param a First array of at least @p n bytes.
+ * @param b Second array of at least @p n bytes.
+ * @param n Number of bytes to compare.
+ * @return 1 when the arrays are equal, 0 otherwise.
  */
 static int constant_eq(const unsigned char *a, const unsigned char *b, size_t n)
 {
@@ -134,9 +148,12 @@ static int constant_eq(const unsigned char *a, const unsigned char *b, size_t n)
 }
 
 /**
- * @brief Handle hash token.
- * @param t Input text for t.
- * @param h Numeric value for h.
+ * @brief Computes the SHA-256 hash of a 32-byte session token.
+ *
+ * Only these hashes are kept in memory and on disk, never the raw token.
+ *
+ * @param t Raw 32-byte session token.
+ * @param h Receives the 32-byte digest.
  */
 static void hash_token(const unsigned char *t, unsigned char h[32])
 {
@@ -144,9 +161,10 @@ static void hash_token(const unsigned char *t, unsigned char h[32])
 }
 
 /**
- * @brief Handle hexval.
- * @param c Input value for c.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Converts one hexadecimal digit to its value.
+ *
+ * @param c Character to convert; upper- and lower-case letters are accepted.
+ * @return Value 0-15, or -1 when @p c is not a hex digit.
  */
 static int hexval(char c)
 {
@@ -161,6 +179,20 @@ static int hexval(char c)
 
 #include "auth_store.inc"
 
+/**
+ * @brief Formats the Set-Cookie header that delivers a session token.
+ *
+ * Uses the __Host-sb_secure cookie with the Secure attribute on TLS
+ * connections and sb_session on plain HTTP. The cookie is HttpOnly and
+ * SameSite=Strict; Max-Age is one year for remembered browsers and one day
+ * otherwise.
+ *
+ * @param c Connection the cookie is for; only c->is_tls is read.
+ * @param out Buffer that receives the CRLF-terminated header line.
+ * @param size Size of @p out in bytes.
+ * @param token Hex-encoded 64-character session token.
+ * @param remembered Nonzero to use the long remembered-browser lifetime.
+ */
 static void session_cookie(struct mg_connection *c,
 			   char *out,
 			   size_t size,
@@ -178,10 +210,17 @@ static void session_cookie(struct mg_connection *c,
 }
 
 /**
- * @brief Handle cookie token.
- * @param m HTTP request message.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Extracts and decodes the session token from the Cookie header.
+ *
+ * Looks only for the cookie name that matches the transport
+ * (__Host-sb_secure on TLS, sb_session on HTTP). The value must be exactly 64
+ * hex digits followed by the end of the header, ';' or ' '.
+ *
+ * @param c Connection the request arrived on; selects the cookie name.
+ * @param m Parsed HTTP request.
+ * @param out Receives the 32 decoded token bytes; may be partly written when
+ *            decoding fails.
+ * @return 1 when a well-formed token was decoded, 0 otherwise.
  */
 static int cookie_token(struct mg_connection *c,
 			struct mg_http_message *m,
@@ -221,10 +260,17 @@ static int cookie_token(struct mg_connection *c,
 }
 
 /**
- * @brief Handle auth session ok.
- * @param m HTTP request message.
- * @param expires Object referenced by expires.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks whether the request carries a valid browser session cookie.
+ *
+ * A session matches when its token hash equals the cookie's hash, it was
+ * issued over the same transport (TLS or plain HTTP), and it is either
+ * remembered or not yet expired. Token copies on the stack are wiped.
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @param expires Receives the session expiry time (0 for remembered
+ *                sessions) on success; may be NULL.
+ * @return 1 when the session is valid, 0 otherwise.
  */
 int auth_session_ok(struct mg_connection *c,
 		    struct mg_http_message *m,
@@ -251,8 +297,16 @@ int auth_session_ok(struct mg_connection *c,
 }
 
 /**
- * @brief Handle clear current.
- * @param m HTTP request message.
+ * @brief Removes the session identified by the request's cookie (logout).
+ *
+ * When a remembered session is removed the on-disk store is rewritten; if
+ * that save fails, the in-memory sessions are restored so memory and disk
+ * stay consistent.
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 on success or when the request has no valid cookie, 0 when the
+ *         remembered-session store could not be saved.
  */
 static int clear_current(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -279,7 +333,14 @@ static int clear_current(struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle auth revoke all.
+ * @brief Revokes every browser session and cancels any pending PIN.
+ *
+ * The remembered-session store is rewritten as empty when any remembered
+ * session existed or a store file was present, even if that store was
+ * unreadable or corrupt. On save failure nothing is changed.
+ *
+ * @return 1 on success, 0 when the empty store could not be saved (sessions
+ *         and PIN are left untouched).
  */
 int auth_revoke_all(void)
 {
@@ -304,7 +365,7 @@ int auth_revoke_all(void)
 }
 
 /**
- * @brief Initialize auth.
+ * @brief Resets all auth state and loads remembered sessions from disk.
  */
 void auth_init(void)
 {
@@ -313,7 +374,7 @@ void auth_init(void)
 }
 
 /**
- * @brief Release resources owned by auth.
+ * @brief Wipes all auth state, including session hashes and the PIN.
  */
 void auth_free(void)
 {
@@ -321,8 +382,11 @@ void auth_free(void)
 }
 
 /**
- * @brief Handle auth pairing protected.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether a pairing PIN is currently active.
+ *
+ * Clears the PIN as a side effect when it has expired.
+ *
+ * @return 1 when an unexpired PIN exists, 0 otherwise.
  */
 int auth_pairing_protected(void)
 {
@@ -336,9 +400,15 @@ int auth_pairing_protected(void)
 }
 
 /**
- * @brief Handle auth origin ok.
- * @param m HTTP request message.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks that a request's Origin header matches its own Host.
+ *
+ * Requests without an Origin header are accepted. Otherwise the origin
+ * scheme must match the connection transport (https on TLS, http
+ * otherwise) and the origin host[:port] must equal the Host header exactly.
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 when the request is same-origin or has no Origin, 0 otherwise.
  */
 int auth_origin_ok(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -359,9 +429,11 @@ int auth_origin_ok(struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Check whether auth is endpoint.
- * @param u Input value for u.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether a URI belongs to the auth module.
+ *
+ * @param u Request URI.
+ * @return 1 for URIs starting with /api/auth or /api/internal/web-access,
+ *         0 otherwise.
  */
 int auth_is_endpoint(struct mg_str u)
 {
@@ -370,9 +442,13 @@ int auth_is_endpoint(struct mg_str u)
 }
 
 /**
- * @brief Handle client limit.
- * @param c Mongoose connection handling the request.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds or allocates the rate-limit record for the remote address.
+ *
+ * When the address has no record, an empty slot is used, or the slot with
+ * the oldest window is reset and reused.
+ *
+ * @param c Connection whose remote IP identifies the client.
+ * @return Pointer into the static client table; never NULL.
  */
 static ClientLimit *client_limit(struct mg_connection *c)
 {
@@ -398,9 +474,14 @@ static ClientLimit *client_limit(struct mg_connection *c)
 }
 
 /**
- * @brief Handle limited.
- * @param c Mongoose connection handling the request.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Reports whether pairing attempts are currently rate limited.
+ *
+ * Resets the global and per-client failure counters when their 60-second
+ * window has elapsed. Limits are 10 failures per minute globally and 5 per
+ * client, plus any active 30-second cooldown.
+ *
+ * @param c Connection whose remote IP identifies the client.
+ * @return 1 when the request must be rejected, 0 otherwise.
  */
 static int limited(struct mg_connection *c)
 {
@@ -420,8 +501,12 @@ static int limited(struct mg_connection *c)
 }
 
 /**
- * @brief Handle record failure.
- * @param c Mongoose connection handling the request.
+ * @brief Records a failed pairing attempt for rate limiting.
+ *
+ * Starts a 30-second cooldown after 10 global or 5 per-client failures in a
+ * window, and invalidates the active PIN after 5 failed attempts.
+ *
+ * @param c Connection whose remote IP identifies the client.
  */
 static void record_failure(struct mg_connection *c)
 {
@@ -446,9 +531,15 @@ static void record_failure(struct mg_connection *c)
 }
 
 /**
- * @brief Handle issue pin.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Generates a new six-digit pairing PIN and makes it active.
+ *
+ * Uses rejection sampling on /dev/urandom so all PINs are equally likely.
+ * The PIN is valid for PIN_LIFE seconds and resets the attempt counter.
+ *
+ * @param out Receives the NUL-terminated six-digit PIN.
+ * @param secure Nonzero when the PIN may only be redeemed over HTTPS, zero
+ *               when only over plain HTTP.
+ * @return 0 on success, -1 when no random data was available.
  */
 static int issue_pin(char out[7], int secure)
 {
@@ -466,10 +557,15 @@ static int issue_pin(char out[7], int secure)
 }
 
 /**
- * @brief Handle internal.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param allowed Numeric value for allowed.
+ * @brief Handles the trusted /api/internal/web-access endpoints.
+ *
+ * Supports POST start and secure-start (issue a PIN and report its lifetime
+ * and the HTTPS port), cancel (drop the PIN) and revoke-all. Replies 403 when
+ * the caller is not trusted and 404 for unknown endpoints.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request.
+ * @param allowed Nonzero when the caller passed internal authentication.
  */
 static void
 internal(struct mg_connection *c, struct mg_http_message *m, int allowed)
@@ -526,9 +622,17 @@ internal(struct mg_connection *c, struct mg_http_message *m, int allowed)
 }
 
 /**
- * @brief Handle pair.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
+ * @brief Handles POST /api/auth/pair: redeems a PIN for a session cookie.
+ *
+ * Validates method, body size, origin and rate limits, then compares the
+ * PIN in constant time; the PIN must have been issued for the same transport.
+ * On success the PIN is consumed, a new random token is stored as a hash in
+ * a free or oldest slot, and the token is returned in a Set-Cookie header.
+ * HTTPS sessions are never remembered on disk. If saving the remembered store
+ * fails, the slot is restored and 503 is returned.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request; body is JSON {"pin":"...","remember":bool}.
  */
 static void pair(struct mg_connection *c, struct mg_http_message *m)
 {
@@ -629,11 +733,17 @@ static void pair(struct mg_connection *c, struct mg_http_message *m)
 }
 
 /**
- * @brief Handle auth handle.
- * @param c Mongoose connection handling the request.
- * @param m HTTP request message.
- * @param internal_ok Numeric value for internal ok.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Dispatches a request for an auth endpoint and sends the reply.
+ *
+ * Handles the /api/internal/web-access endpoints, /api/auth/status
+ * (refreshing the cookie of a remembered session), /api/auth/pair,
+ * /api/auth/logout and /api/auth/revoke-all; anything else gets 404.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed HTTP request whose URI satisfied auth_is_endpoint().
+ * @param internal_ok Nonzero when the caller is authorized for the internal
+ *                    web-access endpoints.
+ * @return Always 1 (the request was answered).
  */
 int auth_handle(struct mg_connection *c,
 		struct mg_http_message *m,
@@ -728,14 +838,35 @@ int auth_handle(struct mg_connection *c,
 	return 1;
 }
 
-/* Never infer encryption from forwarding headers. Native capability policy is
- * separate. */
+/**
+ * @brief Checks that a request is authenticated and on an encrypted or local
+ * transport.
+ *
+ * Encryption is never inferred from forwarding headers; only real TLS or an
+ * IPv4 loopback peer qualifies. Native capability policy is separate.
+ *
+ * @param c Connection the request arrived on.
+ * @param m Parsed HTTP request.
+ * @return 1 when the session is valid and the transport is TLS or loopback,
+ *         0 otherwise.
+ */
 int auth_sensitive_transport(struct mg_connection *c, struct mg_http_message *m)
 {
 	return auth_session_ok(c, m, NULL) &&
 	       (c->is_tls || (!c->rem.is_ip6 && c->rem.ip[0] == 127));
 }
 
+/**
+ * @brief Returns the serial number of the request's HTTPS session.
+ *
+ * Lets long-lived WSS connections remember their pairing identity without
+ * retaining the raw cookie.
+ *
+ * @param c Connection the request arrived on; must be TLS.
+ * @param m Parsed HTTP request.
+ * @return Session serial, or 0 when the connection is not TLS or has no
+ *         valid secure session.
+ */
 unsigned long auth_secure_serial(struct mg_connection *c,
 				 struct mg_http_message *m)
 {
@@ -754,6 +885,13 @@ unsigned long auth_secure_serial(struct mg_connection *c,
 	return serial;
 }
 
+/**
+ * @brief Checks whether the HTTPS session with a given serial is still valid.
+ *
+ * @param serial Serial obtained from auth_secure_serial().
+ * @return 1 when a secure session with that serial exists and is remembered
+ *         or unexpired, 0 otherwise (including for serial 0).
+ */
 int auth_secure_serial_ok(unsigned long serial)
 {
 	if (!serial)

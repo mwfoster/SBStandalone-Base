@@ -15,12 +15,28 @@
 #include <string.h>
 static volatile sig_atomic_t stopping;
 
+/**
+ * @brief Signal handler that asks the supervisor to stop.
+ *
+ * Only sets the async-signal-safe stopping flag; the wait loop in main() then
+ * terminates both children.
+ *
+ * @param signal_number Received signal (SIGINT or SIGTERM); unused.
+ */
 static void stop_session(int signal_number)
 {
 	(void)signal_number;
 	stopping = 1;
 }
 
+/**
+ * @brief Checks that a path is a safe executable to launch.
+ *
+ * @param path Candidate program path; may be NULL.
+ * @return Nonzero when path is absolute and names a regular file (not a
+ *         symlink) owned by the effective uid, not group- or world-writable,
+ *         and executable by its owner; 0 otherwise.
+ */
 static int executable(const char *path)
 {
 	struct stat st;
@@ -29,6 +45,19 @@ static int executable(const char *path)
 	       !(st.st_mode & 0022) && (st.st_mode & 0100);
 }
 
+/**
+ * @brief Forks and executes a child that inherits one end of the socket pair.
+ *
+ * In the child, drop is closed and FD_CLOEXEC is cleared on keep before
+ * execv(). The child exits with 126 when the descriptor flags cannot be
+ * changed and 127 when execv() fails.
+ *
+ * @param path Absolute program path.
+ * @param args NULL-terminated argument vector for execv().
+ * @param keep Descriptor the child must inherit.
+ * @param drop Descriptor closed in the child (the peer's end).
+ * @return Child pid in the parent, or -1 when fork() fails.
+ */
 static pid_t launch(const char *path, char *const args[], int keep, int drop)
 {
 	pid_t pid = fork();
@@ -42,6 +71,26 @@ static pid_t launch(const char *path, char *const args[], int keep, int drop)
 	_exit(127);
 }
 
+/**
+ * @brief Runs the manual Music session supervisor.
+ *
+ * Explicit manual session supervisor; never installed or enabled at boot.
+ * With --store it closes inherited descriptors and execs sbbase directly in
+ * decoder-free persistent browse mode. Otherwise it validates all options,
+ * creates the resource socket pair and launches sbwebserver and sbbase (Music
+ * idle-only, scan enabled), then waits until either child exits or SIGINT or
+ * SIGTERM arrives, terminates the other child and reaps both. There is no
+ * automatic restart.
+ *
+ * @param argc Number of command-line arguments.
+ * @param argv Options, each given once with a non-empty value of at most 1023
+ *             bytes: --base, --web, --helper, --root, --database, --store,
+ *             --database-limit-mib, --token, --catalog, --web-config,
+ *             --web-root, --port.
+ * @return 2 on invalid options or setup failure, 127 when the browse-mode exec
+ *         fails, 0 when stopped by a signal, otherwise the exit status of the
+ *         first child to exit (1 when it did not exit normally).
+ */
 int main(int argc, char **argv)
 {
 	const char *base = NULL, *web = NULL, *helper = NULL, *root = NULL,

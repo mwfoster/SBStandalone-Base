@@ -777,10 +777,18 @@ done:
 }
 
 /**
- * @brief Handle an authenticated system-log API request.
- * @param connection Mongoose connection handling the request.
- * @param request HTTP request to process.
- * @return Nonzero when the request belongs to the log API.
+ * @brief Serves the crash-report list or one crash report download.
+ *
+ * /api/logs/crashlogs returns JSON {"files":[{name,size,modified}],
+ * "truncated"} for up to 256 valid archive entries.
+ * /api/logs/crashlogs/download?file=NAME streams one report as an attachment
+ * after checking the name and that it is a regular, single-link file owned by
+ * the effective user and at most 64 MiB. The verified inode is pinned via
+ * /proc/self/fd so a user-supplied path is never reopened; Mongoose streams
+ * from its own duplicate rather than a whole-file buffer.
+ *
+ * @param c Connection to reply on.
+ * @param m Parsed GET request.
  */
 static void serve_crash_archive(struct mg_connection *c,
 				struct mg_http_message *m)
@@ -886,6 +894,17 @@ static void serve_crash_archive(struct mg_connection *c,
 	free(buffer);
 }
 
+/**
+ * @brief Dispatches a system-log API request and sends the reply.
+ *
+ * Only GET is allowed (405 otherwise). Routes /api/logs/messages,
+ * /api/logs/dmesg and the crash-log endpoints; unknown sources get 404.
+ *
+ * @param connection Connection to reply on.
+ * @param request Parsed HTTP request.
+ * @return 1 when the URI belongs to the log API and was answered, 0 when it
+ *         is not a log endpoint.
+ */
 int logs_handle(struct mg_connection *connection,
 		struct mg_http_message *request)
 {

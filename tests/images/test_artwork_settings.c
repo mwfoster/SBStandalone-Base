@@ -7,7 +7,16 @@
 #include <string.h>
 #include <unistd.h>
 
-/** Verify default loading, legacy settings and persisted user choices. */
+/**
+ * @brief Verifies artwork fallback defaults, persistence and clamping.
+ *
+ * Uses a temporary SBWEBSERVER_CONFIG_DIR. Checks the defaults with no
+ * file and with a legacy file lacking the keys, that disabling and custom
+ * timeout/size values survive save and reload, and that out-of-range values
+ * fall back to the defaults.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	char directory[] = "/tmp/sb-artwork-settings.XXXXXX", path[256];

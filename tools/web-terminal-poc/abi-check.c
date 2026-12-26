@@ -9,6 +9,15 @@
 #include <poll.h>
 #include <fcntl.h>
 
+/**
+ * @brief References every PTY and process API the web terminal needs.
+ *
+ * Never meant to run: it exists so that linking with -Wl,-u,sb_api_check
+ * proves the target libc provides posix_openpt, openpty, forkpty, setsid,
+ * the TTY ioctls, waitpid, poll, select and execve.
+ *
+ * @return Sum of the API results; meaningless and never inspected.
+ */
 int sb_api_check(void)
 {
 	int m = -1, s = -1, status = 0;
@@ -29,6 +38,11 @@ int sb_api_check(void)
 	return status;
 }
 
+/**
+ * @brief Exits immediately; the binary is only a link probe.
+ *
+ * @return Always 77, the conventional "skipped" test exit code.
+ */
 int main(void)
 {
 	return 77;

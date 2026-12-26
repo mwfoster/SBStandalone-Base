@@ -25,9 +25,14 @@ typedef struct {
 } Writer;
 
 /**
- * @brief Handle add.
- * @param w Object referenced by w.
- * @param fmt Input text for fmt.
+ * @brief Appends printf-style formatted text to a bounded JSON writer.
+ *
+ * Truncates silently when the remaining space is exhausted: the cursor then
+ * stops at the last byte, which always stays reserved for the terminating NUL.
+ * Does nothing when fewer than two bytes remain or vsnprintf() fails.
+ *
+ * @param w Writer whose cursor and remaining space are advanced.
+ * @param fmt printf-style format string followed by its arguments.
  */
 static void add(Writer *w, const char *fmt, ...)
 {
@@ -52,9 +57,13 @@ static void add(Writer *w, const char *fmt, ...)
 }
 
 /**
- * @brief Handle json string.
- * @param w Object referenced by w.
- * @param s Input text for s.
+ * @brief Appends a string to the writer as a quoted JSON string literal.
+ *
+ * Escapes double quotes and backslashes; drops control characters below 0x20
+ * instead of escaping them.
+ *
+ * @param w Writer to append to.
+ * @param s NUL-terminated string to encode; must not be NULL.
  */
 static void json_string(Writer *w, const char *s)
 {
@@ -70,10 +79,11 @@ static void json_string(Writer *w, const char *s)
 }
 
 /**
- * @brief Handle compare names.
- * @param a Object referenced by a.
- * @param b Object referenced by b.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Compares two fixed-size applet name slots for qsort().
+ *
+ * @param a Pointer to the first NUL-terminated name.
+ * @param b Pointer to the second NUL-terminated name.
+ * @return Negative, zero or positive as strcmp() orders the two names.
  */
 static int compare_names(const void *a, const void *b)
 {
@@ -81,10 +91,16 @@ static int compare_names(const void *a, const void *b)
 }
 
 /**
- * @brief Handle applet id.
- * @param name Name of the item to process.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Derives a lowercase, hyphen-separated identifier from an applet name.
+ *
+ * Keeps alphanumeric characters lowercased and collapses each run of other
+ * characters into a single hyphen between words; leading and trailing
+ * separators are dropped. The result is truncated to fit and always
+ * NUL-terminated.
+ *
+ * @param name Applet directory name to convert.
+ * @param out Buffer that receives the identifier.
+ * @param n Size of out in bytes; must be at least 1.
  */
 static void applet_id(const char *name, char *out, size_t n)
 {
@@ -104,9 +120,16 @@ static void applet_id(const char *name, char *out, size_t n)
 }
 
 /**
- * @brief Handle applets json.
- * @param out Destination buffer for the result.
- * @param n Capacity or item count associated with the operation.
+ * @brief Writes a JSON array describing the applets installed on the device.
+ *
+ * Scans /usr/share/jive/applets for directories that contain a matching
+ * <Name>Meta.lua file (at most 128), sorts them by name and emits objects with
+ * id, name, installed and supported fields. Only StandaloneRadio is reported as
+ * supported and gets the fixed id "standalone-radio". An unreadable applet
+ * directory yields an empty array. Output is truncated to fit.
+ *
+ * @param out Buffer that receives the NUL-terminated JSON text.
+ * @param n Size of out in bytes.
  */
 void applets_json(char *out, size_t n)
 {

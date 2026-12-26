@@ -11,11 +11,12 @@
 #include <string.h>
 
 /**
- * @brief Handle value for.
- * @param tag Input value for tag.
- * @param c Object referenced by c.
- * @param ip Input text for ip.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Looks up the configured value for a TLV discovery tag.
+ *
+ * @param tag Four-character tag, NUL-terminated (e.g. "NAME").
+ * @param c   Service configuration supplying name, version and UUID.
+ * @param ip  Local IP address string returned for the "IPAD" tag.
+ * @return Value string for IPAD, NAME, VERS or UUID; NULL for any other tag.
  */
 static const char *
 value_for(const char tag[5], const sb_config *c, const char *ip)
@@ -32,14 +33,22 @@ value_for(const char tag[5], const sb_config *c, const char *ip)
 }
 
 /**
- * @brief Handle sb discovery response.
- * @param r Input text for r.
- * @param n Capacity or item count associated with the operation.
- * @param o Mutable text buffer for o.
- * @param cap Size or count for cap.
- * @param c Object referenced by c.
- * @param ip Input text for ip.
- * @return Number of bytes or items produced by the operation.
+ * @brief Builds the TLV reply to an LMS UDP discovery request.
+ *
+ * The request must start with 'e' or 'E' followed by TLV entries (4-byte tag,
+ * 1-byte length, value). Each requested IPAD, NAME, VERS, UUID or JSON tag is
+ * answered with the local value; JSON carries the HTTP port. Unknown tags are
+ * skipped. Encoding stops at the first truncated request entry or at the
+ * first answer that would not fit in o.
+ *
+ * @param r   Received datagram; must not be NULL.
+ * @param n   Length of r in bytes; 1 to SB_MAX_DISCOVERY.
+ * @param o   Output buffer for the reply datagram.
+ * @param cap Size of o in bytes.
+ * @param c   Service configuration.
+ * @param ip  Local IP address reported for IPAD; NULL is sent as "".
+ * @return Reply length in bytes (at least 1 for the leading 'E'), or 0 when
+ *         the arguments or request are invalid and nothing should be sent.
  */
 size_t sb_discovery_response(const unsigned char *r,
 			     size_t n,
@@ -91,14 +100,21 @@ size_t sb_discovery_response(const unsigned char *r,
 }
 
 /**
- * @brief Handle sb parse client frame.
- * @param d Input text for d.
- * @param n Capacity or item count associated with the operation.
- * @param op Input value for op.
- * @param payload Input text for payload.
- * @param len Length of the supplied data.
- * @param used Object referenced by used.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Extracts one complete SlimProto client frame from a stream buffer.
+ *
+ * Client frames are a 4-byte opcode followed by a 32-bit big-endian payload
+ * length and the payload. Output parameters are only written when a complete
+ * frame is available.
+ *
+ * @param d       Buffered bytes received from the player.
+ * @param n       Number of valid bytes in d.
+ * @param op      Receives the NUL-terminated opcode.
+ * @param payload Receives a pointer into d at the payload start.
+ * @param len     Receives the payload length in bytes.
+ * @param used    Receives the total frame size (8 + payload length) to
+ *                consume from d.
+ * @return 1 when a frame was extracted, 0 when more data is needed, or -1
+ *         when the declared length exceeds SB_MAX_SLIM_FRAME.
  */
 int sb_parse_client_frame(const unsigned char *d,
 			  size_t n,
@@ -125,13 +141,18 @@ int sb_parse_client_frame(const unsigned char *d,
 }
 
 /**
- * @brief Handle sb server frame.
- * @param op Input value for op.
- * @param p Object referenced by p.
- * @param n Capacity or item count associated with the operation.
- * @param o Mutable text buffer for o.
- * @param cap Size or count for cap.
- * @return Number of bytes or items produced by the operation.
+ * @brief Encodes a SlimProto server-to-player frame.
+ *
+ * The frame is a 16-bit big-endian length (opcode plus payload), the 4-byte
+ * opcode and the payload.
+ *
+ * @param op  Four-byte opcode; not NUL-terminated.
+ * @param p   Payload bytes; may be NULL when n is 0.
+ * @param n   Payload length in bytes.
+ * @param o   Output buffer for the encoded frame.
+ * @param cap Size of o in bytes; must be at least n + 6.
+ * @return Encoded frame length (n + 6), or 0 when the frame exceeds the
+ *         16-bit length field or does not fit in o.
  */
 size_t sb_server_frame(
 	const char op[4], const void *p, size_t n, unsigned char *o, size_t cap)
@@ -147,14 +168,18 @@ size_t sb_server_frame(
 	return total + 2;
 }
 
-/* Strict, bounded pre-validation. Full signature verification is performed
- * before this function by catalog.c; this routine deliberately accepts no
- * schema-less data. */
 /**
- * @brief Check whether sb catalog is valid.
- * @param j Input text for j.
- * @param n Capacity or item count associated with the operation.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Performs a strict, bounded structural check of applet catalog JSON.
+ *
+ * Full signature verification is performed before this function by
+ * catalog.c; this routine deliberately accepts no schema-less data. It
+ * requires the "applets" and "version" keys, rejects control characters
+ * other than CR, LF and tab, and checks that strings are closed and brackets
+ * balance. It does not match bracket types.
+ *
+ * @param j JSON text; must be NUL-terminated because strstr() scans it.
+ * @param n Length of j in bytes; 1 to SB_MAX_HTTP_BODY.
+ * @return 1 when the catalog passes the check, 0 otherwise.
  */
 int sb_catalog_valid(const char *j, size_t n)
 {

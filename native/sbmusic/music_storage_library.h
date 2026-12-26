@@ -1,3 +1,6 @@
+/* Bridge between the storage model and the music library: publishing media
+ * snapshots, filtering stale results and revoking resources.
+ */
 #ifndef SB_MUSIC_STORAGE_LIBRARY_H
 #define SB_MUSIC_STORAGE_LIBRARY_H
 #include "music_storage.h"

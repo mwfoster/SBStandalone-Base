@@ -5,7 +5,15 @@
 #include "../common/metadata_text.h"
 #include <string.h>
 
-/** Decode big-endian or synchsafe integer; reject non-synchsafe input. */
+/**
+ * @brief Decodes a 4-byte big-endian or synchsafe ID3 integer.
+ *
+ * @param b Four input bytes.
+ * @param sync Non-zero to decode a 28-bit synchsafe integer, zero for a plain
+ *             32-bit big-endian value.
+ * @return The decoded value, or (size_t)-1 when sync is set and any byte has
+ *         its high bit set.
+ */
 static size_t integer(const unsigned char *b, int sync)
 {
 	if (sync && ((b[0] | b[1] | b[2] | b[3]) & 128))
@@ -16,13 +24,35 @@ static size_t integer(const unsigned char *b, int sync)
 			       ((size_t)b[2] << 8) | b[3];
 }
 
+/**
+ * @brief Converts an ID3 text payload to a bounded UTF-8 string.
+ *
+ * Thin wrapper around sb_metadata_text() with the HLS_TEXT_MAX limit.
+ *
+ * @param out Receives the NUL-terminated UTF-8 text (HLS_TEXT_MAX bytes).
+ * @param enc ID3 text encoding byte (0 Latin-1, 1 UTF-16 with BOM,
+ *            2 UTF-16BE, 3 UTF-8).
+ * @param p Encoded text bytes, after the encoding byte.
+ * @param size Number of bytes in p.
+ */
 static void
 text(char out[HLS_TEXT_MAX], unsigned enc, const unsigned char *p, size_t size)
 {
 	sb_metadata_text(out, HLS_TEXT_MAX, enc, p, size);
 }
 
-/** Find the terminator of an ID3 string in its declared encoding. */
+/**
+ * @brief Finds the end of a NUL-terminated ID3 string in its encoding.
+ *
+ * UTF-16 encodings (1 and 2) use a two-byte, two-byte-aligned terminator;
+ * the others use a single NUL byte.
+ *
+ * @param p String bytes.
+ * @param n Number of bytes available in p.
+ * @param enc ID3 text encoding byte.
+ * @return Length of the string including its terminator, or 0 when no
+ *         terminator is found within n bytes.
+ */
 static size_t terminator(const unsigned char *p, size_t n, unsigned enc)
 {
 	size_t step = (enc == 1 || enc == 2) ? 2 : 1;
@@ -32,7 +62,20 @@ static size_t terminator(const unsigned char *p, size_t n, unsigned enc)
 	return 0;
 }
 
-/** Validate APIC signature and decoded dimensions without image decoding. */
+/**
+ * @brief Checks that APIC data is a plausible PNG or JPEG of bounded size.
+ *
+ * Does not decode the image. For PNG it walks the chunk list and requires a
+ * leading 13-byte IHDR, at least one IDAT and a final empty IEND at the
+ * exact end; chunk CRCs are not verified. For JPEG it requires SOI/EOI
+ * markers and reads the dimensions from the first SOF marker.
+ *
+ * @param p Image bytes.
+ * @param n Number of bytes in p.
+ * @param type 1 for PNG; any other value is treated as JPEG.
+ * @return 1 when the signature is valid and the dimensions are non-zero, at
+ *         most 1024x1024 and at most 262144 pixels; 0 otherwise.
+ */
 static int image(const unsigned char *p, size_t n, unsigned type)
 {
 	unsigned w = 0, h = 0;
@@ -100,7 +143,19 @@ static int image(const unsigned char *p, size_t n, unsigned type)
 	return w && h && w <= 1024 && h <= 1024 && (uint64_t)w * h <= 262144;
 }
 
-/** Decode a completed bounded frame. Unknown/flagged frames never affect audio.
+/**
+ * @brief Decodes one fully captured ID3 frame into the pending event.
+ *
+ * Ignores truncated frames and frames with compression, encryption or
+ * grouping flags, and removes ID3v2.4 unsynchronisation in place. Handles
+ * TIT2/TPE1/TALB text, the Apple transportStreamTimestamp PRIV frame (33-bit
+ * PTS) and APIC artwork: an embedded PNG/JPEG validated by image(), or a
+ * "-->" linked http(s) URL with a strict host character set. A non-front-
+ * cover picture never replaces artwork already found. WXXX/TXXX are
+ * deliberately ignored, so arbitrary provider text is never treated as a
+ * download URL. Unknown or rejected frames never affect audio.
+ *
+ * @param s Parser state; s->frame is modified and s->event is updated.
  */
 static void frame(hls_id3 *s)
 {
@@ -213,7 +268,14 @@ static void frame(hls_id3 *s)
 	s->event.artwork_url[0] = 0;
 }
 
-/** Reset partial parsing but retain callback ownership; no allocations. */
+/**
+ * @brief Discards partial tag state while keeping the callback and counters.
+ *
+ * Preserves the output callback, its context and the malformed-tag counter;
+ * everything else, including the pending event, is zeroed. No allocations.
+ *
+ * @param s Parser state to reset.
+ */
 void hls_id3_reset(hls_id3 *s)
 {
 	uint64_t malformed = s->malformed;
@@ -225,7 +287,14 @@ void hls_id3_reset(hls_id3 *s)
 	s->malformed = malformed;
 }
 
-/** Initialize a caller-owned parser and completion callback. */
+/**
+ * @brief Zeroes a caller-owned ID3 parser and sets its completion callback.
+ *
+ * @param s Parser state to initialize.
+ * @param output Called with the decoded metadata after each complete tag
+ *               that yielded fields, artwork or a timestamp; may be NULL.
+ * @param opaque Context pointer passed unchanged to output.
+ */
 void hls_id3_init(hls_id3 *s, hls_metadata_output output, void *opaque)
 {
 	memset(s, 0, sizeof *s);
@@ -233,7 +302,21 @@ void hls_id3_init(hls_id3 *s, hls_metadata_output output, void *opaque)
 	s->opaque = opaque;
 }
 
-/** Incrementally consume a bounded ID3 tag; malformed metadata is discarded. */
+/**
+ * @brief Consumes ID3v2.3/v2.4 tag bytes incrementally, one byte at a time.
+ *
+ * Scans for an "ID3" header, then walks the extended header and frames,
+ * storing only frames of interest (APIC, PRIV, TIT2, TPE1, TALB) up to the
+ * frame buffer size. Tags over 1 MiB are skipped. ID3v2.3 tag-level
+ * unsynchronisation and a v2.4 footer are handled. When the tag ends, the
+ * output callback receives the event if anything was decoded; malformed tags
+ * increment s->malformed, but frames completed before zero padding are still
+ * delivered. Malformed metadata is discarded and never reported as an error.
+ *
+ * @param s Parser state, updated in place.
+ * @param p Input bytes.
+ * @param n Number of bytes in p.
+ */
 void hls_id3_feed(hls_id3 *s, const unsigned char *p, size_t n)
 {
 	while (n--) {

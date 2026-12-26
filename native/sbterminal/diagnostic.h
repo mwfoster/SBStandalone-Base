@@ -81,6 +81,14 @@ typedef struct {
 	unsigned error;
 } sbt_failure;
 
+/**
+ * @brief Records a failure reason and errno-style detail.
+ *
+ * @param f Failure record to update.
+ * @param reason Reason code (one of SBT_REASONS or SBT_OK).
+ * @param error errno value or other numeric detail, or 0.
+ * @return Always 0, so callers can write "return sbt_fail(...)".
+ */
 static inline int sbt_fail(sbt_failure *f, sbt_reason reason, unsigned error)
 {
 	f->reason = reason;
@@ -88,6 +96,13 @@ static inline int sbt_fail(sbt_failure *f, sbt_reason reason, unsigned error)
 	return 0;
 }
 
+/**
+ * @brief Maps a reason code to its symbolic name.
+ *
+ * @param reason Numeric reason code.
+ * @return Static name such as "POLICY_SHELL", or "UNKNOWN" for unknown
+ *         codes (including SBT_OK).
+ */
 static inline const char *sbt_reason_name(unsigned reason)
 {
 	switch (reason) {
@@ -101,6 +116,13 @@ static inline const char *sbt_reason_name(unsigned reason)
 	}
 }
 
+/**
+ * @brief Maps a reason code to the stage in which it occurs.
+ *
+ * @param reason Numeric reason code.
+ * @return Static stage name such as "policy" or "pty", or "environment" for
+ *         unknown codes.
+ */
 static inline const char *sbt_reason_stage(unsigned reason)
 {
 	switch (reason) {

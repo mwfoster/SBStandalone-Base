@@ -1,3 +1,4 @@
+/* sbupnp network interface selection and presence-failure accounting. */
 #ifndef SBUPNP_NETIF_H
 #define SBUPNP_NETIF_H
 #include <stddef.h>

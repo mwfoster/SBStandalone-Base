@@ -1,3 +1,8 @@
+/*
+ * Integration test for local music playback with a mocked SlimProto
+ * decoder: real library, scoped storage opens, stream registry IPC, queue,
+ * Now Playing metadata, codec gating, media removal and concurrent scans.
+ */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include "music_playback.h"
@@ -24,12 +29,25 @@ static char last_token[65];
 static sb_music_playback *playback;
 static sb_physical_owner owner;
 
+/**
+ * @brief Sleeps for one millisecond between polling iterations.
+ */
 static void rest(void)
 {
 	struct timespec t = {0, 1000000};
 	nanosleep(&t, NULL);
 }
 
+/**
+ * @brief Runs a synchronous library request and asserts the exchange works.
+ *
+ * Only the transport status is asserted; the result status is returned to
+ * the caller unchecked.
+ *
+ * @param db Running library handle.
+ * @param request Request to execute.
+ * @return The library result.
+ */
 static sb_ml_result exchange(sb_music_library *db, sb_ml_request *request)
 {
 	sb_ml_result result;
@@ -37,6 +55,20 @@ static sb_ml_result exchange(sb_music_library *db, sb_ml_request *request)
 	return result;
 }
 
+/**
+ * @brief Mock SlimProto sender that records strm commands from playback.
+ *
+ * Asserts that the frame is a strm command for a stream with valid
+ * connection and owner generations, counts it and remembers its command
+ * letter. For a start ('s') it also counts the start and copies the
+ * 64-character token that follows "/music/stream/" into last_token.
+ *
+ * @param unused Sender context; ignored.
+ * @param frame Complete SlimProto frame including the 2-byte length.
+ * @param length Frame length in bytes.
+ * @param stream Stream the frame belongs to.
+ * @return Always 1 (frame accepted).
+ */
 static int send_frame(void *unused,
 		      const unsigned char *frame,
 		      size_t length,
@@ -63,6 +95,9 @@ static int send_frame(void *unused,
 	return 1;
 }
 
+/**
+ * @brief Advances the stream registry and playback to the current time.
+ */
 static void tick(void)
 {
 	uint64_t now = np_monotonic_ms();
@@ -70,6 +105,14 @@ static void tick(void)
 	sb_playback_tick(playback, now);
 }
 
+/**
+ * @brief Ticks playback until it reaches the expected phase.
+ *
+ * Prints the phase and playback error and fails the test when playback
+ * enters SB_PLAY_FAILED first or 25 s pass.
+ *
+ * @param expected Phase to wait for.
+ */
 static void phase(sb_play_phase expected)
 {
 	uint64_t until = np_monotonic_ms() + 25000;
@@ -90,6 +133,9 @@ static void phase(sb_play_phase expected)
 	}
 }
 
+/**
+ * @brief Ticks playback 25 times, 1 ms apart, to let asynchronous work land.
+ */
 static void settle(void)
 {
 	for (unsigned i = 0; i < 25; i++) {
@@ -98,6 +144,14 @@ static void settle(void)
 	}
 }
 
+/**
+ * @brief Attaches a mock MP3/FLAC player and completes the idle proof.
+ *
+ * Checks that the idle proof is refused while the adapter reports it is
+ * not yet released, then retries with a released adapter for up to 5 s.
+ *
+ * @param connection SlimProto connection number to attach.
+ */
 static void attach(unsigned connection)
 {
 	sb_slim_hello hello = {0};
@@ -126,6 +180,15 @@ static void attach(unsigned connection)
 	}
 }
 
+/**
+ * @brief Feeds a STAT event for the current stream into playback.
+ *
+ * Asserts that playback accepts the event.
+ *
+ * @param code Four-character STAT code such as "STMs"; not NUL-terminated.
+ * @param jiffies Firmware jiffies value for the event.
+ * @param elapsed Elapsed playback time in milliseconds.
+ */
 static void event(const char *code, unsigned jiffies, unsigned elapsed)
 {
 	sb_slim_event e = {0};
@@ -141,6 +204,14 @@ static void event(const char *code, unsigned jiffies, unsigned elapsed)
 		np_monotonic_ms()));
 }
 
+/**
+ * @brief Tests parsing of the offset and count arguments of "status".
+ *
+ * Covers the default single-item window, explicit offset and count, Jive's
+ * "-" offset resolving to the audible track, then the intended track, then
+ * 0, and rejection of a missing count, non-numeric offset, count above 200,
+ * missing offset and an empty argument list.
+ */
 static void status_args(void)
 {
 	uint32_t off = 99, qty = 99;
@@ -164,6 +235,25 @@ static void status_args(void)
 	assert(!sb_playback_status_args(0, NULL, NULL, 0, 0, &off, &qty));
 }
 
+/**
+ * @brief Runs the playback integration scenario against a mock decoder.
+ *
+ * Builds a four-track library (MP3, FLAC, Ogg, MP3) on a real tmpfs root,
+ * probes the resource bridge, attaches a player and plays track 0. The
+ * default path checks STAT metadata, keepalive polling, pause and resume,
+ * a failed Ogg load that leaves the queue and stream intact, the post-drain
+ * stop and in-place advance to the next track, connection fencing, and
+ * media removal. In "single-mp3" mode it instead checks codec gating,
+ * mid-play switches, clean release, takeover by another owner and the
+ * resource ACK timeout. With fixtures it also runs a 1000-file scan while
+ * browse queries run concurrently and prints a JSON summary.
+ *
+ * @param argc Argument count; 1 for synthetic files only.
+ * @param argv argv[1] scanner helper path, argv[2] fixture directory with
+ *             base.mp3, comments.flac and comments.ogg, and optional
+ *             argv[3] "single-mp3".
+ * @return 0 when every check passes; failures abort through assert().
+ */
 int main(int argc, char **argv)
 {
 	status_args();

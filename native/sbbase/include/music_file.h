@@ -1,3 +1,6 @@
+/* Single-job worker that opens local library tracks or network streams and
+ * hands the descriptor back as a resource registration message. */
+
 #ifndef SB_MUSIC_FILE_H
 #define SB_MUSIC_FILE_H
 #include "../../sbmusic/music_storage.h"

@@ -5,12 +5,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @brief Stores an error message and returns the failure code.
+ *
+ * @param out Buffer that receives the message; truncated to fit.
+ * @param n   Size of out in bytes.
+ * @param s   Message text to copy.
+ * @return Always -1.
+ */
 static int fail(char *out, size_t n, const char *s)
 {
 	snprintf(out, n, "%s", s);
 	return -1;
 }
 
+/**
+ * @brief Appends one line and a newline to the normalized profile text.
+ *
+ * @param p Profile whose config buffer is extended in place.
+ * @param s Line to append, without a trailing newline.
+ * @return 0 on success, -1 when the line would not fit in p->config (the
+ *         buffer is then left unchanged).
+ */
 static int append(VpnProfile *p, const char *s)
 {
 	size_t used = strlen(p->config), n = strlen(s);
@@ -22,6 +38,14 @@ static int append(VpnProfile *p, const char *s)
 	return 0;
 }
 
+/**
+ * @brief Checks that a string is a plain decimal number within a range.
+ *
+ * @param s  Text to check; must be non-empty and consist only of digits.
+ * @param lo Smallest accepted value.
+ * @param hi Largest accepted value.
+ * @return 1 when s is all digits and lo <= value <= hi, otherwise 0.
+ */
 static int number(const char *s, unsigned lo, unsigned hi)
 {
 	if (!*s || strspn(s, "0123456789") != strlen(s))
@@ -30,6 +54,15 @@ static int number(const char *s, unsigned lo, unsigned hi)
 	return n >= lo && n <= hi;
 }
 
+/**
+ * @brief Checks that a remote host name or IPv4 literal is safe to emit.
+ *
+ * Allows only letters, digits, dots and hyphens, at most 253 characters,
+ * not starting with a dot or hyphen. It does not resolve the name.
+ *
+ * @param s Host text to check.
+ * @return 1 when the host is acceptable, otherwise 0.
+ */
 static int host(const char *s)
 {
 	if (!*s || strlen(s) > 253 || s[0] == '-' || s[0] == '.')
@@ -40,7 +73,18 @@ static int host(const char *s)
 	return 1;
 }
 
-/* Quotes are supported; escapes and multiline directives are deliberately not.
+/**
+ * @brief Splits a directive line into at most five words in place.
+ *
+ * Words are separated by whitespace and may be wrapped in single or double
+ * quotes. Quotes are supported; escapes and multiline directives are
+ * deliberately not: backslashes, stray quotes and control characters are
+ * rejected. A '#' or ';' at the start of a word ends the line as a comment.
+ *
+ * @param line Directive text; modified by writing NUL terminators.
+ * @param v    Receives pointers into line for each word.
+ * @return Number of words found (0 for an empty line), or -1 when there
+ *         are more than five words or the quoting is malformed.
  */
 static int words(char *line, char *v[5])
 {
@@ -72,6 +116,29 @@ static int words(char *line, char *v[5])
 	return n;
 }
 
+/**
+ * @brief Validates an uploaded OpenVPN profile and builds a safe copy.
+ *
+ * Uploaded text is never passed through to the privileged client. Only an
+ * allow-list of directives with checked arguments is accepted; each is
+ * re-emitted with every word quoted into out->config, and inline
+ * ca/cert/key/tls-auth/tls-crypt blocks are copied verbatim after checks
+ * (encrypted keys are refused). "dev", "proto", "port", "remote",
+ * "auth-user-pass" and similar directives are consumed into the structured
+ * fields instead of being copied. The profile must contain client, at least
+ * one remote, "remote-cert-tls server" and an inline CA, and cert and key
+ * must both be present or both absent. Remotes without an explicit port or
+ * protocol inherit the profile-wide values (default 1194/udp4). The
+ * temporary copy of the input is wiped before it is freed.
+ *
+ * @param input Profile text, NUL-terminated, 1 to VPN_CONFIG_LIMIT bytes.
+ * @param out   Receives the parsed profile; always cleared first, and only
+ *              meaningful when 0 is returned.
+ * @param error Receives a human-readable reason on failure.
+ * @param cap   Size of error in bytes.
+ * @return 0 when the profile is accepted, -1 on any validation or memory
+ *         failure (error is then set).
+ */
 int vpn_profile_parse(const char *input,
 		      VpnProfile *out,
 		      char *error,

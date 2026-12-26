@@ -32,7 +32,15 @@ typedef struct {
 
 static metadata_waiter *waiters[2];
 
-/** Signal bounded registered waits; lock held, writes never block audio. */
+/**
+ * @brief Wakes every long-poll waiter registered for a session identity.
+ *
+ * The caller must hold the registry mutex. Writes one byte to each matching
+ * waiter's non-blocking pipe and ignores the result, so a full pipe never
+ * blocks the audio relay.
+ *
+ * @param id Session identity (first 32 hex characters are compared).
+ */
 static void notify(const char *id)
 {
 	for (unsigned i = 0; i < 2; i++)
@@ -43,7 +51,13 @@ static void notify(const char *id)
 		}
 }
 
-/** Bound natural-EOF retention without a cleanup thread or wall-clock timers.
+/**
+ * @brief Returns the current CLOCK_MONOTONIC time in whole seconds.
+ *
+ * Used to bound natural-EOF retention without a cleanup thread or
+ * wall-clock timers.
+ *
+ * @return Seconds since an arbitrary fixed point; unaffected by clock changes.
  */
 static time_t monotonic_seconds(void)
 {
@@ -52,7 +66,16 @@ static time_t monotonic_seconds(void)
 	return now.tv_sec;
 }
 
-/** Expire finished slots on demand; caller holds the registry mutex. */
+/**
+ * @brief Frees finished sessions that have expired, waking their waiters.
+ *
+ * The caller must hold the registry mutex. Sessions still streaming are
+ * never touched.
+ *
+ * @param reclaim Non-zero to free every finished session immediately (a new
+ *                stream needs the slot); zero to free only sessions finished
+ *                at least 120 seconds ago.
+ */
 static void expire_finished(int reclaim)
 {
 	time_t now = monotonic_seconds();
@@ -65,7 +88,18 @@ static void expire_finished(int reclaim)
 		}
 }
 
-/** Allocate a session only with kernel-generated unpredictable identity. */
+/**
+ * @brief Allocates a metadata session with a random 128-bit identity.
+ *
+ * Reads 16 bytes from /dev/urandom, reclaims finished slots and claims one
+ * of the two registry slots. The returned session is released with
+ * hls_metadata_close().
+ *
+ * @param id Receives the identity as 32 lowercase hex characters plus NUL;
+ *           written only on success.
+ * @return Opaque session handle, or NULL when randomness or memory is
+ *         unavailable or both slots are busy.
+ */
 void *hls_metadata_open(char id[33])
 {
 	unsigned char random[16];
@@ -103,7 +137,18 @@ void *hls_metadata_open(char id[33])
 	return NULL;
 }
 
-/** Append one ordered event; duplicates are suppressed independent of timing.
+/**
+ * @brief Appends one metadata event to a session's ring of recent events.
+ *
+ * Events without text fields or artwork are ignored, and an event identical
+ * to the previous one is suppressed regardless of its timing. The stored copy
+ * receives the next revision number and the given position; once the ring
+ * holds HLS_EVENTS entries the oldest is overwritten. Waiters are woken.
+ *
+ * @param opaque Session from hls_metadata_open(); NULL is ignored.
+ * @param event Decoded metadata to copy; not retained.
+ * @param position_ms Audio position in milliseconds at which the event
+ *                    applies.
  */
 void hls_metadata_publish(void *opaque,
 			  const hls_metadata *event,
@@ -140,7 +185,15 @@ void hls_metadata_publish(void *opaque,
 	pthread_mutex_unlock(&lock);
 }
 
-/** Retire identity/artwork atomically before freeing the bounded session. */
+/**
+ * @brief Removes a session from the registry immediately and frees it.
+ *
+ * Used for cancellation: identity and artwork become unreachable at once.
+ * Waiters are woken before the slot is cleared.
+ *
+ * @param opaque Session from hls_metadata_open(); NULL is ignored. Invalid
+ *               after the call.
+ */
 void hls_metadata_close(void *opaque)
 {
 	if (!opaque)
@@ -154,8 +207,15 @@ void hls_metadata_close(void *opaque)
 	free(opaque);
 }
 
-/** Retain natural-EOF events briefly for audio already buffered in Jive.
- * New streams may reclaim the slot; cancellation never enters this state. */
+/**
+ * @brief Marks a session as ended at natural EOF while keeping its events.
+ *
+ * Events stay readable for up to 120 seconds for audio already buffered in
+ * Jive; a new stream may reclaim the slot earlier. Cancellation never enters
+ * this state. The registry, not the caller, frees the session afterwards.
+ *
+ * @param opaque Session from hls_metadata_open(); NULL is ignored.
+ */
 void hls_metadata_finish(void *opaque)
 {
 	if (!opaque)
@@ -166,7 +226,17 @@ void hls_metadata_finish(void *opaque)
 	pthread_mutex_unlock(&lock);
 }
 
-/** JSON-escape already validated UTF-8 text into a caller-owned buffer. */
+/**
+ * @brief Writes text as a JSON string literal, quotes included.
+ *
+ * Escapes '"' and '\' and drops control characters. The text is assumed to
+ * be valid UTF-8 already. No bounds check: out must hold at least
+ * 2 * strlen(text) + 3 bytes.
+ *
+ * @param out Destination buffer; receives a NUL-terminated string.
+ * @param text NUL-terminated input text.
+ * @return Number of characters written, excluding the terminating NUL.
+ */
 static size_t quoted(char *out, const char *text)
 {
 	size_t n = 0;
@@ -182,7 +252,20 @@ static size_t quoted(char *out, const char *text)
 	return n;
 }
 
-/** Send only a small bounded response outside the registry mutex. */
+/**
+ * @brief Sends a complete HTTP/1.1 response with Connection: close.
+ *
+ * Must be called outside the registry mutex. Adds no-store, nosniff and
+ * X-SB-Metadata-Wait headers. Stops silently on a send error; does not close
+ * fd.
+ *
+ * @param fd Connected client socket.
+ * @param status HTTP status code.
+ * @param mime Content-Type value.
+ * @param body Response body bytes.
+ * @param size Number of bytes in body, also sent as Content-Length.
+ * @param head Non-zero for a HEAD request: only the header is sent.
+ */
 static void response(int fd,
 		     int status,
 		     const char *mime,
@@ -214,8 +297,24 @@ static void response(int fd,
 	}
 }
 
-/** Serve the next event/artwork only for an active opaque session identity.
- * /hls-meta/<id>?after=N and /hls-meta/<id>/art/<revision> are read-only.
+/**
+ * @brief Serves the read-only /hls-meta/ routes for an active session.
+ *
+ * Routes: /hls-meta/<id>?after=N[&wait=S] returns the first event with a
+ * revision above N as JSON, or {"pending":true} (plus "finished" after
+ * natural EOF); /hls-meta/<id>/art/<revision> returns embedded artwork.
+ * With wait (at most 30 seconds) the request long-polls once on a waiter
+ * pipe without holding the mutex; client EOF ends the wait without a
+ * response. Only two waiters may exist and one per session (otherwise 429).
+ * Linked artwork URLs are rewritten to the local public-only artwork route.
+ * Malformed identities or queries get 400, unknown sessions 404. Does not
+ * close fd.
+ *
+ * @param fd Connected client socket.
+ * @param target Request target (path and query).
+ * @param head Non-zero for a HEAD request.
+ * @return 1 when the route was handled (a response may have been sent), 0
+ *         when target is not under /hls-meta/.
  */
 int hls_metadata_http(int fd, const char *target, int head)
 {

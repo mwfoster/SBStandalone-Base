@@ -1,3 +1,5 @@
+/* LMS/Comet command limits, parse results and the strict JSON validator and
+ * command parser implemented in lms_command.c. */
 #ifndef SB_LMS_COMMAND_H
 #define SB_LMS_COMMAND_H
 #include <stddef.h>

@@ -11,8 +11,12 @@
 #include <linux/module.h>
 
 /**
- * @brief Initialize sbdiag.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Module init hook; logs that the diagnostic module loaded.
+ *
+ * Registers nothing and touches no hardware; loading successfully is the
+ * whole ABI probe.
+ *
+ * @return Always 0.
  */
 static int __init sbdiag_init(void)
 {
@@ -21,7 +25,7 @@ static int __init sbdiag_init(void)
 }
 
 /**
- * @brief Handle sbdiag exit.
+ * @brief Module exit hook; logs that the diagnostic module unloaded.
  */
 static void __exit sbdiag_exit(void)
 {

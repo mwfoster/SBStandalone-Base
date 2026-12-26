@@ -1,3 +1,5 @@
+/* Now Playing manager for sbbase: source leases, playback state, player
+ * power/volume, the Now Playing HTTP API and shared LMS JSON helpers. */
 #ifndef NOWPLAYING_H
 #define NOWPLAYING_H
 

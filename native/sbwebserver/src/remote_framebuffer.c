@@ -23,8 +23,9 @@
 #endif
 
 /**
- * @brief Handle milliseconds.
- * @return Value produced by the operation.
+ * @brief Returns the wall-clock time in milliseconds.
+ *
+ * @return Milliseconds since the Unix epoch.
  */
 static uint64_t milliseconds(void)
 {
@@ -34,8 +35,9 @@ static uint64_t milliseconds(void)
 }
 
 /**
- * @brief Handle microseconds.
- * @return Value produced by the operation.
+ * @brief Returns the wall-clock time in microseconds.
+ *
+ * @return Microseconds since the Unix epoch.
  */
 static uint64_t microseconds(void)
 {
@@ -45,10 +47,13 @@ static uint64_t microseconds(void)
 }
 
 /**
- * @brief Handle reserve.
- * @param fb Object referenced by fb.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Grows the current and previous frame buffers to at least n bytes.
+ *
+ * @param fb Framebuffer state whose buffers are reallocated.
+ * @param n Required size of each buffer in bytes.
+ * @return 0 when both buffers hold at least @p n bytes, -1 when an
+ *         allocation failed (existing buffers stay valid; capacity is not
+ *         raised).
  */
 static int reserve(RemoteFramebuffer *fb, size_t n)
 {
@@ -68,8 +73,9 @@ static int reserve(RemoteFramebuffer *fb, size_t n)
 }
 
 /**
- * @brief Initialize remote fb.
- * @param fb Object referenced by fb.
+ * @brief Initializes framebuffer capture state to empty.
+ *
+ * @param fb State to initialize; must not be NULL.
  */
 void remote_fb_init(RemoteFramebuffer *fb)
 {
@@ -77,8 +83,9 @@ void remote_fb_init(RemoteFramebuffer *fb)
 }
 
 /**
- * @brief Release resources owned by remote fb.
- * @param fb Object referenced by fb.
+ * @brief Frees the frame buffers and resets the capture state.
+ *
+ * @param fb State to release; it may be reused after remote_fb_init().
  */
 void remote_fb_free(RemoteFramebuffer *fb)
 {
@@ -88,9 +95,10 @@ void remote_fb_free(RemoteFramebuffer *fb)
 }
 
 /**
- * @brief Handle remote fb error.
- * @param fb Object referenced by fb.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Returns the message describing the last capture failure.
+ *
+ * @param fb Capture state.
+ * @return Pointer into @p fb; empty string after a successful capture.
  */
 const char *remote_fb_error(const RemoteFramebuffer *fb)
 {
@@ -98,11 +106,16 @@ const char *remote_fb_error(const RemoteFramebuffer *fb)
 }
 
 /**
- * @brief Handle remote fb validate layout.
- * @param l Object referenced by l.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks that a framebuffer layout can be captured safely.
+ *
+ * Accepts only RGB565 (16 bpp) and XRGB8888 (32 bpp), dimensions from 1 to
+ * 2048, a stride covering a full row, and a visible page that lies inside
+ * both the virtual resolution and the mapped memory.
+ *
+ * @param l Layout to check.
+ * @param e Receives a human-readable reason on failure.
+ * @param n Size of @p e in bytes.
+ * @return 0 when the layout is acceptable, -1 otherwise.
  */
 int remote_fb_validate_layout(const RemoteFramebufferLayout *l,
 			      char *e,
@@ -144,12 +157,18 @@ int remote_fb_validate_layout(const RemoteFramebufferLayout *l,
 }
 
 /**
- * @brief Handle remote fb accept pixels.
- * @param fb Object referenced by fb.
- * @param source Input text for source.
- * @param p Input text for p.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Stores a captured frame and detects whether it changed.
+ *
+ * A frame counts as changed when its length, source or bytes differ from the
+ * previous one. A changed frame becomes fb->previous (buffers are swapped),
+ * the source is remembered and the sequence number is incremented.
+ *
+ * @param fb Capture state.
+ * @param source Source name the frame came from, e.g. "fb0" or "fb1p0".
+ * @param p Pixel data, @p n bytes long.
+ * @param n Frame length in bytes.
+ * @return 1 when the frame changed, 0 when identical, -1 when buffers could
+ *         not be allocated.
  */
 int remote_fb_accept_pixels(RemoteFramebuffer *fb,
 			    const char *source,
@@ -179,12 +198,16 @@ int remote_fb_accept_pixels(RemoteFramebuffer *fb,
 
 #ifdef __linux__
 /**
- * @brief Handle layout ok.
- * @param f Open stream to process.
- * @param v Object referenced by v.
- * @param e Mutable text buffer for e.
- * @param n Capacity or item count associated with the operation.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Checks kernel framebuffer info for a supported, capturable layout.
+ *
+ * Rejects horizontal panning, MSB-right channels and anything other than
+ * packed-pixel true-colour, then applies remote_fb_validate_layout().
+ *
+ * @param f Fixed screen info from FBIOGET_FSCREENINFO.
+ * @param v Variable screen info from FBIOGET_VSCREENINFO.
+ * @param e Receives a human-readable reason on failure.
+ * @param n Size of @p e in bytes.
+ * @return 1 when the layout is supported, 0 otherwise.
  */
 static int layout_ok(const struct fb_fix_screeninfo *f,
 		     const struct fb_var_screeninfo *v,
@@ -214,12 +237,16 @@ static int layout_ok(const struct fb_fix_screeninfo *f,
 }
 
 /**
- * @brief Parse source.
- * @param s Input text for s.
- * @param path Filesystem path to process.
- * @param forced Object referenced by forced.
- * @param page Object referenced by page.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Maps a capture source name to a device path and optional page.
+ *
+ * Accepts "fb0", "fb1", "auto" (fb0 on Fab4/RG35XXH, fb1 otherwise) and
+ * "fbNpP" with N and P each 0 or 1, which forces page P.
+ *
+ * @param s Source name.
+ * @param path Receives a static device path string.
+ * @param forced Receives 1 when a page is forced, otherwise 0.
+ * @param page Receives the forced page number, otherwise 0.
+ * @return 1 when @p s is valid, 0 otherwise.
  */
 static int
 parse_source(const char *s, const char **path, int *forced, unsigned *page)
@@ -259,11 +286,18 @@ parse_source(const char *s, const char **path, int *forced, unsigned *page)
 #endif
 
 /**
- * @brief Handle remote fb capture.
- * @param fb Object referenced by fb.
- * @param source Input text for source.
- * @param out Destination buffer for the result.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Captures the visible framebuffer page from the selected device.
+ *
+ * Repeats the last frame (with changed = 0) when the same source was
+ * captured less than 100 ms ago. Otherwise maps the device read-only, copies
+ * the active page and retries once when the page flipped during the copy.
+ * Unsupported on non-Linux hosts.
+ *
+ * @param fb Capture state; on failure remote_fb_error() explains why.
+ * @param source Source name accepted by parse_source().
+ * @param out Receives frame metadata; out->pixels points into @p fb and stays
+ *            valid until the next capture or remote_fb_free().
+ * @return 0 on success, -1 on failure.
  */
 int remote_fb_capture(RemoteFramebuffer *fb,
 		      const char *source,

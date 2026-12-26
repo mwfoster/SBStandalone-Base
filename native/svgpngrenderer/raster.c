@@ -53,6 +53,17 @@ struct Raster {
 	struct timespec begin;
 };
 
+/**
+ * @brief Records a categorized failure and jumps to raster_render()'s cleanup.
+ *
+ * Copies reason, because library messages are only valid during their
+ * callback. Never returns.
+ *
+ * @param r Render state.
+ * @param category Failure category for the log and trace line.
+ * @param code Exit status to return.
+ * @param reason Failure description; copied.
+ */
 static void
 failure(Raster *r, const char *category, int code, const char *reason)
 {
@@ -63,12 +74,29 @@ failure(Raster *r, const char *category, int code, const char *reason)
 	longjmp(r->jump, 1);
 }
 
+/**
+ * @brief Fails with the default invalid_image category and exit status 65.
+ *
+ * Never returns.
+ *
+ * @param r Render state.
+ * @param reason Static failure description; not copied.
+ */
 static void reject(Raster *r, const char *reason)
 {
 	r->reason = reason;
 	longjmp(r->jump, 1);
 }
 
+/**
+ * @brief libpng error callback that logs the message and aborts the render.
+ *
+ * Reports encoding_failure (73) for the writer and decoder_failure (74) for
+ * the reader. Never returns.
+ *
+ * @param p libpng read or write structure.
+ * @param reason libpng error message.
+ */
 static void png_failure(png_structp p, png_const_charp reason)
 {
 	Raster *r = png_get_error_ptr(p);
@@ -80,6 +108,15 @@ static void png_failure(png_structp p, png_const_charp reason)
 		"PNG decoding/encoding failed");
 }
 
+/**
+ * @brief libpng warning callback that logs the warning.
+ *
+ * A warning about a user limit (image size or chunk limits) is turned into
+ * a resource_limit failure (75).
+ *
+ * @param p libpng read or write structure.
+ * @param reason libpng warning message.
+ */
 static void png_warning_log(png_structp p, png_const_charp reason)
 {
 	fprintf(stderr, "raster: PNG warning: %s\n", reason);
@@ -87,6 +124,14 @@ static void png_warning_log(png_structp p, png_const_charp reason)
 		failure(png_get_error_ptr(p), "resource_limit", 75, reason);
 }
 
+/**
+ * @brief libjpeg error_exit callback that logs the message and aborts.
+ *
+ * Out-of-memory errors are reported as resource_limit (75), all others as
+ * decoder_failure (74). Never returns.
+ *
+ * @param p libjpeg common structure.
+ */
 static void jpeg_failure(j_common_ptr p)
 {
 	JpegError *e = (JpegError *)p->err;
@@ -99,12 +144,28 @@ static void jpeg_failure(j_common_ptr p)
 	failure(e->r, "decoder_failure", 74, message);
 }
 
+/**
+ * @brief libjpeg emit_message callback that treats warnings as fatal.
+ *
+ * Corrupt-data warnings such as truncation must not produce a cached image.
+ * Trace messages (level >= 0) are ignored.
+ *
+ * @param p libjpeg common structure.
+ * @param level Message level; negative for warnings.
+ */
 static void jpeg_message(j_common_ptr p, int level)
 {
 	if (level < 0)
 		jpeg_failure(p); /* Truncation must not create a cache hit. */
 }
 
+/**
+ * @brief Allocates zeroed memory or fails the render with resource_limit.
+ *
+ * @param r Render state.
+ * @param bytes Number of bytes to allocate.
+ * @return Zeroed memory owned by the caller; never NULL.
+ */
 static void *allocate(Raster *r, size_t bytes)
 {
 	void *p = calloc(1, bytes);
@@ -113,6 +174,20 @@ static void *allocate(Raster *r, size_t bytes)
 	return p;
 }
 
+/**
+ * @brief Validates source dimensions and computes the output size.
+ *
+ * Fails when a side exceeds SIDE_LIMIT or the image has more than
+ * PIXEL_LIMIT pixels. The output fits within the maximum box keeping the
+ * aspect ratio; it is never cropped or enlarged, and each side is at least
+ * one pixel.
+ *
+ * @param r Render state; sw, sh, dw and dh are set.
+ * @param w Source width in pixels.
+ * @param h Source height in pixels.
+ * @param mw Maximum output width.
+ * @param mh Maximum output height.
+ */
 static void setup(Raster *r, unsigned w, unsigned h, unsigned mw, unsigned mh)
 {
 	if (!w || !h || w > SIDE_LIMIT || h > SIDE_LIMIT ||
@@ -142,6 +217,14 @@ static void setup(Raster *r, unsigned w, unsigned h, unsigned mw, unsigned mh)
 	}
 }
 
+/**
+ * @brief Allocates the row buffers and writes the PNG output header.
+ *
+ * Uses the final source and output sizes in r. Output is 8-bit RGBA,
+ * non-interlaced, at compression level 3.
+ *
+ * @param r Render state.
+ */
 static void start_output(Raster *r)
 {
 	fprintf(stderr,
@@ -178,6 +261,15 @@ static void start_output(Raster *r)
 	png_write_info(r->writer, r->write_info);
 }
 
+/**
+ * @brief Writes one output row from the accumulated area sums.
+ *
+ * Colours are un-premultiplied by the accumulated alpha weight; alpha is
+ * the average over the full source area of the output pixel. Clears the
+ * sums and advances r->output_y.
+ *
+ * @param r Render state.
+ */
 static void write_row(Raster *r)
 {
 	uint64_t area = (uint64_t)r->sw * r->sh;
@@ -195,6 +287,16 @@ static void write_row(Raster *r)
 	r->output_y++;
 }
 
+/**
+ * @brief Adds one decoded source row to the area-averaging accumulators.
+ *
+ * The row (RGBA in r->row) is first reduced horizontally with exact integer
+ * coverage weights and alpha-premultiplied colours, then added vertically
+ * to the current output row; each completed output row is written.
+ *
+ * @param r Render state.
+ * @param y Index of the source row.
+ */
 static void consume(Raster *r, unsigned y)
 {
 	memset(r->horizontal, 0, (size_t)r->dw * 4 * sizeof(uint32_t));
@@ -235,6 +337,17 @@ static void consume(Raster *r, unsigned y)
 	}
 }
 
+/**
+ * @brief Decodes a PNG row by row and streams it into the downsampler.
+ *
+ * Sets libpng limits (side length, 64 KiB chunks) and converts every pixel
+ * format to 8-bit RGBA. Interlaced PNGs are rejected because they would
+ * need full-frame storage.
+ *
+ * @param r Render state with r->input open.
+ * @param mw Maximum output width.
+ * @param mh Maximum output height.
+ */
 static void decode_png(Raster *r, unsigned mw, unsigned mh)
 {
 	r->reader = png_create_read_struct(
@@ -289,6 +402,11 @@ static void decode_png(Raster *r, unsigned mw, unsigned mh)
 	png_read_end(r->reader, NULL);
 }
 
+/**
+ * @brief libjpeg progress callback that limits the number of input scans.
+ *
+ * @param p libjpeg common structure.
+ */
 static void jpeg_progress(j_common_ptr p)
 {
 	Raster *r = ((JpegError *)p->err)->r;
@@ -296,6 +414,20 @@ static void jpeg_progress(j_common_ptr p)
 		failure(r, "resource_limit", 75, "JPEG scan limit exceeded");
 }
 
+/**
+ * @brief Decodes a baseline or progressive JPEG and streams it into the
+ *        downsampler.
+ *
+ * Limits libjpeg's memory, preflights the coefficient storage that
+ * multi-scan JPEGs need against JPEG_COEFFICIENT_LIMIT, and rejects
+ * arithmetic coding and colour spaces other than RGB, YCbCr and grayscale.
+ * DCT scaling (1/2 to 1/8) removes pixels before they reach the row
+ * buffers, while keeping the decoded size at least as large as the output.
+ *
+ * @param r Render state with r->input open.
+ * @param mw Maximum output width.
+ * @param mh Maximum output height.
+ */
 static void decode_jpeg(Raster *r, unsigned mw, unsigned mh)
 {
 	r->jpeg.err = jpeg_std_error(&r->jpeg_error.base);
@@ -397,6 +529,23 @@ static void decode_jpeg(Raster *r, unsigned mw, unsigned mh)
 	jpeg_finish_decompress(&r->jpeg);
 }
 
+/**
+ * @brief Resizes a PNG or JPEG file into a PNG with bounded memory.
+ *
+ * The maximum box is additionally capped at 320x240. Output goes to a
+ * temporary file next to output and is renamed into place only on success.
+ * Logs a summary to stderr and an HTTPTRACE line (with SB_IMAGE_TRACE_ID)
+ * to syslog.
+ *
+ * @param fd Open input file; always consumed (closed), also on failure. The
+ *           caller has already checked its type and size.
+ * @param output Path of the PNG to create.
+ * @param mw Maximum output width in pixels.
+ * @param mh Maximum output height in pixels.
+ * @return 0 on success; 65 for invalid images, 69 for unsupported formats,
+ *         73 for output failures, 74 for decoder failures, 75 for resource
+ *         limits.
+ */
 int raster_render(int fd, const char *output, unsigned mw, unsigned mh)
 {
 	if (mw > 320)

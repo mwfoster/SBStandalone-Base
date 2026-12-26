@@ -1,3 +1,6 @@
+/* Public interface of the bounded audio metadata parser (FLAC, MP3, Ogg
+ * Vorbis) and the result record passed back from the isolated helper.
+ */
 #ifndef SB_MUSIC_METADATA_H
 #define SB_MUSIC_METADATA_H
 #include "music_library.h"

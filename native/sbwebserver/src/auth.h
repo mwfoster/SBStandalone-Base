@@ -1,3 +1,4 @@
+/* Browser pairing, session cookies and origin checks for sbwebserver. */
 #ifndef SB_AUTH_H
 #define SB_AUTH_H
 #include "mongoose.h"

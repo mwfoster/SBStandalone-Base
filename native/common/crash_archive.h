@@ -1,3 +1,5 @@
+/* Interface of the persistent crash archive in crash_archive.c: rotation of
+ * crash records at startup and descriptor-relative access to the archive. */
 #ifndef SB_CRASH_ARCHIVE_H
 #define SB_CRASH_ARCHIVE_H
 int sb_crash_archive_run(void);

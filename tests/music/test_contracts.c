@@ -1,9 +1,24 @@
+/* Host tests for the music_contracts.h guard helpers; no runtime controller. */
 #include "../../native/common/music_contracts.h"
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>
 #include "nowplaying.h"
 
+/**
+ * @brief Verifies the music contract guards reject stale or invalid state.
+ *
+ * Checks that music stays disabled, page sizes fit the query limit, media
+ * identity compares generation, source and online state, a now-playing
+ * claim is not treated as an ownership yield, yield acks require matching
+ * generation and connection and expire, the stream state machine ignores
+ * stale epochs and duplicate events, queue updates need the expected
+ * revision and bounded results, queries are bounded, resources expire and
+ * are bound to media, generation and method, and byte ranges cannot
+ * overflow.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	sb_music_media media = {{{1}}, 7, 1}, other = media;

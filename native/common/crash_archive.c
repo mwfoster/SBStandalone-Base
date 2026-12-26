@@ -1,3 +1,7 @@
+/* Crash-report archive. Root's crash reports are small NAND-backed files,
+ * never core dumps. Copy in bounded buffers and remove a source only after
+ * durable byte verification. The archive is private, outside the firmware's
+ * nonrecursive /root scan. */
 #define _POSIX_C_SOURCE 200809L
 #include "crash_archive.h"
 #include <sys/stat.h>
@@ -12,9 +16,15 @@
 #include <string.h>
 #include <time.h>
 
-/* Root's crash reports are small NAND-backed files, never core dumps. Copy
- * in bounded buffers and remove a source only after durable byte verification.
- * The archive is private, outside the firmware's nonrecursive /root scan.
+/**
+ * @brief Checks that a file name is an acceptable crash report name.
+ *
+ * Used both for source reports in /root and for archived copies.
+ *
+ * @param name File name (not a path); may be NULL.
+ * @return 1 when name is 10 to 180 bytes, starts with "crashlog.", has no
+ *         ".." and otherwise contains only alphanumerics, "_", "-" and ".";
+ *         0 otherwise.
  */
 int sb_crash_archive_name(const char *name)
 {
@@ -29,6 +39,21 @@ int sb_crash_archive_name(const char *name)
 	return 1;
 }
 
+/**
+ * @brief Opens (optionally creating) a private directory by absolute path.
+ *
+ * The path is walked from "/" one component at a time with O_NOFOLLOW, so
+ * no symlink is followed; "." and ".." components are rejected. Missing
+ * components are created with mode 0700 and their parent fsynced when
+ * create is set. The final directory must be owned by the effective user;
+ * a mode other than 0700 is fixed with fchmod() only when create is set.
+ *
+ * @param path Absolute directory path, shorter than 512 bytes.
+ * @param create Non-zero to create missing components and repair the mode.
+ * @return Close-on-exec directory descriptor owned by the caller, or -1
+ *         with errno set (EINVAL for a bad path, EPERM for wrong owner,
+ *         type or mode).
+ */
 static int private_directory(const char *path, int create)
 {
 	char copy[512];
@@ -101,6 +126,18 @@ fail:
 #define REPORT_PRODUCTION_BYTES (1024 * 1024)
 static int archive_on_production;
 
+/**
+ * @brief Opens the crash archive directory.
+ *
+ * $SB_CRASH_ARCHIVE_DIR overrides the location. Otherwise the archive is
+ * /mnt/sbdata/crashlogs when the sbdata UBI volume is mounted (per
+ * /proc/mounts), else /etc/standalonebase-crashlogs on the production
+ * filesystem. Sets archive_on_production, which selects the tighter size
+ * limits used by copy_report() and prune_archive().
+ *
+ * @param create Non-zero to create the directory if it is missing.
+ * @return Directory descriptor owned by the caller, or -1 with errno set.
+ */
 int sb_crash_archive_open(int create)
 {
 	const char *override = getenv("SB_CRASH_ARCHIVE_DIR");
@@ -129,6 +166,14 @@ int sb_crash_archive_open(int create)
 				 create);
 }
 
+/**
+ * @brief Checks that two stat results describe the same unchanged file.
+ *
+ * @param a First stat result.
+ * @param b Second stat result.
+ * @return 1 when device, inode, size and nanosecond mtime all match,
+ *         else 0.
+ */
 static int same_source(const struct stat *a, const struct stat *b)
 {
 	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
@@ -137,6 +182,26 @@ static int same_source(const struct stat *a, const struct stat *b)
 	       a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
 }
 
+/**
+ * @brief Moves one crash report into the archive with verification.
+ *
+ * The report must be a regular, singly linked file owned by the effective
+ * user and no larger than the per-location limit (larger reports stay in
+ * the source rather than break the cap). It is copied to a ".pending-"
+ * temporary, fsynced, re-read and compared byte for byte, checked to be
+ * unchanged at the source, given the source timestamps, renamed to
+ * "<name>.<time>-<pid>-<sequence>.txt" and only then unlinked from the
+ * source. A failed unlink leaves a complete archive copy and the original
+ * report. The temporary is removed on failure.
+ *
+ * @param source Descriptor of the source directory.
+ * @param archive Descriptor of the archive directory.
+ * @param name File name of the report in source.
+ * @param sequence Per-run counter that keeps archive names unique.
+ * @return 1 when archived and removed, 0 when skipped (missing, not a
+ *         regular file, wrong owner or hard-linked), -1 on failure with
+ *         errno set where available (EFBIG for an oversized report).
+ */
 static int
 copy_report(int source, int archive, const char *name, unsigned sequence)
 {
@@ -248,6 +313,19 @@ done:
 	return ok ? 1 : -1;
 }
 
+/**
+ * @brief Deletes the oldest archived reports until retention limits hold.
+ *
+ * Retention (SB-029): a reboot loop must not fill flash. At most
+ * ARCHIVE_MAX_FILES reports are kept, and their total size is bounded by
+ * ARCHIVE_PRODUCTION_BYTES on the production fallback (which shares UBIFS
+ * with settings and /etc) or ARCHIVE_SBDATA_BYTES on sbdata. Every
+ * archived "crashlog.*.txt" is considered, so archives from older releases
+ * that exceed the limits are pruned completely. Oldest means lowest mtime,
+ * then lowest name. Errors stop pruning silently.
+ *
+ * @param archive Descriptor of the archive directory; not closed.
+ */
 static void prune_archive(int archive)
 {
 	/* Every archived report is considered: existing archives larger than
@@ -314,6 +392,18 @@ static void prune_archive(int archive)
 	fsync(archive);
 }
 
+/**
+ * @brief Archives all crash reports from the source directory.
+ *
+ * The source is $SB_CRASH_SOURCE_DIR or /root. The archive is created only
+ * when a report is found; without reports an existing archive is still
+ * pruned so archives from older releases are brought within the limits.
+ * Prints a JSON summary {"archived":N,"failed":N,"skipped":N} to stdout.
+ *
+ * @return 0 when no report failed, 1 when the source cannot be opened, the
+ *         archive cannot be opened or equals the source, or any copy
+ *         failed.
+ */
 int sb_crash_archive_run(void)
 {
 	const char *source_path = getenv("SB_CRASH_SOURCE_DIR");

@@ -1,8 +1,18 @@
+/* Host tests for the sbmusic play queue: atomic edits, identity and epochs. */
 #include "music_queue.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Builds an available local queue item for the given track ID.
+ *
+ * Odd IDs get codec 'm', even IDs 'f'; source byte 1 and media generation 3
+ * are fixed, and the title is "Track <id>".
+ *
+ * @param id Track ID to assign.
+ * @return The filled item.
+ */
 static sb_queue_item item(unsigned id)
 {
 	sb_queue_item i = {0};
@@ -15,6 +25,17 @@ static sb_queue_item item(unsigned id)
 	return i;
 }
 
+/**
+ * @brief Performs a complete queue edit of n generated items, asserting OK.
+ *
+ * Begins the edit at the current revision and context, stages items 1..n
+ * one at a time and commits.
+ *
+ * @param q Queue to edit.
+ * @param kind Edit kind (load, insert or add).
+ * @param op Operation ID for the begin/stage/commit sequence.
+ * @param n Number of items to stage.
+ */
 static void edit(sb_music_queue *q, sb_queue_edit kind, uint64_t op, unsigned n)
 {
 	sb_queue_status s = sb_queue_snapshot(q);
@@ -26,6 +47,20 @@ static void edit(sb_music_queue *q, sb_queue_edit kind, uint64_t op, unsigned n)
 	assert(sb_queue_commit(q, op) == SB_Q_OK);
 }
 
+/**
+ * @brief Verifies queue atomicity, identity, epochs, bounds and revocation.
+ *
+ * Checks that a failed staged load leaves the queue unchanged, that the
+ * audible entry follows STM confirmation rather than selection, that
+ * terminal events advance the intended entry once, that stale contexts and
+ * revisions are rejected, that insert/add/remove/step work, that source
+ * revocation cancels pending additions and marks entries unavailable, that
+ * the size limit is enforced, and that moving the audible entry changes its
+ * index but not its identity or elapsed time, with local and network items
+ * mixed.
+ *
+ * @return 0 when every assertion holds; aborts otherwise.
+ */
 int main(void)
 {
 	assert(!sb_queue_create(0));

@@ -23,12 +23,26 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/**
+ * @brief SIGTERM/SIGINT handler that asks the HTTP server loop to stop.
+ *
+ * @param sig Signal number; unused.
+ */
 static void web_stop(int sig)
 {
 	(void)sig;
 	http_server_request_stop();
 }
 
+/**
+ * @brief Fatal-signal handler that logs the signal and re-raises it.
+ *
+ * Writes an SBWEB_FATAL marker naming the signal to stderr using only
+ * async-signal-safe calls, restores the default action and re-raises so the
+ * process terminates with the original signal.
+ *
+ * @param sig Signal number (SIGSEGV, SIGABRT, SIGBUS, SIGILL or SIGFPE).
+ */
 static void web_fatal(int sig)
 {
 	const char *m = "SBWEB_FATAL signal\n";
@@ -47,16 +61,29 @@ static void web_fatal(int sig)
 	raise(sig);
 }
 
+/**
+ * @brief atexit() hook that prints an SBWEB_EXIT marker to stderr.
+ */
 static void web_exit(void)
 {
 	fprintf(stderr, "SBWEB_EXIT\n");
 }
 
 /**
- * @brief Run the program entry point.
+ * @brief Starts sbwebserver, or applies a staged backup and exits.
+ *
+ * Disables core dumps first because HTTP bodies may contain provisioning
+ * secrets, then installs signal handlers. "--apply-backup DIR
+ * [--restart-jive]" runs backup_apply() instead of the server. Otherwise
+ * settings are loaded and overridden by --port, --https-port, --web-root and
+ * --config-dir. Music runtime builds also accept --music-ipc FD, and without
+ * it try a rendezvous with sbbase, serving the UI without music on failure.
+ *
  * @param argc Number of command-line arguments.
  * @param argv Command-line argument vector.
- * @return Process exit status.
+ * @return 1 when core dumps cannot be disabled, 2 for invalid music or port
+ *         arguments (music runtime builds), backup_apply()'s result in
+ *         --apply-backup mode, otherwise http_server_run()'s exit status.
  */
 int main(int argc, char **argv)
 {

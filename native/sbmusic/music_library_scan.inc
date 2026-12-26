@@ -1,4 +1,19 @@
-/* WP2 operations executed exclusively on the existing WP1 worker/connection. */
+/* WP2 scan-ingestion operations, included by music_library.c and executed
+ * exclusively on the existing WP1 worker/connection. */
+
+/**
+ * @brief Checks that a request's scan token is still the live scan epoch.
+ *
+ * The token must match the handle's in-memory epoch, the scan media must
+ * still be registered at its recorded generation, and the persisted
+ * library_meta.scan_counter must equal the token (so a scan started by
+ * another handle supersedes this one). Records SB_ML_STALE or a SQL failure
+ * in h->result when a check fails.
+ *
+ * @param h Library handle owned by the worker thread.
+ * @param r Request carrying the scan_token to validate.
+ * @return 1 when the scan is current, 0 after recording the failure.
+ */
 static int scan_current(sb_music_library *h, const sb_ml_request *r)
 {
 	if (!r->scan_token || r->scan_token != h->scan_epoch ||
@@ -20,6 +35,22 @@ static int scan_current(sb_music_library *h, const sb_ml_request *r)
 	return 1;
 }
 
+/**
+ * @brief Executes one scan-ingestion operation from h->request.
+ *
+ * Dispatches SB_ML_SCAN_START (binds the scan root to the media, resets the
+ * temp scan_seen/reject_seen tables and increments the persisted scan
+ * counter to form a new epoch), SB_ML_SCAN_ABORT, SB_ML_SCAN_LOOKUP,
+ * SB_ML_SCAN_REJECT_LOOKUP/SB_ML_SCAN_REJECT, SB_ML_SCAN_TOUCH and
+ * SB_ML_SCAN_FINISH (deletes unseen tracks and rejected files, prunes empty
+ * folders bottom-up and commits in one IMMEDIATE transaction). All outcomes,
+ * including the new epoch or removed-track count in result.record_id, are
+ * reported through h->result. Writing operations fail with SB_ML_READ_ONLY
+ * on a read-only library.
+ *
+ * @param h Library handle owned by the worker thread; h->request holds the
+ *          operation and its track/scan_token data.
+ */
 static void scan_request(sb_music_library *h)
 {
 	const sb_ml_request *r = &h->request;

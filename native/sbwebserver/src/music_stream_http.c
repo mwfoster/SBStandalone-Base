@@ -1,3 +1,9 @@
+/*
+ * HTTP front end for capability-token music streams (/music/stream/<token>).
+ * Maps up to four Mongoose connections onto the music stream registry and
+ * pumps file or socket data with backpressure, without blocking the loop.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #include "music_stream_http.h"
 #include "music_stream.h"
@@ -25,7 +31,15 @@ static stream_client clients[HTTP_STREAMS];
 static uint64_t test_now_ms;
 static int test_now_set;
 
-/* IPC expiry uses Base CLOCK_MONOTONIC, not Mongoose MONOTONIC_RAW. */
+/**
+ * @brief Returns the clock used for music IPC expiry times.
+ *
+ * Uses CLOCK_MONOTONIC to match sbbase rather than Mongoose's
+ * CLOCK_MONOTONIC_RAW, or the frozen test time when one is set.
+ *
+ * @return Milliseconds since an arbitrary start, or UINT64_MAX when the clock
+ *         cannot be read.
+ */
 static uint64_t music_now(void)
 {
 	struct timespec t;
@@ -36,12 +50,29 @@ static uint64_t music_now(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Freezes or releases the music clock for tests; production never calls
+ * it.
+ *
+ * @param now_ms Time in milliseconds to report while frozen.
+ * @param set Nonzero to freeze the clock at now_ms, zero to use the real clock.
+ */
 void sb_web_music_test_now(uint64_t now_ms, int set)
 {
 	test_now_ms = now_ms;
 	test_now_set = set;
 }
 
+/**
+ * @brief Enables music streaming over an inherited private IPC socket.
+ *
+ * Accepts only a connected AF_UNIX SOCK_SEQPACKET socket. On success the
+ * registry owns fd.
+ *
+ * @param fd Inherited IPC descriptor; negative disables streaming.
+ * @return 1 when the registry started, 0 when already started, fd is invalid or
+ *         the registry cannot start.
+ */
 int sb_web_music_init(int fd)
 {
 	if (registry || fd < 0)
@@ -59,11 +90,26 @@ int sb_web_music_init(int fd)
 	return registry != NULL;
 }
 
+/**
+ * @brief Reports whether music streaming is active.
+ *
+ * @return 1 when the registry is running, otherwise 0.
+ */
 int sb_web_music_enabled(void)
 {
 	return registry != NULL;
 }
 
+/**
+ * @brief Stops and destroys the stream registry, waiting at most five seconds.
+ *
+ * Polls the non-blocking stop and destroy calls every millisecond and resets
+ * all client slots on success. Releases a frozen test clock first so the
+ * deadline can expire.
+ *
+ * @return 1 when the registry was destroyed or never started, 0 on timeout (the
+ *         registry is left running).
+ */
 int sb_web_music_shutdown(void)
 {
 	if (!registry)
@@ -86,6 +132,15 @@ int sb_web_music_shutdown(void)
 	return 1;
 }
 
+/**
+ * @brief Detaches a stream client from its connection and frees the slot when
+ * possible.
+ *
+ * Cancels any outstanding read job. When the registry lock is busy the slot
+ * stays marked retiring and sb_web_music_tick() retries.
+ *
+ * @param s Client slot to retire.
+ */
 static void retire(stream_client *s)
 {
 	s->connection = NULL;
@@ -94,6 +149,9 @@ static void retire(stream_client *s)
 		memset(s, 0, sizeof *s);
 }
 
+/**
+ * @brief Advances the stream registry and retries pending client retirements.
+ */
 void sb_web_music_tick(void)
 {
 	if (!registry)
@@ -104,6 +162,14 @@ void sb_web_music_tick(void)
 			retire(&clients[i]);
 }
 
+/**
+ * @brief Sends an empty error reply with no-store caching and drains the
+ * connection.
+ *
+ * @param c Connection that receives the reply.
+ * @param status HTTP status code.
+ * @param size Unused; kept for call-site symmetry with range_error().
+ */
 static void error(struct mg_connection *c, int status, uint64_t size)
 {
 	(void)size;
@@ -114,6 +180,12 @@ static void error(struct mg_connection *c, int status, uint64_t size)
 	c->is_draining = 1;
 }
 
+/**
+ * @brief Sends a 416 Range Not Satisfiable reply and drains the connection.
+ *
+ * @param c Connection that receives the reply.
+ * @param size Resource size reported in the Content-Range header.
+ */
 static void range_error(struct mg_connection *c, uint64_t size)
 {
 	mg_printf(c,
@@ -124,11 +196,34 @@ static void range_error(struct mg_connection *c, uint64_t size)
 	c->is_draining = 1;
 }
 
+/**
+ * @brief Compares a Mongoose string with a C string for exact, case-sensitive
+ * equality.
+ *
+ * @param a Length-delimited string.
+ * @param b NUL-terminated string.
+ * @return 1 when equal, otherwise 0.
+ */
 static int same(struct mg_str a, const char *b)
 {
 	return a.len == strlen(b) && !memcmp(a.buf, b, a.len);
 }
 
+/**
+ * @brief Validates a /music/stream/<token> request and allocates a stream slot.
+ *
+ * Requires a decodable token with no query string, GET or HEAD, no request
+ * body, an active token, at most one Range header (none for live streams) and a
+ * satisfiable range. Errors are answered immediately. On success the slot is
+ * bound to the connection with a deadline equal to the resource expiry, so a
+ * paused decoder may hold the socket; data and headers are sent later by
+ * pump().
+ *
+ * @param c Connection that sent the request.
+ * @param m Parsed request headers.
+ * @return 1 when the URI is a music stream request (accepted or answered with
+ *         an error), 0 when it is not.
+ */
 static int start(struct mg_connection *c, struct mg_http_message *m)
 {
 	static const char prefix[] = "/music/stream/";
@@ -215,6 +310,18 @@ static int start(struct mg_connection *c, struct mg_http_message *m)
 	return 1;
 }
 
+/**
+ * @brief Moves one step of a stream: checks validity, collects a read and
+ * queues the next.
+ *
+ * Closes the stream when the token is no longer active or the deadline has
+ * passed. The first, zero-length read verifies the resource before the 200 or
+ * 206 headers are sent; later reads send up to SB_STREAM_BUFFER bytes each,
+ * queued only while the connection's send buffer holds at most one buffer. HEAD
+ * requests and completed bodies drain the connection.
+ *
+ * @param s Active client slot with a live connection.
+ */
 static void pump(stream_client *s)
 {
 	struct mg_connection *c = s->connection;
@@ -300,6 +407,19 @@ static void pump(stream_client *s)
 					now);
 }
 
+/**
+ * @brief Routes Mongoose events for music stream connections.
+ *
+ * Claims requests at MG_EV_HTTP_HDRS via start(), pumps active streams on
+ * MG_EV_POLL, swallows further events (including pipelined requests) for
+ * connections that own a stream, and retires a stream on MG_EV_CLOSE.
+ *
+ * @param c Connection that raised the event.
+ * @param event Mongoose event code (MG_EV_*).
+ * @param data Event payload; a struct mg_http_message for HTTP events.
+ * @return 1 when the event was consumed here, 0 when the caller should handle
+ *         it (always 0 for MG_EV_CLOSE and when streaming is disabled).
+ */
 int sb_web_music_event(struct mg_connection *c, int event, void *data)
 {
 	if (!registry)

@@ -1,3 +1,7 @@
+/*
+ * Snapshot-backed refresh provider (sb_ml_refresh_fn) for read-only music
+ * library views.
+ */
 #ifndef SB_MUSIC_SNAPSHOT_VIEW_H
 #define SB_MUSIC_SNAPSHOT_VIEW_H
 #include "music_snapshot.h"

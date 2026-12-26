@@ -180,8 +180,14 @@ static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t exit_signal = 0;
 static sb_tinysc *tinysc_lifecycle;
 
-/* Connection timers use the monotonic clock: devices boot with a 1970 clock
- * and jump at the first NTP sync (SB-018). */
+/**
+ * @brief Returns the monotonic clock in whole seconds.
+ *
+ * Connection timers use the monotonic clock because devices boot with a 1970
+ * wall clock that jumps at the first NTP sync (SB-018).
+ *
+ * @return Seconds derived from np_monotonic_ms().
+ */
 static time_t mono_s(void)
 {
 	return (time_t)(np_monotonic_ms() / 1000);
@@ -198,8 +204,11 @@ static int
 json_string(const char *body, const char *key, char *out, size_t cap);
 
 /**
- * @brief Handle stop.
- * @param sig Numeric value for sig.
+ * @brief Records the terminating signal and asks the event loop to exit.
+ *
+ * Signal handler for SIGINT and SIGTERM; only writes sig_atomic_t globals.
+ *
+ * @param sig Signal number, kept in exit_signal for death_notice().
  */
 static void stop(int sig)
 {
@@ -207,10 +216,17 @@ static void stop(int sig)
 	running = 0;
 }
 
-/* Death-rattle diagnostics: a silent process exit is unacceptable in a
- * supervised production service. Fatal signals announce themselves with
- * async-signal-safe writes, then re-raise for the canonical exit status.
- * Clean shutdowns report the terminating signal (0 = internal exit). */
+/**
+ * @brief Announces a fatal signal on stderr, then re-raises it.
+ *
+ * Death-rattle diagnostics: a silent process exit is unacceptable in a
+ * supervised production service. The handler writes a fixed MUSIC_FATAL line
+ * with async-signal-safe write(), restores SIG_DFL and re-raises the signal so
+ * the process still exits with the canonical status.
+ *
+ * @param sig Fatal signal number (SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE or
+ *            another signal, which is reported generically).
+ */
 static void fatal(int sig)
 {
 	const char *m = "MUSIC_FATAL signal\n";
@@ -229,14 +245,25 @@ static void fatal(int sig)
 	raise(sig);
 }
 
+/**
+ * @brief Logs the terminating signal at process exit.
+ *
+ * Registered with atexit() so clean shutdowns are never silent. Prints
+ * "MUSIC_EXIT terminating_signal=N", where 0 means an internal exit that was
+ * not caused by stop().
+ */
 static void death_notice(void)
 {
 	fprintf(stderr, "MUSIC_EXIT terminating_signal=%d\n", (int)exit_signal);
 }
 
 /**
- * @brief Request a configuration reload after a signal.
- * @param sig Numeric value for sig.
+ * @brief Requests an applet catalog reload from the event loop.
+ *
+ * SIGHUP handler; sets reload_catalog, which the main loop consumes by calling
+ * load_catalog() on the configured catalog path.
+ *
+ * @param sig Signal number; unused.
  */
 static void reload(int sig)
 {
@@ -245,9 +272,12 @@ static void reload(int sig)
 }
 
 /**
- * @brief Put a file descriptor into nonblocking mode.
- * @param fd Open file descriptor.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Marks a descriptor close-on-exec and nonblocking.
+ *
+ * @param fd Open file descriptor; its descriptor flags are replaced with
+ *           FD_CLOEXEC and O_NONBLOCK is added to its status flags.
+ * @return 0 (or another non-negative fcntl() result) on success; -1 with
+ *         errno set when any fcntl() call fails.
  */
 static int nonblock(int fd)
 {
@@ -258,10 +288,14 @@ static int nonblock(int fd)
 }
 
 /**
- * @brief Create a listening loopback socket.
- * @param type Numeric value for type.
- * @param port Network port number.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Creates a nonblocking socket bound to 127.0.0.1.
+ *
+ * Sets SO_REUSEADDR, binds to the loopback address and, for SOCK_STREAM,
+ * listens with a backlog of 8. The socket is closed on every failure path.
+ *
+ * @param type Socket type, SOCK_STREAM or SOCK_DGRAM.
+ * @param port Local port in host byte order (truncated to 16 bits).
+ * @return The new descriptor, owned by the caller; -1 on failure.
  */
 static int listener(int type, unsigned port)
 {
@@ -291,16 +325,23 @@ static int listener(int type, unsigned port)
 	return fd;
 }
 
-/**
- * @brief Close client.
- * @param c Client connection state.
- */
 static sb_ownership_bridge ownership_bridge;
 static sb_physical_owner production_owner;
 #ifndef SB_MUSIC_RUNTIME
 static uint64_t ownership_connection_sequence;
 #endif
 
+/**
+ * @brief Closes a client connection and resets its slot for reuse.
+ *
+ * Closes the socket and any pending UPnP IPC descriptor, frees UPnP reply,
+ * selection and item buffers, detaches the ownership bridge and music
+ * playback connection, disposes music browse state, discards queued output
+ * and clears the Comet identity and subscription fields. Safe to call on an
+ * already closed slot.
+ *
+ * @param c Client slot to reset; fd is set to -1.
+ */
 static void close_client(client *c)
 {
 	if (c->upnp_fd >= 0)
@@ -337,11 +378,18 @@ static void close_client(client *c)
 }
 
 /**
- * @brief Send data.
- * @param c Client connection state.
- * @param data Data supplied to the operation.
- * @param size Size of the supplied buffer or object.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Queues bytes for a client, closing it if they cannot be queued.
+ *
+ * When a music HTTP request is active, music_tail() may consume the bytes
+ * instead. Otherwise the data is appended to the client's output queue.
+ * The connection is closed when the socket is gone, already draining for
+ * close, or the queue rejects the data.
+ *
+ * @param c    Client connection.
+ * @param data Bytes to send; copied, not retained.
+ * @param size Number of bytes in data.
+ * @return 1 when the data was queued or consumed; 0 when the client was
+ *         closed.
  */
 static int send_data(client *c, const char *data, size_t size)
 {
@@ -365,11 +413,16 @@ static int send_data(client *c, const char *data, size_t size)
 }
 
 /**
- * @brief Handle http reply.
- * @param c Client connection state.
- * @param status Input text for status.
- * @param body Input text for body.
- * @param keep Whether keep is enabled.
+ * @brief Sends a complete HTTP/1.1 JSON response with Content-Length.
+ *
+ * Without keep-alive the connection is closed immediately, or marked
+ * close_after_drain when output is still queued. With keep-alive the client
+ * idle timer is refreshed.
+ *
+ * @param c      Client connection; may be closed on return.
+ * @param status Status line text, such as "200 OK".
+ * @param body   NUL-terminated JSON body.
+ * @param keep   Nonzero to send "Connection: keep-alive" and keep the socket.
  */
 static void
 http_reply(client *c, const char *status, const char *body, int keep)
@@ -397,9 +450,14 @@ http_reply(client *c, const char *status, const char *body, int keep)
 }
 
 /**
- * @brief Handle stream start.
- * @param c Client connection state.
- * @param body Input text for body.
+ * @brief Turns an HTTP client into a chunked Comet event stream.
+ *
+ * Sends the chunked response header and body as the first chunk, then marks
+ * the client as a stream (kind 3) and clears its receive buffer. With music
+ * playback integration it also records the current queue context.
+ *
+ * @param c    Client connection; may be closed on return if sending fails.
+ * @param body First event, a JSON array; must fit the 9 KiB chunk buffer.
  */
 static void stream_start(client *c, const char *body)
 {
@@ -427,8 +485,9 @@ static void stream_start(client *c, const char *body)
 }
 
 /**
- * @brief Handle stream heartbeat.
- * @param c Client connection state.
+ * @brief Sends an empty "[]" chunk to keep a Comet stream alive.
+ *
+ * @param c Stream client; its keepalive time is refreshed on success.
  */
 static void stream_heartbeat(client *c)
 {
@@ -437,9 +496,11 @@ static void stream_heartbeat(client *c)
 }
 
 /**
- * @brief Handle stream event.
- * @param c Client connection state.
- * @param body Input text for body.
+ * @brief Sends one JSON event array as a chunk on a Comet stream.
+ *
+ * @param c    Stream client; may be closed on return if sending fails.
+ * @param body NUL-terminated JSON event array; must fit the 9 KiB chunk
+ *             buffer together with the chunk framing.
  */
 static void stream_event(client *c, const char *body)
 {
@@ -451,12 +512,16 @@ static void stream_event(client *c, const char *body)
 		c->keepalive = mono_s();
 }
 
-/**
- * @brief Handle player status json.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- */
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
+/**
+ * @brief Tells whether player status should come from local music playback.
+ *
+ * True when Music owns the output, or when nobody owns it, no other active
+ * Now Playing source is playing and the local music queue is not empty.
+ *
+ * @return 1 when local music status applies; 0 otherwise or when local music
+ *         is not running.
+ */
 static int playlist_music_selected(void)
 {
 	if (!local_music)
@@ -472,6 +537,16 @@ static int playlist_music_selected(void)
 	return sb_queue_snapshot(sb_playback_queue(local_music)).count != 0;
 }
 #endif
+/**
+ * @brief Builds the LMS "status" JSON for the player.
+ *
+ * Uses local music playback status when playlist_music_selected() says so,
+ * otherwise the Now Playing manager, and then merges alarm and sleep fields
+ * into the same object.
+ *
+ * @param out Output buffer for the JSON object.
+ * @param cap Size of out in bytes.
+ */
 static void player_status_json(char *out, size_t cap)
 {
 #ifdef SB_MUSIC_PLAYBACK_INTEGRATION
@@ -485,13 +560,15 @@ static void player_status_json(char *out, size_t cap)
 }
 
 /**
- * @brief Handle split playerstatus path.
- * @param path Filesystem path to process.
- * @param client_id Mutable text buffer for client id.
- * @param client_cap Length or capacity associated with the preceding buffer.
- * @param requested_player Mutable text buffer for requested player.
- * @param player_cap Length or capacity associated with the preceding buffer.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Splits "/<cid>/slim/playerstatus/<player>" into its two parts.
+ *
+ * @param path             Comet channel path to parse.
+ * @param client_id        Receives the client ID, NUL-terminated.
+ * @param client_cap       Size of client_id; the ID must be shorter.
+ * @param requested_player Receives the player MAC, NUL-terminated.
+ * @param player_cap       Size of requested_player; must exceed 17.
+ * @return 1 when parsed; 0 when the path does not match, the client ID is
+ *         empty or too long, or the player part is not 17 characters.
  */
 static int split_playerstatus_path(const char *path,
 				   char *client_id,
@@ -517,9 +594,10 @@ static int split_playerstatus_path(const char *path,
 }
 
 /**
- * @brief Handle stream for id.
- * @param id Identifier of the requested item.
- * @return Pointer to the requested object, or `NULL` when unavailable.
+ * @brief Finds the open Comet stream for a client ID.
+ *
+ * @param id Bayeux client ID to match exactly.
+ * @return The matching stream client (kind 3), or NULL when none is open.
  */
 static client *stream_for_id(const char *id)
 {
@@ -541,6 +619,15 @@ static client *stream_for_id(const char *id)
 #define SB_SUBSCRIBED_CIDS 8
 static char subscribed_cids[SB_SUBSCRIBED_CIDS][32];
 
+/**
+ * @brief Adds a request client ID to the global playerstatus subscriber set.
+ *
+ * Duplicates are ignored. When all slots are used, the oldest entry is
+ * dropped: old request identities can outlive their disconnected Jive
+ * stream, and the cache must stay bounded without refusing new subscribers.
+ *
+ * @param cid Client ID to add; NULL or empty is ignored.
+ */
 static void subscribed_cid_add(const char *cid)
 {
 	int i;
@@ -569,6 +656,11 @@ static void subscribed_cid_add(const char *cid)
 		 cid);
 }
 
+/**
+ * @brief Removes a client ID from the playerstatus subscriber set.
+ *
+ * @param cid Client ID to remove; NULL or empty is ignored.
+ */
 static void subscribed_cid_clear(const char *cid)
 {
 	int i;
@@ -579,6 +671,11 @@ static void subscribed_cid_clear(const char *cid)
 			subscribed_cids[i][0] = 0;
 }
 
+/**
+ * @brief Tells whether any client is subscribed to playerstatus.
+ *
+ * @return 1 when the subscriber set is non-empty; 0 otherwise.
+ */
 static int subscribed_cid_any(void)
 {
 	int i;
@@ -589,7 +686,12 @@ static int subscribed_cid_any(void)
 }
 
 /**
- * @brief Handle publish playerstatus.
+ * @brief Pushes the current player status to every live Comet stream.
+ *
+ * Builds one status snapshot and, for each subscribed request CID, sends it
+ * on that CID's playerstatus channel to all open streams (see the WP4a.6 note
+ * above). Does nothing without a player ID or subscribers. Logs delivery
+ * counts in Now Playing test mode.
  */
 static void publish_playerstatus(void)
 {
@@ -636,8 +738,12 @@ static void publish_playerstatus(void)
 }
 
 /**
- * @brief Handle register playerstatus.
- * @param path Filesystem path to process.
+ * @brief Subscribes a client to playerstatus pushes from a reply channel.
+ *
+ * Only channels of the form "/<cid>/slim/playerstatus/<player>" naming the
+ * current player are accepted; the CID is added to the global set.
+ *
+ * @param path Comet "response" channel of a status request.
  */
 static void register_playerstatus(const char *path)
 {
@@ -655,7 +761,17 @@ static void register_playerstatus(const char *path)
 			cid);
 }
 
-/** Construct the exact optional firmware result, gated by private device state.
+/**
+ * @brief Builds the firmwareupgrade result for a device.
+ *
+ * Always reports firmwareUpgrade 0. A firmwareUrl is added only for a "baby"
+ * (Radio) whose reported version matches the privately recorded installed
+ * firmware state.
+ *
+ * @param version  Firmware version reported by the device.
+ * @param machine  Device machine type, such as "baby".
+ * @param out      Output buffer for the JSON object.
+ * @param capacity Size of out in bytes.
  */
 static void firmware_payload(const char *version,
 			     const char *machine,
@@ -673,7 +789,18 @@ static void firmware_payload(const char *version,
 		snprintf(out, capacity, "{\"firmwareUpgrade\":0}");
 }
 
-/** Extract one literal command parameter; escaped/oversized values fail closed.
+/**
+ * @brief Extracts a literal "name:value" command parameter from a request.
+ *
+ * Searches for name inside [message, end) and copies the characters up to
+ * the closing quote. Escaped, multi-line, empty or oversized values fail
+ * closed and leave out empty.
+ *
+ * @param message  Start of the request JSON; must be NUL-terminated.
+ * @param end      Exclusive end of the request.
+ * @param name     Parameter prefix including the colon, such as "machine:".
+ * @param out      Receives the value, or an empty string on failure.
+ * @param capacity Size of out in bytes.
  */
 static void firmware_parameter(const char *message,
 			       const char *end,
@@ -694,7 +821,18 @@ static void firmware_parameter(const char *message,
 	out[length] = 0;
 }
 
-/** Register one bounded logical firmware subscription, independent of TCP fd.
+/**
+ * @brief Records a firmware status subscription for a Comet client.
+ *
+ * Accepts only "/<cid>/slim/firmwarestatus" with a 1-31 character
+ * alphanumeric or '-' CID. The subscription is keyed by client ID, not by
+ * TCP connection; it reuses the client's slot, or an empty or idle one, and
+ * is silently dropped when the table is full.
+ *
+ * @param path    Comet reply channel of the subscribing request.
+ * @param version Device firmware version, stored for later payloads.
+ * @param machine Device machine type, stored for later payloads.
+ * @param payload Last payload sent, used to detect changes.
  */
 static void firmware_subscribe(const char *path,
 			       const char *version,
@@ -734,7 +872,15 @@ static void firmware_subscribe(const char *path,
 	slot->seen = mono_s();
 }
 
-/** Deliver changed firmware status only, preserving ordinary Comet traffic. */
+/**
+ * @brief Pushes firmware status to subscribers whose payload changed.
+ *
+ * Subscriptions without a live stream are expired after HTTP_IDLE_SECONDS.
+ * Unchanged payloads are skipped, except for the client that just
+ * (re)connected, which always receives the current status.
+ *
+ * @param reconnected Client ID that just opened a stream, or NULL.
+ */
 static void firmware_publish(const char *reconnected)
 {
 	for (unsigned i = 0; i < CLIENTS; i++) {
@@ -765,8 +911,13 @@ static void firmware_publish(const char *reconnected)
 }
 
 /**
- * @brief Handle unregister playerstatus.
- * @param body Input text for body.
+ * @brief Handles a Bayeux "unsubscribe" in a request body.
+ *
+ * Removes firmware subscriptions on the named channel and, for a
+ * playerstatus channel, clears the stream's subscription flags and removes
+ * the CID from the global set when it names the current player.
+ *
+ * @param body Request JSON; nothing happens without an "unsubscribe" key.
  */
 static void unregister_playerstatus(const char *body)
 {
@@ -792,7 +943,11 @@ static void unregister_playerstatus(const char *body)
 }
 
 /**
- * @brief Handle publish player.
+ * @brief Pushes serverstatus with the single local player to all streams.
+ *
+ * Sends power, sequence number and playing state on each open stream's
+ * "/<cid>/slim/serverstatus" channel. Does nothing before a configuration and
+ * player ID exist.
  */
 static void publish_player(void)
 {
@@ -838,8 +993,12 @@ static void publish_player(void)
 }
 
 /**
- * @brief Handle token.
- * @param out Destination buffer for the result.
+ * @brief Generates an 8-hex-digit Bayeux client ID.
+ *
+ * Mixes time, PID and a call counter; unique enough for a loopback server but
+ * not cryptographically random.
+ *
+ * @param out Receives the NUL-terminated ID (9 bytes).
  */
 static void token(char out[9])
 {
@@ -850,8 +1009,9 @@ static void token(char out[9])
 }
 
 /**
- * @brief Handle json unescape slashes.
- * @param s Mutable text buffer for s.
+ * @brief Replaces every "\/" with "/" in place.
+ *
+ * @param s NUL-terminated JSON text; modified in place.
  */
 static void json_unescape_slashes(char *s)
 {
@@ -865,9 +1025,11 @@ static void json_unescape_slashes(char *s)
 }
 
 /**
- * @brief Validate player id.
- * @param id Identifier of the requested item.
- * @return Nonzero when the condition is true; otherwise zero.
+ * @brief Checks that a string is a colon-separated MAC address.
+ *
+ * @param id NUL-terminated candidate, such as "00:04:20:aa:bb:cc".
+ * @return 1 for exactly 17 characters of hex pairs separated by ':';
+ *         0 otherwise.
  */
 static int valid_player_id(const char *id)
 {
@@ -887,12 +1049,17 @@ static int valid_player_id(const char *id)
 }
 
 /**
- * @brief Handle json string.
- * @param body Input text for body.
- * @param key Input text for key.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Copies the string value of the first occurrence of a JSON key.
+ *
+ * A lightweight scanner, not a parser: it finds key with strstr(), skips
+ * spaces and colons and copies up to the next '"'. Escapes are not decoded,
+ * and a value longer than the buffer is silently truncated.
+ *
+ * @param body NUL-terminated JSON text.
+ * @param key  Quoted key to find, such as "\"clientId\"".
+ * @param out  Receives the value; unchanged when 0 is returned.
+ * @param cap  Size of out; must be at least 2.
+ * @return 1 when a quoted value was found; 0 otherwise.
  */
 static int json_string(const char *body, const char *key, char *out, size_t cap)
 {
@@ -916,12 +1083,16 @@ static int json_string(const char *body, const char *key, char *out, size_t cap)
 }
 
 /**
- * @brief Handle json raw.
- * @param body Input text for body.
- * @param key Input text for key.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Copies the raw JSON token that follows a key.
+ *
+ * Quoted values are copied with their quotes (escapes are skipped, not
+ * decoded); other values end at ',', '}', ']' or whitespace.
+ *
+ * @param body NUL-terminated JSON text.
+ * @param key  Quoted key to find with strstr().
+ * @param out  Receives the token text.
+ * @param cap  Size of out; must be at least 2.
+ * @return 1 when a non-empty token fits in out; 0 otherwise.
  */
 static int json_raw(const char *body, const char *key, char *out, size_t cap)
 {
@@ -952,11 +1123,12 @@ static int json_raw(const char *body, const char *key, char *out, size_t cap)
 }
 
 /**
- * @brief Handle before.
- * @param start Input text for start.
- * @param needle Input text for needle.
- * @param end Input text for end.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Tells whether needle first occurs before a boundary.
+ *
+ * @param start  NUL-terminated text to search from.
+ * @param needle Text to find.
+ * @param end    Exclusive boundary.
+ * @return 1 when the first match starts before end; 0 otherwise.
  */
 static int before(const char *start, const char *needle, const char *end)
 {
@@ -965,12 +1137,16 @@ static int before(const char *start, const char *needle, const char *end)
 }
 
 /**
- * @brief Add json.
- * @param out Destination buffer for the result.
- * @param cap Size or count for cap.
- * @param used Object referenced by used.
- * @param json Input text for json.
- * @return Zero when appended; -1 when the reply buffer is full.
+ * @brief Appends one JSON element to an array being built.
+ *
+ * Adds a ',' first when the array already holds an element (used > 1, since
+ * position 0 holds '[').
+ *
+ * @param out  Array buffer, NUL-terminated after each append.
+ * @param cap  Size of out in bytes.
+ * @param used Current length of out; advanced past the appended text.
+ * @param json Element to append.
+ * @return 0 when appended; -1 when the buffer is full (out is unchanged).
  */
 static int add_json(char *out, size_t cap, size_t *used, const char *json)
 {
@@ -986,9 +1162,18 @@ static int add_json(char *out, size_t cap, size_t *used, const char *json)
 }
 
 /**
- * @brief Load catalog.
- * @param path Filesystem path to process.
- * @return Zero on success; otherwise a nonzero status or error code.
+ * @brief Loads an applet catalog file into the served catalog.
+ *
+ * Validates the JSON, copies each object of its "applets" array into an
+ * LMS-style {"count":N,"item_loop":[...]} document and indexes target, name,
+ * version, version bounds and blocked/conflict flags. Work happens in a
+ * heap staging area, so the active catalog is replaced only on success.
+ *
+ * @param path    Catalog file to read; NULL fails.
+ * @param maximum Largest accepted file size in bytes.
+ * @return Number of applets loaded; -1 when the file is missing, too small
+ *         or too large, invalid, or does not fit (more than 128 entries or
+ *         64 KiB of output).
  */
 static int load_catalog_file(const char *path, long maximum)
 {
@@ -1151,6 +1336,16 @@ static int load_catalog_file(const char *path, long maximum)
 	return count;
 }
 
+/**
+ * @brief Loads the applet catalog, preferring a matching snapshot.
+ *
+ * When the configuration has a stamp and its snapshot file records the same
+ * "base_revision", the snapshot (up to 512 KiB) is loaded. Otherwise, or if
+ * that fails, the catalog file itself (up to 64 KiB) is loaded.
+ *
+ * @param path Configured catalog path.
+ * @return Number of applets loaded; -1 on failure (active catalog kept).
+ */
 static int load_catalog(const char *path)
 {
 	char snapshot[1024], expected[128], recorded[128] = "", header[512];
@@ -1177,12 +1372,18 @@ static int load_catalog(const char *path)
 }
 
 /**
- * Return only applets compatible with the requesting device.
- * @param target Requested model; missing target defaults to this Radio's baby.
- * @param out Response JSON buffer.
+ * @brief Builds the jiveapplets reply with applets compatible with a device.
+ *
+ * Skips blocked entries and entries whose target or firmware bounds do not
+ * match. Untargeted and wildcard entries are shared by all models. When
+ * several entries share a name, only the newest version (or the first of
+ * equal versions) is returned. Capacity failures return an empty catalog
+ * rather than a partial or malformed JSON response.
+ *
+ * @param target   Requested model; empty defaults to "baby" (Radio).
+ * @param firmware Device firmware version used for bound checks.
+ * @param out      Response JSON buffer.
  * @param capacity Buffer size, including the terminator.
- * Untargeted and wildcard entries are shared by all models. Capacity failures
- * return an empty catalog rather than a partial or malformed JSON response.
  */
 static void catalog_response(const char *target,
 			     const char *firmware,
@@ -1245,12 +1446,14 @@ empty:
 }
 
 /**
- * @brief Read one bounded, unescaped command string from a JSON cursor.
+ * @brief Reads one bounded, unescaped command string from a JSON cursor.
+ *
  * @param cursor Current input position; advanced after a successful read.
- * @param end Exclusive request boundary.
- * @param out Destination string buffer.
- * @param cap Destination capacity including the terminator.
- * @return One on success, zero for malformed or oversized input.
+ * @param end    Exclusive request boundary.
+ * @param out    Destination string buffer.
+ * @param cap    Destination capacity including the terminator.
+ * @return 1 on success; 0 for malformed, escaped, control-character or
+ *         oversized input.
  */
 static int
 command_string(const char **cursor, const char *end, char *out, size_t cap)
@@ -1275,11 +1478,12 @@ command_string(const char **cursor, const char *end, char *out, size_t cap)
 }
 
 /**
- * @brief Consume a JSON delimiter and surrounding leading whitespace.
+ * @brief Consumes a JSON delimiter and any whitespace before it.
+ *
  * @param cursor Input cursor, advanced on success.
- * @param end Exclusive request boundary.
- * @param ch Required delimiter.
- * @return One when the delimiter is present, otherwise zero.
+ * @param end    Exclusive request boundary.
+ * @param ch     Required delimiter.
+ * @return 1 when the delimiter is present; 0 otherwise.
  */
 static int command_delimiter(const char **cursor, const char *end, char ch)
 {
@@ -1292,14 +1496,17 @@ static int command_delimiter(const char **cursor, const char *end, char ch)
 }
 
 /**
- * @brief Send a Jive connect command to its matching SlimProto connection.
- * @param start Beginning of the current CometD request.
- * @param end Exclusive request boundary; never inspect the next batch item.
- * @return Zero for another command, one for success, minus one on failure.
+ * @brief Sends a Jive connect command to its matching SlimProto connection.
  *
  * Jive sends connect to the old server, which must emit serv to the player.
  * Only literal unicast IPv4 addresses are accepted: no DNS, shell, network
  * probe, or special SqueezeNetwork destination is needed in this callback.
+ *
+ * @param start Beginning of the current CometD request.
+ * @param end   Exclusive request boundary; never inspect the next batch item.
+ * @return 0 when the request is not a connect command; 1 when serv was sent;
+ *         -1 for a malformed request, invalid address, unknown player or
+ *         send failure.
  */
 static int switch_server(const char *start, const char *end)
 {
@@ -1351,9 +1558,11 @@ static int switch_server(const char *start, const char *end)
 }
 
 /**
- * @brief Find the end of one JSON message without relying on optional IDs.
+ * @brief Finds the end of one JSON message without relying on optional IDs.
+ *
  * @param p Opening brace of a message.
- * @return Position after its closing brace, or NULL for incomplete input.
+ * @return Position after its matching closing brace; NULL for incomplete
+ *         input.
  */
 static const char *message_end(const char *p)
 {
@@ -1377,11 +1586,22 @@ static const char *message_end(const char *p)
 }
 
 /**
- * @brief Dispatch CometD commands and construct their response batch.
+ * @brief Dispatches CometD /slim/request messages and builds the reply batch.
+ *
+ * Each message with a "response" channel is parsed as an LMS command and
+ * answered by the first handler that accepts it: server switch, sleep,
+ * alarms, Now Playing queries, then built-in commands (serverstatus,
+ * firmwareupgrade, date, jiveapplets, menustatus, menu, status, power,
+ * mixer, pause, play, stop, playlist index). Unknown commands get an empty
+ * item_loop. Each success adds an acknowledgement plus a data message; a
+ * reply that does not fit is replaced by a response_too_large error so
+ * success is never acknowledged without data (SB-016). Stop, pause and
+ * power-off also clear the pending UPnP intent.
+ *
  * @param body Received JSON batch.
- * @param cfg Local server configuration.
- * @param out Response JSON buffer.
- * @param cap Capacity of the response buffer.
+ * @param cfg  Local server configuration.
+ * @param out  Receives the JSON array of replies.
+ * @param cap  Capacity of out; must be at least 2.
  */
 static void
 request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
@@ -1710,17 +1930,22 @@ request_responses(const char *body, const sb_config *cfg, char *out, size_t cap)
 #endif
 #endif
 
-/**
- * @brief Handle http.
- * @param c Client connection state.
- * @param cfg Object referenced by cfg.
- */
 #include "ownership_http.inc"
 
-/* Bounded reject diagnostic: Jive replays its whole backlog after any
- * error, so a silent 400 turns one poison batch into an undiagnosable
- * reconnect storm. Log length, whether the body is valid JSON under a
- * generous budget, and a sanitized head. */
+/**
+ * @brief Logs a bounded, sanitized dump of a rejected Comet body.
+ *
+ * Jive replays its whole backlog after any error, so a silent 400 turns one
+ * poison batch into an undiagnosable reconnect storm. Logs the length,
+ * buffer offsets, whether the body is valid JSON under a generous budget and
+ * the first 16 KiB with CR, LF and non-printable bytes replaced. Uses a
+ * static buffer, so it is not reentrant.
+ *
+ * @param c         Client whose buffer holds body.
+ * @param body      Start of the request body inside c->buf.
+ * @param need      Body length in bytes.
+ * @param big_valid Nonzero when the body is valid under the larger budget.
+ */
 static void comet_malformed_log(const client *c,
 				const char *body,
 				size_t need,
@@ -1751,6 +1976,21 @@ static void comet_malformed_log(const client *c,
 static void handle_http_once(
 	client *c, const sb_config *cfg, char *body, long need, int chunked);
 
+/**
+ * @brief Processes every complete HTTP request buffered for a client.
+ *
+ * Consume-then-shift: Jive pipelines back-to-back POSTs on its reusable
+ * sockets, and loopback coalesces them into one recv. Discarding the tail
+ * would desync the socket permanently. Each round parses one request
+ * (Content-Length or a single chunk), NUL-guards its body, dispatches it via
+ * handle_http_once() and shifts the leftover bytes. Async music, streams,
+ * chunked uploads and draining sockets stop after one request. After 64
+ * rounds, http_resume is set so the loop continues on the next turn. Bodies
+ * above SB_MAX_HTTP_BODY or with a bad chunk size get 413 and are closed.
+ *
+ * @param c   HTTP client whose buffer holds c->used received bytes.
+ * @param cfg Server configuration passed to request handlers.
+ */
 static void handle_http(client *c, const sb_config *cfg)
 {
 	/* Consume-then-shift: Jive pipelines back-to-back POSTs on its
@@ -1884,6 +2124,24 @@ static void handle_http(client *c, const sb_config *cfg)
 		c->http_resume = 1;
 }
 
+/**
+ * @brief Dispatches one parsed HTTP request.
+ *
+ * Routes /api/network-music, /api/music/ownership, the loopback-only
+ * /api/tinysc/lifecycle, /api/nowplaying, test endpoints, /health,
+ * /api/debug/comet and POST /cometd. Comet bodies must be valid JSON; then
+ * handshake assigns a client ID and the first valid MAC as player ID,
+ * connect/reconnect turns the socket into an event stream, disconnect drops
+ * the client's streams and subscriptions, and other messages go to
+ * request_responses(). Uses a static response buffer, so it is not
+ * reentrant.
+ *
+ * @param c       HTTP client; may be closed or become a stream on return.
+ * @param cfg     Server configuration.
+ * @param body    NUL-terminated request body inside c->buf.
+ * @param need    Body length in bytes.
+ * @param chunked Nonzero when the body came from chunked encoding.
+ */
 static void handle_http_once(
 	client *c, const sb_config *cfg, char *body, long need, int chunked)
 {
@@ -2321,8 +2579,12 @@ static void handle_http_once(
 }
 
 /**
- * @brief Handle keepalive.
- * @param c Client connection state.
+ * @brief Sends a SlimProto "strm t" status poll to the player.
+ *
+ * Also refreshes the keepalive and slim_poll times; only this poll moves
+ * slim_poll, so incoming traffic cannot suppress it.
+ *
+ * @param c SlimProto client; may be closed on return if sending fails.
  */
 static void keepalive(client *c)
 {
@@ -2339,8 +2601,15 @@ static void keepalive(client *c)
 }
 
 /**
- * @brief Handle slim.
- * @param c Client connection state.
+ * @brief Parses buffered SlimProto frames from the player.
+ *
+ * HELO sets the player ID and model, attaches ownership and music playback
+ * connections, sends a status poll and publishes serverstatus; a repeated or
+ * invalid HELO closes the client. Later frames go to music playback when it
+ * is enabled. A partial frame stays in the buffer; an invalid one closes the
+ * client.
+ *
+ * @param c SlimProto client; consumed bytes are removed from c->buf.
  */
 static void handle_slim(client *c)
 {
@@ -2469,8 +2738,13 @@ static void handle_slim(client *c)
 }
 
 /**
- * @brief Handle defaults.
- * @param c Object referenced by c.
+ * @brief Fills a configuration with built-in defaults.
+ *
+ * Zeroes the structure and sets name, UUID, LMS version, advertised IP
+ * 127.0.0.1, HTTP port 9000, SlimProto and discovery port 3483 and time sync
+ * enabled.
+ *
+ * @param c Configuration to initialize.
  */
 static void defaults(sb_config *c)
 {
@@ -2485,10 +2759,18 @@ static void defaults(sb_config *c)
 }
 
 /**
- * @brief Run the program entry point.
+ * @brief Runs the sbbase daemon or one of its one-shot modes.
+ *
+ * "--version", "--self-test" and "--check-config FILE" run once and exit.
+ * Otherwise parses options, loads the catalog and alarms, installs signal
+ * handlers, opens the discovery, SlimProto and HTTP listeners on loopback
+ * and runs the poll loop until SIGINT or SIGTERM. SIGHUP reloads the
+ * catalog.
+ *
  * @param argc Number of command-line arguments.
  * @param argv Command-line argument vector.
- * @return Process exit status.
+ * @return 0 on clean exit or successful one-shot mode; 1 when memory runs
+ *         out; 2 for usage, configuration, setup or shutdown failures.
  */
 int main(int argc, char **argv)
 {

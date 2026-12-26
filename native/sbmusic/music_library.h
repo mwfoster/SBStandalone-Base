@@ -1,3 +1,7 @@
+/*
+ * Music library API: asynchronous single-slot mailbox and synchronous
+ * brokers over a worker-owned SQLite catalogue of tracks, albums and folders.
+ */
 #ifndef SB_MUSIC_LIBRARY_H
 #define SB_MUSIC_LIBRARY_H
 #include "../common/music_contracts.h"

@@ -1,3 +1,5 @@
+/* Worker-side HTTP/1.0 client for numeric LAN audio URLs (sbbase music
+ * playback). No DNS, redirects, proxies, chunked transfer or TLS. */
 #define _POSIX_C_SOURCE 200809L
 #include "remote_http.h"
 #include <arpa/inet.h>
@@ -13,6 +15,11 @@
 #include <time.h>
 #include <ifaddrs.h>
 
+/**
+ * @brief Returns the CLOCK_MONOTONIC time in milliseconds.
+ *
+ * @return Monotonic milliseconds since an unspecified start point.
+ */
 static uint64_t now(void)
 {
 	struct timespec t;
@@ -20,6 +27,24 @@ static uint64_t now(void)
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/**
+ * @brief Opens an HTTP audio stream on a private LAN address.
+ *
+ * The URL must be "http://<IPv4>[:port][/path]" with only printable ASCII
+ * and no "\", "@" or "#". The address must be in 10/8, 172.16/12,
+ * 192.168/16 or 169.254/16; ports 22, 23, 3483 and 8765 are refused, as
+ * are ports 80, 443 and 9000 on one of this device's own addresses (or
+ * when interfaces cannot be listed). Connect is limited to 3 s and the whole
+ * request plus headers to 5 s. The response must be "200" with a single
+ * non-zero Content-Length, a Content-Type of audio/mpeg or audio/mp3 and no
+ * Transfer-Encoding; headers are read one byte at a time (at most 8 KiB) so
+ * no body byte is consumed.
+ *
+ * @param url Stream URL; NULL or 2048 bytes or longer is rejected.
+ * @param length Receives the Content-Length on success.
+ * @return Connected, non-blocking, close-on-exec socket positioned at the
+ *         first body byte (owned by the caller), or -1 on any failure.
+ */
 int sb_remote_http_open(const char *url, uint64_t *length)
 {
 	if (!url || strlen(url) >= 2048 || strncmp(url, "http://", 7))

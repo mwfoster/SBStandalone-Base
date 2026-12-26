@@ -1,3 +1,6 @@
+/* sbupnp core: URL policy for LAN media servers, bounded XML parsing, device
+ * description and DIDL-Lite decoding, search criteria and the server
+ * registry. Pure helpers shared by the daemon and the host tests. */
 #define _POSIX_C_SOURCE 200809L
 #include "core.h"
 #include <upnp.h>
@@ -12,6 +15,14 @@
 #include <ifaddrs.h>
 extern int __real_ixmlParseBufferEx(const char *, IXML_Document **);
 
+/**
+ * @brief Copies a string only if it fits completely.
+ *
+ * @param out Destination buffer; unchanged when the copy fails.
+ * @param n Size of out in bytes, including the terminator.
+ * @param s Source string; NULL fails.
+ * @return 1 when copied, 0 when s is NULL or too long.
+ */
 static int copy(char *out, size_t n, const char *s)
 {
 	if (!s || strlen(s) >= n)
@@ -20,6 +31,20 @@ static int copy(char *out, size_t n, const char *s)
 	return 1;
 }
 
+/**
+ * @brief Validates a UPnP fetch URL and extracts its numeric IPv4 host.
+ *
+ * Accepts only "http://" URLs shorter than SBUPNP_URL_MAX with printable
+ * ASCII and no backslash, fragment or credentials, whose host is a literal
+ * private or link-local IPv4 address (10/8, 172.16/12, 192.168/16,
+ * 169.254/16). Device management and IPC ports (22, 23, 3483, 8765) are
+ * refused, and ports 80, 443 and 9000 are refused when the address belongs
+ * to this device (or when the interface list cannot be read).
+ *
+ * @param url URL to check; NULL fails.
+ * @param host Receives the dotted-quad host; may be written even on failure.
+ * @return 1 when the URL is acceptable, 0 otherwise.
+ */
 static int address(const char *url, char host[16])
 {
 	const char *p;
@@ -82,6 +107,16 @@ static int address(const char *url, char host[16])
 	return 1;
 }
 
+/**
+ * @brief Checks a URL against the UPnP fetch policy and an optional origin.
+ *
+ * Numeric IPv4 HTTP only, as enforced by address(): no DNS, credentials,
+ * fragments, loopback, public addresses or proxies.
+ *
+ * @param url URL to check.
+ * @param origin URL whose host url must share, or NULL to skip that check.
+ * @return 1 when url is acceptable (and on the origin's host), 0 otherwise.
+ */
 int sbupnp_url(const char *url, const char *origin)
 {
 	char a[16], b[16];
@@ -89,6 +124,19 @@ int sbupnp_url(const char *url, const char *origin)
 	       (!origin || (address(origin, b) && !strcmp(a, b)));
 }
 
+/**
+ * @brief Resolves a URL reference against a base and applies the URL policy.
+ *
+ * Uses libupnp's UpnpResolveURL2(); the result must pass sbupnp_url() with
+ * base as origin, so references cannot point to another host.
+ *
+ * @param base Absolute base URL.
+ * @param rel Reference to resolve (relative or absolute).
+ * @param out Receives the resolved URL; may be written even on failure.
+ * @param cap Size of out in bytes.
+ * @return 1 on success, 0 when resolution fails, the result does not fit or
+ *         it violates the policy.
+ */
 int sbupnp_resolve(const char *base, const char *rel, char *out, size_t cap)
 {
 	char *resolved = NULL;
@@ -100,8 +148,16 @@ int sbupnp_resolve(const char *base, const char *rel, char *out, size_t cap)
 	return ok;
 }
 
-/* Reject declarations and excessive nesting before entering the recursive DOM
- * parser. Scan quotes/comments/CDATA so embedded markup cannot alter depth. */
+/**
+ * @brief Checks that a byte string is valid UTF-8 without control characters.
+ *
+ * Rejects overlong forms, surrogates, code points above U+10FFFF, U+FFFE and
+ * U+FFFF, and C0 controls other than tab, LF and CR.
+ *
+ * @param s Bytes to check.
+ * @param n Number of bytes in s.
+ * @return 1 when valid, 0 otherwise.
+ */
 static int utf8(const unsigned char *s, size_t n)
 {
 	for (size_t i = 0; i < n;) {
@@ -140,6 +196,22 @@ static int utf8(const unsigned char *s, size_t n)
 	return 1;
 }
 
+/**
+ * @brief Parses untrusted XML into an ixml document after bounded prechecks.
+ *
+ * Rejects input that is empty, larger than SBUPNP_XML_MAX, contains NUL or
+ * is not valid UTF-8. Before entering the recursive DOM parser, it scans the
+ * markup (skipping quoted attribute values, comments, CDATA and processing
+ * instructions, so embedded markup cannot alter the depth) and rejects
+ * declarations such as DOCTYPE, unbalanced tags, more than 8192 elements or
+ * nesting deeper than 32. Parsing calls the real ixmlParseBufferEx, which
+ * the build otherwise wraps (see sdk_guard.c).
+ *
+ * @param s XML text; need not be NUL-terminated.
+ * @param n Number of bytes in s.
+ * @return New document to free with ixmlDocument_free(), or NULL when the
+ *         input is rejected or memory runs out.
+ */
 IXML_Document *sbupnp_xml(const char *s, size_t n)
 {
 	if (!s || !n || n > SBUPNP_XML_MAX || memchr(s, 0, n) ||
@@ -229,6 +301,13 @@ IXML_Document *sbupnp_xml(const char *s, size_t n)
 	return doc;
 }
 
+/**
+ * @brief Returns a node name without its namespace prefix.
+ *
+ * @param n XML node.
+ * @return Pointer into the node's name after the last ':', or "" when the
+ *         node has no name; never NULL.
+ */
 static const char *local(IXML_Node *n)
 {
 	const char *s = ixmlNode_getNodeName(n),
@@ -236,6 +315,15 @@ static const char *local(IXML_Node *n)
 	return p ? p + 1 : s ? s : "";
 }
 
+/**
+ * @brief Finds the first child element with a given local name.
+ *
+ * Namespace prefixes are ignored.
+ *
+ * @param n Parent node (an element or a document).
+ * @param name Local element name to match exactly.
+ * @return The child element, or NULL when none matches.
+ */
 IXML_Node *sbupnp_child(IXML_Node *n, const char *name)
 {
 	for (IXML_Node *p = ixmlNode_getFirstChild(n); p;
@@ -246,6 +334,15 @@ IXML_Node *sbupnp_child(IXML_Node *n, const char *name)
 	return NULL;
 }
 
+/**
+ * @brief Returns the text content of an element's first child.
+ *
+ * Only a text or CDATA first child is used; mixed content is not joined.
+ *
+ * @param n Element, or NULL.
+ * @return Text owned by the document, or "" when n is NULL or has no text
+ *         first child; never NULL.
+ */
 const char *sbupnp_text(IXML_Node *n)
 {
 	if (!n)
@@ -259,17 +356,39 @@ const char *sbupnp_text(IXML_Node *n)
 		       : "";
 }
 
+/**
+ * @brief Returns the text of a named child element.
+ *
+ * @param n Parent element.
+ * @param s Local name of the child.
+ * @return Text owned by the document, or "" when absent; never NULL.
+ */
 static const char *field(IXML_Node *n, const char *s)
 {
 	return sbupnp_text(sbupnp_child(n, s));
 }
 
+/**
+ * @brief Returns an attribute value of an element.
+ *
+ * @param n Element node.
+ * @param s Attribute name.
+ * @return Value owned by the document, or "" when absent; never NULL.
+ */
 static const char *attr(IXML_Node *n, const char *s)
 {
 	const char *v = ixmlElement_getAttribute((IXML_Element *)n, s);
 	return v ? v : "";
 }
 
+/**
+ * @brief Checks that a URN is prefix followed by a version number 1-100.
+ *
+ * @param s URN to check.
+ * @param prefix Expected prefix, e.g. a device or service type ending in ':'.
+ * @return 1 when s matches with a decimal version 1-100 without leading
+ *         zero, 0 otherwise.
+ */
 static int version(const char *s, const char *prefix)
 {
 	size_t n = strlen(prefix);
@@ -287,6 +406,15 @@ static int version(const char *s, const char *prefix)
 	return v > 0 && v <= 100;
 }
 
+/**
+ * @brief Searches a description tree depth-first for the device with a UDN.
+ *
+ * Embedded devices are found too.
+ *
+ * @param n Node to start at.
+ * @param udn Unique device name to look for.
+ * @return The matching device element, or NULL.
+ */
 static IXML_Node *device(IXML_Node *n, const char *udn)
 {
 	if (!strcmp(local(n), "device") && !strcmp(field(n, "UDN"), udn))
@@ -300,6 +428,22 @@ static IXML_Node *device(IXML_Node *n, const char *udn)
 	return NULL;
 }
 
+/**
+ * @brief Extracts a MediaServer's ContentDirectory service from a description.
+ *
+ * The device with the given UDN must be a MediaServer (version 1-100) and
+ * offer a ContentDirectory service with a control URL. URLBase, when given,
+ * must be on the same host as location. The control and event URLs are
+ * resolved and checked against the URL policy.
+ *
+ * @param xml Description document text.
+ * @param len Number of bytes in xml.
+ * @param location URL the description was fetched from.
+ * @param udn UDN announced by SSDP; must be non-empty.
+ * @param out Receives the server entry on success; expires and generation
+ *            are zero.
+ * @return 1 on success, 0 when the description is invalid or unsuitable.
+ */
 int sbupnp_description(const char *xml,
 		       size_t len,
 		       const char *location,
@@ -360,6 +504,12 @@ done:
 	return ok;
 }
 
+/**
+ * @brief Parses an unsigned decimal string.
+ *
+ * @param s Text to parse, or NULL.
+ * @return The value, or 0 for NULL, empty, non-digit or overflowing input.
+ */
 static uint64_t number(const char *s)
 {
 	uint64_t n = 0;
@@ -374,6 +524,15 @@ static uint64_t number(const char *s)
 	return n;
 }
 
+/**
+ * @brief Parses a DIDL-Lite "H:MM:SS[.fff]" duration.
+ *
+ * Hours may have up to five digits (at most 10000); minutes and seconds must
+ * be at most 59. Fractions beyond milliseconds are ignored.
+ *
+ * @param s Duration text.
+ * @return Duration in milliseconds, or 0 when malformed.
+ */
 static uint64_t duration(const char *s)
 {
 	unsigned parts[3] = {0}, ms = 0;
@@ -408,6 +567,24 @@ static uint64_t duration(const char *s)
 	       ms;
 }
 
+/**
+ * @brief Decodes a DIDL-Lite Browse/Search result into item records.
+ *
+ * Each container and item needs an id and parent id. Text fields are copied
+ * when they fit (creator is used when artist is absent) and artwork is
+ * resolved against origin. An audio item becomes playable with the first
+ * http-get MP3 resource (audio/mpeg or audio/mp3) whose URL passes the
+ * policy; its duration, size, bitrate, sample rate and channels are kept.
+ *
+ * @param xml DIDL-Lite text.
+ * @param len Number of bytes in xml.
+ * @param origin Control URL of the server; resource URLs must share its host.
+ * @param items Array that receives the entries.
+ * @param cap Capacity of items, 1 to SBUPNP_PAGE_MAX.
+ * @param count Receives the number of entries; 0 on failure.
+ * @return 1 on success, 0 on invalid input, a missing id or more than cap
+ *         entries.
+ */
 int sbupnp_didl(const char *xml,
 		size_t len,
 		const char *origin,
@@ -495,6 +672,13 @@ done:
 	return ok;
 }
 
+/**
+ * @brief Tells whether a SearchCapabilities list allows a property.
+ *
+ * @param caps Comma-separated capability list; "*" allows everything.
+ * @param field_name Property name, e.g. "dc:title".
+ * @return 1 when allowed, 0 otherwise or when an argument is NULL or empty.
+ */
 int sbupnp_capability(const char *caps, const char *field_name)
 {
 	if (!caps || !field_name || !*field_name)
@@ -517,6 +701,20 @@ int sbupnp_capability(const char *caps, const char *field_name)
 	return 0;
 }
 
+/**
+ * @brief Builds a ContentDirectory "contains" search criterion.
+ *
+ * Only dc:title, upnp:artist, upnp:album and upnp:genre are allowed, and only
+ * when the server's capabilities list them. The text must be 1-256 bytes of
+ * valid UTF-8; quotes and backslashes are escaped.
+ *
+ * @param caps Server SearchCapabilities.
+ * @param f Property to search.
+ * @param text Search text.
+ * @param out Receives the NUL-terminated criterion.
+ * @param cap Size of out in bytes.
+ * @return 1 on success, 0 when the search is not allowed or does not fit.
+ */
 int sbupnp_search(const char *caps,
 		  const char *f,
 		  const char *text,
@@ -557,6 +755,14 @@ int sbupnp_search(const char *caps,
 	return 1;
 }
 
+/**
+ * @brief Removes registry entries whose lifetime has ended.
+ *
+ * Each removal increments the registry revision.
+ *
+ * @param r Registry to update.
+ * @param now Current time in milliseconds.
+ */
 void sbupnp_registry_expire(sbupnp_registry *r, uint64_t now)
 {
 	for (unsigned i = 0; i < SBUPNP_SERVERS_MAX; i++)
@@ -566,6 +772,14 @@ void sbupnp_registry_expire(sbupnp_registry *r, uint64_t now)
 		}
 }
 
+/**
+ * @brief Removes the registry entry with a given UDN, if present.
+ *
+ * Each removal increments the registry revision; an empty UDN is ignored.
+ *
+ * @param r Registry to update.
+ * @param udn UDN of the server to remove.
+ */
 void sbupnp_registry_remove(sbupnp_registry *r, const char *udn)
 {
 	for (unsigned i = 0; i < SBUPNP_SERVERS_MAX; i++)
@@ -575,6 +789,20 @@ void sbupnp_registry_remove(sbupnp_registry *r, const char *udn)
 		}
 }
 
+/**
+ * @brief Adds or refreshes a server in the registry.
+ *
+ * Expired entries are removed first. An existing entry with the same UDN is
+ * replaced; otherwise a free slot is used. The entry gets a new generation
+ * (the incremented registry revision) when it is new or its control URL,
+ * location or name changed; a plain refresh keeps the generation.
+ *
+ * @param r Registry to update.
+ * @param s Server to store; its UDN must be non-empty.
+ * @param now Current time in milliseconds.
+ * @param ttl Lifetime in seconds, 1 to 86400.
+ * @return 1 when stored, 0 on invalid arguments or when the registry is full.
+ */
 int sbupnp_registry_put(sbupnp_registry *r,
 			const sbupnp_server *s,
 			uint64_t now,

@@ -1,3 +1,5 @@
+/* TinySC (stock Squeezebox Server) arbitration: process detection, init
+ * service control and the lease/status worker used by sbbase. */
 #ifndef SB_TINYSC_LIFECYCLE_H
 #define SB_TINYSC_LIFECYCLE_H
 #include <stdint.h>
