@@ -53,6 +53,11 @@ fail:close(fd);errno=EPERM;return -1;
 /* Retention (SB-029): a reboot loop must not fill flash. The production
  * fallback shares UBIFS with settings and /etc, so it is bounded tighter. */
 #define ARCHIVE_MAX_FILES 20
+#define ARCHIVE_PRODUCTION_BYTES (2*1024*1024)
+#define ARCHIVE_SBDATA_BYTES (8*1024*1024)
+/* No single report may exceed what its location may hold in total; larger
+ * reports stay in /root rather than break the cap. */
+#define REPORT_PRODUCTION_BYTES (1024*1024)
 static int archive_on_production;
 
 int sb_crash_archive_open(int create)
@@ -84,8 +89,7 @@ static int copy_report(int source,int archive,const char *name,unsigned sequence
     input=openat(source,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if(input<0)return 0;
     if(fstat(input,&before)||!S_ISREG(before.st_mode)||before.st_uid!=geteuid()||before.st_nlink!=1){close(input);return 0;}
-    if(before.st_size<0||before.st_size>64*1024*1024||
-       (archive_on_production&&before.st_size>1024*1024)){close(input);errno=EFBIG;return -1;}
+    if(before.st_size<0||before.st_size>(archive_on_production?REPORT_PRODUCTION_BYTES:ARCHIVE_SBDATA_BYTES)){close(input);errno=EFBIG;return -1;}
     snprintf(temporary,sizeof temporary,".pending-%lld-%ld-%u",(long long)now,(long)getpid(),sequence);
     snprintf(destination,sizeof destination,"%s.%lld-%ld-%u.txt",name,(long long)now,(long)getpid(),sequence);
     if(!sb_crash_archive_name(destination)){close(input);errno=EINVAL;return -1;}
@@ -121,25 +125,34 @@ done:
 
 static void prune_archive(int archive)
 {
-    struct { char name[200]; time_t mtime; off_t size; } items[256];
-    size_t count=0; off_t total=0, limit=(archive_on_production?2:8)*1024*1024;
+    /* Every archived report is considered: existing archives larger than the
+     * limits (from older releases) are pruned completely. Names are at most
+     * 180 bytes (sb_crash_archive_name). */
+    struct item { char name[184]; time_t mtime; off_t size; } *items=NULL,*grown;
+    size_t count=0,capacity=0; off_t total=0, limit=archive_on_production?ARCHIVE_PRODUCTION_BYTES:ARCHIVE_SBDATA_BYTES;
     int fd=dup(archive); DIR *dir=fd>=0?fdopendir(fd):NULL; struct dirent *entry; struct stat st;
     if(!dir){if(fd>=0)close(fd);return;}
-    while((entry=readdir(dir))&&count<sizeof items/sizeof items[0]){
+    while((entry=readdir(dir))){
         size_t n=strlen(entry->d_name);
         if(!sb_crash_archive_name(entry->d_name)||n<4||strcmp(entry->d_name+n-4,".txt")||n>=sizeof items[0].name)continue;
         if(fstatat(archive,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)||!S_ISREG(st.st_mode))continue;
+        if(count==capacity){
+            capacity=capacity?capacity*2:64;
+            if(!(grown=realloc(items,capacity*sizeof *items))){free(items);closedir(dir);return;}
+            items=grown;
+        }
         strcpy(items[count].name,entry->d_name);items[count].mtime=st.st_mtime;items[count].size=st.st_size;
         total+=st.st_size;count++;
     }
     closedir(dir);
-    while(count>ARCHIVE_MAX_FILES||(count>1&&total>limit)){
+    while(count>ARCHIVE_MAX_FILES||(count>0&&total>limit)){
         size_t oldest=0;
         for(size_t i=1;i<count;i++)
             if(items[i].mtime<items[oldest].mtime||(items[i].mtime==items[oldest].mtime&&strcmp(items[i].name,items[oldest].name)<0))oldest=i;
         if(unlinkat(archive,items[oldest].name,0))break;
         total-=items[oldest].size;items[oldest]=items[--count];
     }
+    free(items);
     fsync(archive);
 }
 
@@ -164,7 +177,10 @@ int sb_crash_archive_run(void)
         int result=copy_report(source,archive,entry->d_name,++sequence);
         if(result>0)archived++;else if(result<0)failed++;else skipped++;
     }
-    if(archive>=0){if(archived)prune_archive(archive);close(archive);}
+    /* Prune even without new reports so archives from older releases are
+     * brought within the limits; never create the directory just for that. */
+    if(archive<0&&!failed)archive=sb_crash_archive_open(0);
+    if(archive>=0){prune_archive(archive);close(archive);}
     closedir(entries);
     printf("{\"archived\":%d,\"failed\":%d,\"skipped\":%d}\n",archived,failed,skipped);
     return failed?1:0;

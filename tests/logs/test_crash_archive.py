@@ -46,6 +46,21 @@ class Archive(unittest.TestCase):
   result=self.run_archive();self.assertEqual(result.returncode,0,result.stderr)
   kept=sorted(p.read_text() for p in self.archive.iterdir())
   self.assertEqual(kept,sorted(f'report {index}' for index in range(5,25)))
+ def test_report_larger_than_cap_is_not_archived(self):
+  # One report must not exceed the 8 MiB sbdata budget on its own.
+  big=self.source/'crashlog.huge';big.write_bytes(b'x'*(9*1024*1024))
+  result=self.run_archive();self.assertNotEqual(result.returncode,0)
+  self.assertTrue(big.exists())
+  self.assertLessEqual(sum(p.stat().st_size for p in self.archive.iterdir()) if self.archive.exists() else 0,8*1024*1024)
+ def test_existing_oversized_archive_is_fully_pruned(self):
+  # Archives from older releases may hold hundreds of reports; all are considered.
+  self.archive.mkdir(parents=True,mode=0o700);self.archive.chmod(0o700)
+  for index in range(300):
+   path=self.archive/f'crashlog.old{index:03d}.1700000000-1-{index}.txt';path.write_text(f'old {index}');path.chmod(0o600)
+   os.utime(path,(1700000000+index,1700000000+index))
+  result=self.run_archive();self.assertEqual(result.returncode,0,result.stderr)
+  kept=sorted(p.read_text() for p in self.archive.iterdir())
+  self.assertEqual(kept,sorted(f'old {index}' for index in range(280,300)))
  def test_large_report_uses_bounded_memory(self):
   import resource
   (self.source/'crashlog.large').write_bytes(b'x'*(8*1024*1024))
