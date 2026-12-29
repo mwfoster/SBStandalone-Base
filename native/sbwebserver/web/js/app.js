@@ -423,7 +423,7 @@ const radioHeaders = () => ({
 });
 
 function stationForm(x = {}) {
-    return '<form id="station-form"><div class="form-row"><label>Type</label><select name="type"><option value="station">Radio station</option><option value="opml" ' + (x.type === 'opml' ? 'selected' : '') + '>OPML directory</option></select></div><div class="form-row"><label>Name</label><input name="name" maxlength="256" required value="' + esc(x.name || '') + '"></div><div class="form-row"><label>Description</label><input name="description" maxlength="1024" value="' + esc(x.description || '') + '"></div><div class="form-row"><label id="station-url-label">Stream URL</label><textarea name="streamUrl" maxlength="8192" required>' + esc(x.streamUrl || '') + '</textarea></div><div class="form-row"><label>External logo URL</label><textarea name="logoUrl" maxlength="4096">' + esc(x.logoUrl || '') + '</textarea></div><div class="form-row"><label>Local logo</label><div><input name="logo" type="file" accept="image/png,image/jpeg,image/webp"><small>Uploaded artwork takes precedence over the external URL.</small></div></div><div class="form-row" id="station-codec-row"><label>Codec hint</label><select name="codec">' + ['auto', 'mp3', 'aac', 'ogg', 'flac'].map(v => '<option ' + ((x.codec || 'auto') === v ? 'selected' : '') + '>' + v + '</option>').join('') + '</select></div><div class="form-row"><label>Order</label><input name="order" type="number" required value="' + esc(x.order || ((radioConfig?.stations.length || 0) + 1) * 10) + '"></div><div class="form-row"><label><input name="enabled" type="checkbox" ' + (x.enabled === false ? '' : 'checked') + '> Enabled</label></div><input name="logoFile" type="hidden" value="' + esc(x.logoFile || '') + '"><button>Save</button> <button type="button" id="station-cancel">Cancel</button><div id="station-message"></div></form>'
+    return '<form id="station-form"><div class="form-row"><label>Type</label><select name="type"><option value="station">Radio station</option><option value="opml" ' + (x.type === 'opml' ? 'selected' : '') + '>Podcast RSS or OPML directory</option><option value="episode">Single MP3 episode</option></select></div><div class="form-row"><label>Name</label><input name="name" maxlength="256" required value="' + esc(x.name || '') + '"></div><div class="form-row"><label>Description</label><input name="description" maxlength="1024" value="' + esc(x.description || '') + '"></div><div class="form-row"><label id="station-url-label">Stream URL</label><textarea name="streamUrl" maxlength="8192" required>' + esc(x.streamUrl || '') + '</textarea></div><div class="form-row"><label>External logo URL</label><textarea name="logoUrl" maxlength="4096">' + esc(x.logoUrl || '') + '</textarea></div><div class="form-row"><label>Local logo</label><div><input name="logo" type="file" accept="image/png,image/jpeg,image/webp"><small>Uploaded artwork takes precedence over the external URL.</small></div></div><div class="form-row" id="station-codec-row"><label>Codec hint</label><select name="codec">' + ['auto', 'mp3', 'aac', 'ogg', 'flac'].map(v => '<option ' + ((x.codec || 'auto') === v ? 'selected' : '') + '>' + v + '</option>').join('') + '</select></div><div class="form-row"><label>Order</label><input name="order" type="number" required value="' + esc(x.order || ((radioConfig?.stations.length || 0) + 1) * 10) + '"></div><div class="form-row"><label><input name="enabled" type="checkbox" ' + (x.enabled === false ? '' : 'checked') + '> Enabled</label></div><input name="logoFile" type="hidden" value="' + esc(x.logoFile || '') + '"><button>Save</button> <button type="button" id="station-cancel">Cancel</button><div id="station-message"></div></form>'
 }
 
 async function uploadStationLogo(file) {
@@ -443,15 +443,28 @@ async function uploadStationLogo(file) {
     return j.logoFile
 }
 
-function editStation(x) {
+function editStation(x, podcast = false) {
     app.innerHTML = '<h2>' + (x ? 'Edit' : 'Add') + ' Station</h2><section class="card">' + stationForm(x) + '</section>';
     const f = document.querySelector('#station-form');
     document.querySelector('#station-cancel').onclick = stations;
+    if (x?.description === '[Podcast MP3]' && x.type === 'station') {
+        f.elements.type.value = 'episode';
+    }
     const updateType = () => {
         const directory = f.elements.type.value === 'opml';
-        document.querySelector('#station-url-label').textContent = directory ? 'OPML URL' : 'Stream URL';
-        document.querySelector('#station-codec-row').hidden = directory
+        const episode = f.elements.type.value === 'episode';
+        f.description.closest('.form-row').hidden = episode;
+        if (!episode && f.description.value === '[Podcast MP3]') f.description.value = '';
+        f.streamUrl.placeholder = episode ? 'Direct MP3 link' : directory ? 'RSS feed or OPML link' : 'Stream link';
+        document.querySelector('#station-url-label').textContent = directory ? 'Podcast RSS or OPML URL' : episode ? 'Episode MP3 URL' : 'Stream URL';
+        document.querySelector('#station-codec-row').hidden = directory || episode;
     };
+    if (podcast) {
+        f.elements.type.value = 'opml';
+        f.streamUrl.placeholder = 'Paste the RSS feed link, then save and open Podcasts on the Radio';
+        f.streamUrl.inputMode = 'url';
+        f.streamUrl.focus();
+    }
     f.elements.type.onchange = updateType;
     updateType();
     f.onsubmit = async e => {
@@ -461,13 +474,13 @@ function editStation(x) {
             const logo = await uploadStationLogo(f.logo.files[0]);
             const body = {
                 expectedRevision: radioConfig.revision,
-                type: f.elements.type.value,
+                type: f.elements.type.value === 'episode' ? 'station' : f.elements.type.value,
                 name: f.name.value,
-                description: f.description.value,
+                description: f.elements.type.value === 'episode' ? '[Podcast MP3]' : f.description.value,
                 streamUrl: f.streamUrl.value,
                 logoUrl: f.logoUrl.value,
                 logoFile: logo || f.logoFile.value,
-                codec: f.elements.type.value === 'opml' ? 'auto' : f.codec.value,
+                codec: f.elements.type.value === 'opml' ? 'auto' : f.elements.type.value === 'episode' ? 'mp3' : f.codec.value,
                 enabled: f.enabled.checked,
                 order: Number(f.order.value)
             };
@@ -567,8 +580,9 @@ async function importStations(file, mode) {
 async function stations() {
     radioConfig = await write(url.stations);
     const a = radioConfig.stations;
-    app.innerHTML = '<div class="page-title"><h2>Standalone Radio</h2><p>Manage stations on extended storage. Revision ' + esc(radioConfig.revision) + '.</p></div><div class="toolbar"><button id="station-add">Add Station</button><label class="button">Import <input id="station-import" type="file" accept=".json,.csv" hidden></label><select id="import-mode"><option value="replace">Replace import</option><option value="merge">Merge import</option></select><a class="button" id="export-json">Export JSON</a><a class="button" id="export-csv">Export CSV</a></div><div id="radio-message"></div><section class="card"><h3>Stations</h3>' + (a.length ? '<div class="table-wrap"><table class="station-table"><thead><tr><th>Logo</th><th>Name</th><th>Type</th><th>Description</th><th>Stream URL</th><th>Codec</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + a.map((x, i) => '<tr><td>' + (x.logoUrl ? '<img class="station-logo" src="' + esc(x.logoUrl) + '" alt="">' : x.logoFile ? '<span class="badge">Local</span>' : '—') + '</td><td><strong>' + esc(x.name) + '</strong></td><td>' + (x.type === 'opml' ? 'OPML directory' : 'Station') + '</td><td>' + esc(x.description) + '</td><td><span class="url-cell" title="' + esc(x.streamUrl) + '">' + esc(x.streamUrl) + '</span></td><td>' + (x.type === 'opml' ? '?' : esc(x.codec)) + '</td><td><button data-toggle="' + i + '" class="badge ' + (x.enabled ? '' : 'off') + '">' + (x.enabled ? 'Enabled' : 'Disabled') + '</button></td><td class="actions"><button data-up="' + i + '">↑</button><button data-down="' + i + '">↓</button><button data-edit="' + i + '">Edit</button><button data-test="' + i + '">Test</button><button class="danger" data-delete="' + i + '">Delete</button></td></tr>').join('') + '</tbody></table></div>' : '<div class="station-empty"><p>No stations configured yet.</p><button id="station-empty-add">Add your first station</button></div>') + '</section><p class="muted">Exports reference logo filenames; image bytes are not included. Local artwork takes precedence over external artwork. Stream diagnostics are disabled on this build for network safety.</p>';
+    app.innerHTML = '<div class="page-title"><h2>Standalone Radio</h2><p>Manage stations on extended storage. Revision ' + esc(radioConfig.revision) + '.</p></div><div class="toolbar"><button id="podcast-add">Add Podcast</button><button id="station-add">Add Station</button><a class="button" href="/remote">Control Radio</a><label class="button">Import <input id="station-import" type="file" accept=".json,.csv" hidden></label><select id="import-mode"><option value="replace">Replace import</option><option value="merge">Merge import</option></select><a class="button" id="export-json">Export JSON</a><a class="button" id="export-csv">Export CSV</a></div><div id="radio-message"></div><section class="card"><h3>Stations</h3>' + (a.length ? '<div class="table-wrap"><table class="station-table"><thead><tr><th>Logo</th><th>Name</th><th>Type</th><th>Description</th><th>Stream URL</th><th>Codec</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + a.map((x, i) => '<tr><td>' + (x.logoUrl ? '<img class="station-logo" src="' + esc(x.logoUrl) + '" alt="">' : x.logoFile ? '<span class="badge">Local</span>' : '—') + '</td><td><strong>' + esc(x.name) + '</strong></td><td>' + (x.type === 'opml' ? 'RSS / OPML' : x.description === '[Podcast MP3]' ? 'MP3 episode' : 'Station') + '</td><td>' + esc(x.description) + '</td><td><span class="url-cell" title="' + esc(x.streamUrl) + '">' + esc(x.streamUrl) + '</span></td><td>' + (x.type === 'opml' ? '?' : esc(x.codec)) + '</td><td><button data-toggle="' + i + '" class="badge ' + (x.enabled ? '' : 'off') + '">' + (x.enabled ? 'Enabled' : 'Disabled') + '</button></td><td class="actions"><button data-up="' + i + '">↑</button><button data-down="' + i + '">↓</button><button data-edit="' + i + '">Edit</button><button data-test="' + i + '">Test</button><button class="danger" data-delete="' + i + '">Delete</button></td></tr>').join('') + '</tbody></table></div>' : '<div class="station-empty"><p>No stations configured yet.</p><button id="station-empty-add">Add your first station</button></div>') + '</section><p class="muted">Exports reference logo filenames; image bytes are not included. Local artwork takes precedence over external artwork. Stream diagnostics are disabled on this build for network safety.</p>';
 
+    document.querySelector('#podcast-add').onclick = () => editStation(null, true);
     document.querySelector('#station-add').onclick = () => editStation();
     document.querySelector('#station-empty-add')?.addEventListener('click', () => editStation());
     document.querySelector('#station-import').onchange = async e => {
