@@ -1,0 +1,17 @@
+const fs=require('node:fs'), vm=require('node:vm'), assert=require('node:assert/strict');
+const src=fs.readFileSync('native/sbwebserver/web/js/app.js','utf8');
+new vm.Script(src);
+const ctx={URL};
+vm.runInNewContext(src.slice(src.indexOf('const vinDates'),src.indexOf('async function stations()'))+';this.dates=vinDates',ctx);
+assert.equal(ctx.dates.length,297);
+assert.equal(new Set(ctx.dates).size,297);
+assert.equal(new Set(ctx.dates.map(id=>id.slice(0,4))).size,25);
+const cfg={stations:[{description:'[VINdication library]',enabled:true,streamUrl:'http://192.168.1.4:8080/Vin/'}]};
+for(const id of ctx.dates)assert.equal(ctx.vinFile(cfg,id),cfg.stations[0].streamUrl+id+'.mp3');
+assert.equal(ctx.vinFile(cfg,'../other'),'');
+cfg.stations.unshift({description:'[Podcast MP3]',enabled:true,streamUrl:'http://10.1.2.3/2017-11-05.mp3'});
+assert.equal(ctx.vinFile(cfg,'2017-11-05'),cfg.stations[0].streamUrl);
+for(const row of cfg.stations)row.enabled=false;
+assert.equal(ctx.vinFile(cfg,'2017-11-05'),'');
+for(const value of ['http://example.org/','http://192.168.1.1@evil.test/','http://172.32.0.1/','http://10.0.0.3/a?b','http://10.0.0.1:99999/'])assert.equal(ctx.vinLAN(value),false);
+console.log('VINdication catalog, file mapping, library validation passed');

@@ -608,7 +608,7 @@ function playableEpisode(e) {
     try {
         const u = new URL(e.episodeUrl);
         return !!e.trackName && /^https?:$/.test(u.protocol) && !u.username && !u.password &&
-            !u.port && e.episodeUrl.length <= 8192 &&
+            (!u.port || (typeof vinLAN === 'function' && vinLAN(e.episodeUrl))) && e.episodeUrl.length <= 8192 &&
             (e.episodeFileExtension?.toLowerCase() === 'mp3' || (!e.episodeFileExtension && /\.mp3$/i.test(u.pathname)));
     } catch { return false; }
 }
@@ -709,11 +709,88 @@ function shareEpisodePage() {
     }
 }
 
+// Date-only catalog. The listener's LAN media library supplies every recording.
+const vinDates = '2017-11-05 2015-07-04 2015-05-02 2015-04-30 2015-04-29 2015-04-25 2015-04-23 2015-04-22 2015-04-18-pledges-only 2015-04-18-no-pledges 2015-04-18-full 2015-04-16 2015-04-15 2015-04-11 2015-04-09 2015-04-08 2015-04-04 2015-04-02 2015-04-01 2015-03-28 2015-03-26 2015-03-25 2015-03-21 2015-03-19 2015-03-18 2015-03-14 2015-03-12 2015-03-11 2015-03-07 2015-03-05 2015-03-04 2015-02-28 2015-02-26 2015-02-25 2015-02-21 2015-02-19 2015-02-18 2015-02-14 2015-02-12 2015-02-11 2015-02-07 2015-02-05 2015-02-04 2015-01-31 2015-01-29 2015-01-28 2015-01-24 2015-01-22 2015-01-21 2015-01-17 2015-01-15 2015-01-14 2015-01-10 2015-01-08 2015-01-07 2015-01-03 2015-01-01 2014-12-31 2014-12-27 2014-12-25 2014-12-24 2014-12-20 2014-12-17 2014-12-13 2014-12-11 2014-12-10 2014-12-06 2014-12-04 2014-12-03 2014-11-29 2014-11-27 2014-11-26 2014-11-22 2014-11-20 2014-11-19 2014-11-15 2014-11-13 2014-11-12 2014-11-08 2014-11-06 2014-11-05 2014-11-01 2014-10-30 2014-10-29 2014-10-25 2014-10-23 2014-10-22 2014-10-18 2014-10-16 2014-10-15 2014-10-11 2014-10-09 2014-10-08 2014-10-04 2014-10-02 2014-10-01 2014-09-27 2014-09-25 2014-09-24 2014-09-20 2014-09-18 2014-09-17 2014-09-13 2014-09-11 2014-09-10 2014-09-06 2014-09-04 2014-09-03 2014-08-30 2014-08-28 2014-08-27 2014-08-23 2014-08-21 2014-08-20 2014-08-16 2014-08-14 2014-08-13 2014-08-09 2014-08-07 2014-08-06 2014-08-02 2014-07-30 2014-07-26 2014-07-24 2014-07-23 2014-07-19 2014-07-17 2014-07-16 2014-06-21 2014-06-19 2014-06-18 2014-06-14 2014-06-12 2014-06-11 2014-06-07 2014-06-05 2014-06-04 2014-05-31 2014-05-29 2014-05-28 2014-05-24 2014-05-22 2014-05-21 2014-05-17 2014-05-15 2014-05-14 2014-05-10 2014-05-08 2014-05-07 2014-05-03 2014-05-01 2012-04-12 2012-04-11 2011-12-10 2011-12-08 2011-12-07 2011-12-03 2011-12-01 2011-11-30 2011-11-26 2011-11-24 2011-11-23 2011-11-19 2011-11-17 2011-11-16 2011-11-12 2011-11-10 2011-11-09 2011-11-05 2011-10-29 2011-10-27 2011-10-26 2011-10-22 2011-10-20 2011-10-19 2011-10-15 2011-10-13 2011-10-12 2011-10-08 2011-10-06 2011-10-05 2011-10-01 2011-09-29 2011-09-28 2011-09-24 2010-06-26 2010-06-19 2010-06-05 2010-05-01 2009-04-04 2007-11-10 2007-05-27 2007-05-26 2007-05-20 2007-05-19 2007-05-13 2007-05-12 2007-05-06 2007-05-05 2007-01-06 2006-12-09 2006-06-25 2006-06-24 2006-06-18 2006-06-17 2006-06-10 2006-06-03 2004-10-30 2004-01-31 2003-09-20 2003-03-29 2003-03-15 2002-12-07 2002-11-23 2002-09-21 2002-09-14 2002-08-10 2002-08-03 2002-07-27 2002-07-13 2002-06-29 2002-06-22 2001-09-29 2001-07-28-part2 2001-07-28-part1 2001-07-14 2001-07-07 2001-06-30 2001-06-16 2001-05-26 2001-05-05 2001-04-21 2001-04-14 2001-03-29 2001-03-28 2001-03-01 2001-02-14 2001-02-13 2001-02-08 2001-02-07 2001-02-06 2001-02-01 2001-01-31 2001-01-30 2001-01-25 2001-01-24 2001-01-23 2001-01-18 2001-01-17 2001-01-16 2001-01-11 2001-01-10 2001-01-09 2001-01-04 2001-01-03 2001-01-02 2000-12-31 2000-12-24 2000-09-07 2000-09-06 2000-09-05 2000-07-18 2000-07-13 2000-06-07 2000-05-24 2000-05-23 2000-05-17 2000-05-04 2000-01-27 1999-11-06 1998-09-27 1998-06-28 1998-04-19 1997-12-14 1997-12-12 1997-12-07 1997-09-21 1997-08-17 1997-04-06 1997-02-23 1997-01-05 1996-12-22 1996-11-10 1996-11-03 1996-08-25 1996-08-18 1996-06-06-part2 1996-06-06-part1 1996-04-14 1995-11-19 1993-06-13 1993-02-19 1992-01-20 1989-11-26 1988-10-30 1986-03-31 1976-04-18'.split(' ');
+function vinLAN(value) {
+    try {
+        const u = new URL(value);
+        const [a,b] = u.hostname.split('.').map(Number);
+        return /^http:\/\/\d+\.\d+\.\d+\.\d+(:\d+)?\//.test(value) &&
+            !u.username && !u.password && !u.search && !u.hash && u.port !== '0' &&
+            !/[\\\s?#@]/.test(value) && u.hostname === value.split('/')[2].split(':')[0] &&
+            (a===10 || (a===192 && b===168) || (a===172 && b>=16 && b<=31));
+    } catch { return false; }
+}
+function vinFile(cfg,id) {
+    if (!vinDates.includes(id)) return '';
+    const rows = cfg.stations.filter(s=>s.enabled && vinLAN(s.streamUrl));
+    const single = rows.find(s=>s.description==='[Podcast MP3]' &&
+        s.streamUrl.toLowerCase().endsWith('/'+id+'.mp3'));
+    const library = rows.find(s=>s.description==='[VINdication library]' && s.streamUrl.endsWith('/'));
+    return single?.streamUrl || (library ? library.streamUrl+id+'.mp3' : '');
+}
+function vinPage() {
+    const old=radioConfig.stations.find(s=>s.description==='[VINdication library]');
+    const years=[...new Set(vinDates.map(id=>id.slice(0,4)))];
+    app.innerHTML='<section class="card"><h2>VINdication</h2><p>Vin Scelsa · '+vinDates.length+' listings across '+years.length+' years</p>'+
+        '<form id="vin-library"><label>My MP3 library on the local network<input required type="url" name="folder" placeholder="http://192.168.1.20:8000/Vin/"></label>'+
+        '<p>Use a private IPv4 address and a folder containing your recordings. Use the filenames shown below. This catalog contains dates only.</p>'+
+        '<button>Save library</button> <button type="button" id="vin-back">Back to stations</button></form>'+
+        '<p><label>Broadcast year <select id="vin-year">'+years.map(y=>'<option>'+y+'</option>').join('')+'</select></label></p>'+
+        '<p role="status"></p><div id="vin-shows"></div></section>';
+    const form=app.querySelector('form'), year=app.querySelector('#vin-year');
+    const status=app.querySelector('[role=status]'),list=app.querySelector('#vin-shows');
+    form.elements.folder.value=old?.streamUrl || '';
+    app.querySelector('#vin-back').onclick=stations;
+    const render=()=>{
+        list.replaceChildren();
+        for (const id of vinDates.filter(x=>x.startsWith(year.value+'-'))) {
+            const row=document.createElement('p'), button=document.createElement('button');
+            const media=vinFile(radioConfig,id);
+            row.textContent=(id==='2014-07-30'?'July 30–31 · ':'')+id+'.mp3 ';
+            button.textContent='Play on Radio';
+            button.disabled=!media;
+            button.onclick=async()=>{
+                button.disabled=true;
+                try {
+                    await sendEpisode({episodeUrl:media,trackName:'VINdication '+id,episodeFileExtension:'mp3'});
+                    status.textContent='Sent '+id+'. Enable phone sharing in Podcasts for automatic playback.';
+                } catch(e) {status.textContent=e.message;}
+                finally {button.disabled=false;}
+            };
+            row.append(button);
+            list.append(row);
+        }
+    };
+    year.onchange=render;
+    form.onsubmit=async e=>{
+        e.preventDefault();
+        let folder=form.elements.folder.value.trim();
+        if(!folder.endsWith('/')) folder+='/';
+        if (!vinLAN(folder)) {status.textContent='Use an HTTP folder on a private IPv4 address, without a query or login.';return;}
+        try {
+            const cfg=await write(url.stations);
+            const current=cfg.stations.find(s=>s.description==='[VINdication library]');
+            await write(url.stations+(current?'/'+encodeURIComponent(current.id):''),{
+                method:current?'PUT':'POST',headers:radioHeaders(),
+                body:JSON.stringify({type:'station',name:'VINdication',description:'[VINdication library]',
+                    codec:'mp3',streamUrl:folder,logoUrl:'',logoFile:'',order:current?.order||10,
+                    enabled:true,expectedRevision:cfg.revision})
+            });
+            radioConfig=await write(url.stations);
+            status.textContent='Library saved. Reopen the year on your Radio.';
+            render();
+        } catch(err) {status.textContent=err.message;}
+    };
+    render();
+}
+
 async function stations() {
     radioConfig = await write(url.stations);
     const a = radioConfig.stations;
-    app.innerHTML = '<div class="page-title"><h2>Standalone Radio</h2><p>Manage stations on extended storage. Revision ' + esc(radioConfig.revision) + '.</p></div><div class="toolbar"><button id="share-episode">Play shared episode</button><button id="podcast-add">Add Podcast</button><button id="station-add">Add Station</button><a class="button" href="/remote">Control Radio</a><label class="button">Import <input id="station-import" type="file" accept=".json,.csv" hidden></label><select id="import-mode"><option value="replace">Replace import</option><option value="merge">Merge import</option></select><a class="button" id="export-json">Export JSON</a><a class="button" id="export-csv">Export CSV</a></div><div id="radio-message"></div><section class="card"><h3>Stations</h3>' + (a.length ? '<div class="table-wrap"><table class="station-table"><thead><tr><th>Logo</th><th>Name</th><th>Type</th><th>Description</th><th>Stream URL</th><th>Codec</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + a.map((x, i) => '<tr><td>' + (x.logoUrl ? '<img class="station-logo" src="' + esc(x.logoUrl) + '" alt="">' : x.logoFile ? '<span class="badge">Local</span>' : '—') + '</td><td><strong>' + esc(x.name) + '</strong></td><td>' + (x.type === 'opml' ? 'RSS / OPML' : x.description === '[Podcast MP3]' ? 'MP3 episode' : 'Station') + '</td><td>' + esc(x.description) + '</td><td><span class="url-cell" title="' + esc(x.streamUrl) + '">' + esc(x.streamUrl) + '</span></td><td>' + (x.type === 'opml' ? '?' : esc(x.codec)) + '</td><td><button data-toggle="' + i + '" class="badge ' + (x.enabled ? '' : 'off') + '">' + (x.enabled ? 'Enabled' : 'Disabled') + '</button></td><td class="actions"><button data-up="' + i + '">↑</button><button data-down="' + i + '">↓</button><button data-edit="' + i + '">Edit</button><button data-test="' + i + '">Test</button><button class="danger" data-delete="' + i + '">Delete</button></td></tr>').join('') + '</tbody></table></div>' : '<div class="station-empty"><p>No stations configured yet.</p><button id="station-empty-add">Add your first station</button></div>') + '</section><p class="muted">Exports reference logo filenames; image bytes are not included. Local artwork takes precedence over external artwork. Stream diagnostics are disabled on this build for network safety.</p>';
+    app.innerHTML = '<div class="page-title"><h2>Standalone Radio</h2><p>Manage stations on extended storage. Revision ' + esc(radioConfig.revision) + '.</p></div><div class="toolbar"><button id="vin-open">VINdication</button><button id="share-episode">Play shared episode</button><button id="podcast-add">Add Podcast</button><button id="station-add">Add Station</button><a class="button" href="/remote">Control Radio</a><label class="button">Import <input id="station-import" type="file" accept=".json,.csv" hidden></label><select id="import-mode"><option value="replace">Replace import</option><option value="merge">Merge import</option></select><a class="button" id="export-json">Export JSON</a><a class="button" id="export-csv">Export CSV</a></div><div id="radio-message"></div><section class="card"><h3>Stations</h3>' + (a.length ? '<div class="table-wrap"><table class="station-table"><thead><tr><th>Logo</th><th>Name</th><th>Type</th><th>Description</th><th>Stream URL</th><th>Codec</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + a.map((x, i) => '<tr><td>' + (x.logoUrl ? '<img class="station-logo" src="' + esc(x.logoUrl) + '" alt="">' : x.logoFile ? '<span class="badge">Local</span>' : '—') + '</td><td><strong>' + esc(x.name) + '</strong></td><td>' + (x.type === 'opml' ? 'RSS / OPML' : x.description === '[Podcast MP3]' ? 'MP3 episode' : 'Station') + '</td><td>' + esc(x.description) + '</td><td><span class="url-cell" title="' + esc(x.streamUrl) + '">' + esc(x.streamUrl) + '</span></td><td>' + (x.type === 'opml' ? '?' : esc(x.codec)) + '</td><td><button data-toggle="' + i + '" class="badge ' + (x.enabled ? '' : 'off') + '">' + (x.enabled ? 'Enabled' : 'Disabled') + '</button></td><td class="actions"><button data-up="' + i + '">↑</button><button data-down="' + i + '">↓</button><button data-edit="' + i + '">Edit</button><button data-test="' + i + '">Test</button><button class="danger" data-delete="' + i + '">Delete</button></td></tr>').join('') + '</tbody></table></div>' : '<div class="station-empty"><p>No stations configured yet.</p><button id="station-empty-add">Add your first station</button></div>') + '</section><p class="muted">Exports reference logo filenames; image bytes are not included. Local artwork takes precedence over external artwork. Stream diagnostics are disabled on this build for network safety.</p>';
 
+    document.querySelector('#vin-open').onclick = vinPage;
     document.querySelector('#share-episode').onclick = shareEpisodePage;
     document.querySelector('#podcast-add').onclick = () => editStation(null, true);
     document.querySelector('#station-add').onclick = () => editStation();
