@@ -577,11 +577,144 @@ async function importStations(file, mode) {
     stations()
 }
 
+// Episode sharing uses only catalog metadata and public publisher enclosures.
+function podcastLink(text) {
+    const raw = String(text).match(/https:\/\/[^\s<>"']+/i)?.[0];
+    if (!raw) throw Error('Paste an Apple Podcasts or Spotify episode link.');
+    const u = new URL(raw.replace(/[),.!]+$/, ''));
+    if (u.username || u.password || u.port) throw Error('Invalid episode link.');
+    if (u.hostname === 'podcasts.apple.com') {
+        const m = u.pathname.match(/^\/(?:([a-z]{2})\/)?podcast\/(?:[^/]+\/)?id(\d+)\/?$/i);
+        const id = u.searchParams.get('i');
+        if (m && /^\d+$/.test(id || '')) return {show:m[2], id, country:m[1] || 'us'};
+    }
+    const m = u.pathname.match(/^\/(?:intl-[a-z-]+\/)?episode\/([A-Za-z0-9]{22})\/?$/);
+    if (u.hostname === 'open.spotify.com' && m) return {spotify:m[1]};
+    throw Error('Use an episode link, not a show, track or shortened URL.');
+}
+
+async function catalog(endpoint, params) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18000);
+    try {
+        const response = await fetch(endpoint + '?' + new URLSearchParams(params),
+            {signal:controller.signal, credentials:'omit', referrerPolicy:'no-referrer'});
+        if (!response.ok) throw Error('Catalog unavailable (' + response.status + '). Try again later.');
+        return await response.json();
+    } finally { clearTimeout(timer); }
+}
+
+function playableEpisode(e) {
+    try {
+        const u = new URL(e.episodeUrl);
+        return !!e.trackName && /^https?:$/.test(u.protocol) && !u.username && !u.password &&
+            !u.port && e.episodeUrl.length <= 8192 &&
+            (e.episodeFileExtension?.toLowerCase() === 'mp3' || (!e.episodeFileExtension && /\.mp3$/i.test(u.pathname)));
+    } catch { return false; }
+}
+
+async function resolveEpisode(input) {
+    let term = input.trim(), fromSpotify = false;
+    if (!term) throw Error('Paste an episode link or enter its title.');
+    if (/https?:\/\//i.test(term)) {
+        const link = podcastLink(term);
+        if (link.show) {
+            const data = await catalog('https://itunes.apple.com/lookup',
+                {id:link.show, country:link.country, entity:'podcastEpisode', limit:200});
+            const episode = data.results.find(e => String(e.trackId) === link.id);
+            if (!episode) throw Error('Episode missing from the latest 200. Search by episode title instead.');
+            if (!playableEpisode(episode)) throw Error('No public MP3 for this episode.');
+            return [episode];
+        }
+        const info = await catalog('https://open.spotify.com/oembed',
+            {url:'https://open.spotify.com/episode/' + link.spotify});
+        term = info.title;
+        fromSpotify = true;
+        if (!term) throw Error('Spotify title unavailable. Search by title instead.');
+    }
+    const data = await catalog('https://itunes.apple.com/search',
+        {entity:'podcastEpisode', term:term.slice(0,220), limit:50});
+    const normalize = s => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+    const key = normalize(term);
+    const matches = data.results.filter(playableEpisode);
+    const exact = matches.filter(e => normalize(e.trackName) === key);
+    return (fromSpotify || exact.length ? exact : matches).slice(0,10);
+}
+
+async function sendEpisode(e) {
+    if (!playableEpisode(e)) throw Error('Missing public MP3.');
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2,'0')).join('');
+    const post = (path, body, method='POST') => write(path, {
+        method, headers:radioHeaders(), body:JSON.stringify(body)
+    });
+    const cfg = await write(url.stations);
+    const old = cfg.stations.find(s => s.type === 'station' && /^\[Cast:\d+:[a-f0-9]{12}\]$/.test(s.description));
+    const name = Array.from(e.trackName).slice(0,64).join('');
+    await post(url.stations + (old ? '/' + encodeURIComponent(old.id) : ''), {
+        expectedRevision:cfg.revision, name, type:'station', codec:'mp3', enabled:true,
+        description:'[Cast:' + Math.floor(Date.now()/1000) + ':' + token + ']', streamUrl:e.episodeUrl, order:old?.order || 10,
+        logoFile:'', logoUrl:''
+    },old ? 'PUT' : 'POST');
+
+}
+
+function shareEpisodePage() {
+    const raw = location.hash.slice('#episode='.length);
+    const shared = /^https:\/\//i.test(raw) ? raw : new URLSearchParams(location.hash.slice(1)).get('episode') || '';
+    history.replaceState(null,'','/');
+    app.innerHTML = '<section class="card"><h2>Play a podcast episode</h2>' +
+        '<form id="episode-search"><label>Apple Podcasts or Spotify episode link, or episode title' +
+        '<textarea required maxlength="4096" name="link" rows="3"></textarea></label>' +
+        '<p>Look up public MP3s with Apple. Spotify links use Spotify for the title. Check the show and date before playing.</p>' +
+        '<button>Find episode</button></form><p role="status"></p><div id="matches"></div></section>';
+    const form = app.querySelector('form'), status = app.querySelector('[role=status]'), list = app.querySelector('#matches');
+    form.elements.link.value = shared.slice(0,4096);
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const submit = form.querySelector('button');
+        submit.disabled = true;
+        list.replaceChildren();
+        status.textContent = 'Looking up episode…';
+        try {
+            const matches = await resolveEpisode(form.elements.link.value);
+            status.textContent = matches.length ? 'Choose a public episode. Playing replaces the last shared slot.' :
+                'No public MP3 found. Try a shorter title. Exclusive or subscription episodes may be unavailable.';
+            for (const e of matches) {
+                const row = document.createElement('p'), button = document.createElement('button');
+                button.textContent = 'Play on Radio';
+                row.textContent = [e.trackName,e.collectionName,e.releaseDate?.slice(0,10)].filter(Boolean).join(' · ') + ' ';
+                row.append(button);
+                list.append(row);
+                button.onclick = async () => {
+                    submit.disabled = true;
+                    list.querySelectorAll('button').forEach(b => b.disabled=true);
+                    status.textContent = 'Sending…';
+                    try {
+                        await sendEpisode(e);
+                        status.textContent = 'Sent. Enable phone sharing in Podcasts for automatic playback, or select the episode there.';
+                    } catch (err) { status.textContent = err.message; }
+                    finally {
+                        submit.disabled = false;
+                        list.querySelectorAll('button').forEach(b => b.disabled=false);
+                    }
+                };
+            }
+        } catch (err) { status.textContent = err.message + ' You can also search by title.'; }
+        finally { submit.disabled = false; }
+    };
+    // Only resolve recognized share URLs. Never start playback from navigation.
+    if (shared) {
+        try { podcastLink(shared); form.requestSubmit(); }
+        catch { status.textContent = 'Check the episode link and tap Find episode.'; }
+    }
+}
+
 async function stations() {
     radioConfig = await write(url.stations);
     const a = radioConfig.stations;
-    app.innerHTML = '<div class="page-title"><h2>Standalone Radio</h2><p>Manage stations on extended storage. Revision ' + esc(radioConfig.revision) + '.</p></div><div class="toolbar"><button id="podcast-add">Add Podcast</button><button id="station-add">Add Station</button><a class="button" href="/remote">Control Radio</a><label class="button">Import <input id="station-import" type="file" accept=".json,.csv" hidden></label><select id="import-mode"><option value="replace">Replace import</option><option value="merge">Merge import</option></select><a class="button" id="export-json">Export JSON</a><a class="button" id="export-csv">Export CSV</a></div><div id="radio-message"></div><section class="card"><h3>Stations</h3>' + (a.length ? '<div class="table-wrap"><table class="station-table"><thead><tr><th>Logo</th><th>Name</th><th>Type</th><th>Description</th><th>Stream URL</th><th>Codec</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + a.map((x, i) => '<tr><td>' + (x.logoUrl ? '<img class="station-logo" src="' + esc(x.logoUrl) + '" alt="">' : x.logoFile ? '<span class="badge">Local</span>' : '—') + '</td><td><strong>' + esc(x.name) + '</strong></td><td>' + (x.type === 'opml' ? 'RSS / OPML' : x.description === '[Podcast MP3]' ? 'MP3 episode' : 'Station') + '</td><td>' + esc(x.description) + '</td><td><span class="url-cell" title="' + esc(x.streamUrl) + '">' + esc(x.streamUrl) + '</span></td><td>' + (x.type === 'opml' ? '?' : esc(x.codec)) + '</td><td><button data-toggle="' + i + '" class="badge ' + (x.enabled ? '' : 'off') + '">' + (x.enabled ? 'Enabled' : 'Disabled') + '</button></td><td class="actions"><button data-up="' + i + '">↑</button><button data-down="' + i + '">↓</button><button data-edit="' + i + '">Edit</button><button data-test="' + i + '">Test</button><button class="danger" data-delete="' + i + '">Delete</button></td></tr>').join('') + '</tbody></table></div>' : '<div class="station-empty"><p>No stations configured yet.</p><button id="station-empty-add">Add your first station</button></div>') + '</section><p class="muted">Exports reference logo filenames; image bytes are not included. Local artwork takes precedence over external artwork. Stream diagnostics are disabled on this build for network safety.</p>';
+    app.innerHTML = '<div class="page-title"><h2>Standalone Radio</h2><p>Manage stations on extended storage. Revision ' + esc(radioConfig.revision) + '.</p></div><div class="toolbar"><button id="share-episode">Play shared episode</button><button id="podcast-add">Add Podcast</button><button id="station-add">Add Station</button><a class="button" href="/remote">Control Radio</a><label class="button">Import <input id="station-import" type="file" accept=".json,.csv" hidden></label><select id="import-mode"><option value="replace">Replace import</option><option value="merge">Merge import</option></select><a class="button" id="export-json">Export JSON</a><a class="button" id="export-csv">Export CSV</a></div><div id="radio-message"></div><section class="card"><h3>Stations</h3>' + (a.length ? '<div class="table-wrap"><table class="station-table"><thead><tr><th>Logo</th><th>Name</th><th>Type</th><th>Description</th><th>Stream URL</th><th>Codec</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + a.map((x, i) => '<tr><td>' + (x.logoUrl ? '<img class="station-logo" src="' + esc(x.logoUrl) + '" alt="">' : x.logoFile ? '<span class="badge">Local</span>' : '—') + '</td><td><strong>' + esc(x.name) + '</strong></td><td>' + (x.type === 'opml' ? 'RSS / OPML' : x.description === '[Podcast MP3]' ? 'MP3 episode' : 'Station') + '</td><td>' + esc(x.description) + '</td><td><span class="url-cell" title="' + esc(x.streamUrl) + '">' + esc(x.streamUrl) + '</span></td><td>' + (x.type === 'opml' ? '?' : esc(x.codec)) + '</td><td><button data-toggle="' + i + '" class="badge ' + (x.enabled ? '' : 'off') + '">' + (x.enabled ? 'Enabled' : 'Disabled') + '</button></td><td class="actions"><button data-up="' + i + '">↑</button><button data-down="' + i + '">↓</button><button data-edit="' + i + '">Edit</button><button data-test="' + i + '">Test</button><button class="danger" data-delete="' + i + '">Delete</button></td></tr>').join('') + '</tbody></table></div>' : '<div class="station-empty"><p>No stations configured yet.</p><button id="station-empty-add">Add your first station</button></div>') + '</section><p class="muted">Exports reference logo filenames; image bytes are not included. Local artwork takes precedence over external artwork. Stream diagnostics are disabled on this build for network safety.</p>';
 
+    document.querySelector('#share-episode').onclick = shareEpisodePage;
     document.querySelector('#podcast-add').onclick = () => editStation(null, true);
     document.querySelector('#station-add').onclick = () => editStation();
     document.querySelector('#station-empty-add')?.addEventListener('click', () => editStation());
@@ -691,6 +824,10 @@ async function initAuthenticated() {
             show(p)
         }
     };
+    window.onhashchange = () => {
+        if (location.hash.startsWith('#episode=')) shareEpisodePage();
+    };
+    if (location.hash.startsWith('#episode=')) return shareEpisodePage();
     show(location.hash === '#vpn' ? 'vpn' : location.pathname === '/remote' || location.hash === '#remote' ? 'remote' : 'overview')
 }
 
