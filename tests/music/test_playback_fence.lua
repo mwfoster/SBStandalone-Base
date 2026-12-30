@@ -82,6 +82,7 @@ local actionWatchers = {}
 local actionPrios = {}
 package.preload["jive.ui.Framework"] = function()
     return {
+        constants = function(t) t.EVENT_UNUSED = 0 end,
         getTicks = function() return NOW % 4294967296 end,
         addActionListener = function(_, action, _, fn, prio)
             actionWatchers[action] = fn
@@ -198,7 +199,8 @@ function StreamPlayer:_handleDisconnect(reason, flush)
     self:_notifyState(station, "CONNECTION_LOST", false)
     self:_scheduleReconnect(station, generation)
 end
-function StreamPlayer:_begin(station, reconnect)
+function StreamPlayer:_begin(station, reconnect, offset)
+    self.testOffset = offset
     self:_cancelReconnect()
     self.ownsPlayback = true
     self.generation = self.generation + 1
@@ -1132,7 +1134,7 @@ do
             "M: action set incomplete")
         -- M1: idle pause action is logged, not forwarded.
         local seq0 = F6.cometdSeq
-        actionWatchers.pause()
+        assert(actionWatchers.pause() == 0, "Jive would consume this action")
         assert(F6.lastAction == "pause", "M1: pause action not logged")
         assert(F6.cometdSeq == seq0, "M1: idle action forwarded")
         -- M2: gated pause action forwards and holds.
@@ -1145,7 +1147,7 @@ do
         bridge.idle_admitted = true
         fireTimers(5000) -- snapshot sync
         local seq1 = F6.cometdSeq
-        actionWatchers.pause()
+        assert(actionWatchers.pause() == 0, "Jive would consume this action")
         assert(F6.cometdSeq == seq1 + 1, "M2: gated pause not forwarded")
         assert(F6.pauseHeld == F6.musicSince, "M2: action pause not held")
         local snap = F6:statusSnapshot()
@@ -1154,12 +1156,12 @@ do
             and snap.version == 6, "M2: bad status snapshot")
         -- M3: play action while held resumes.
         local seq2 = F6.cometdSeq
-        actionWatchers.play()
+        assert(actionWatchers.play() == 0, "Jive would consume this action")
         assert(F6.cometdSeq == seq2 + 1, "M3: play action not forwarded")
         assert(F6.pauseHeld == nil, "M3: hold not cleared")
         -- M4: stop action is logged, never forwarded.
         local seq3 = F6.cometdSeq
-        actionWatchers.stop()
+        assert(actionWatchers.stop() == 0, "Jive would consume this action")
         assert(F6.lastAction == "stop", "M4: stop action not logged")
         assert(F6.cometdSeq == seq3, "M4: stop action forwarded")
         -- M5: status file round-trips.
@@ -1256,7 +1258,8 @@ do
         fireTimers(5000)
         assert(not F6.isActive(), "N1: flag stuck after release")
         -- N2: owning-radio stop still passes through while gated.
-        assert(R1:start(STALE) == true, "N2: radio start broken")
+        assert(R1:_begin(STALE, false, 565705) == true, "N2: radio start broken")
+        assert(R1.testOffset == 565705, "N2: podcast resume position lost")
         assert(R1.ownsPlayback == true, "N2: radio ownership broken")
         F6.setActive(true, "test")
         local si1 = stopInternals

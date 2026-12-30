@@ -260,12 +260,12 @@ function M.install(options)
         end
         if not hooks:install(StreamPlayer, "_begin",
             function(original)
-                return function(instance, station, reconnect)
+                return function(instance, station, reconnect, offset)
                     if gated() then
                         log:warn("PlaybackFence: radio start fenced during music")
                         return false
                     end
-                    local ok = original(instance, station, reconnect)
+                    local ok = original(instance, station, reconnect, offset)
                     if ok and markerPresent() then
                         self.radioOwns = instance.ownsPlayback == true
                         if self.radioOwns then self:adapterHold() end

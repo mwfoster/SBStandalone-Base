@@ -312,7 +312,7 @@ function M.install(options)
         end
         if not hooks:install(StreamPlayer, "_begin",
             function(original)
-                return function(instance, station, reconnect)
+                return function(instance, station, reconnect, offset)
                     -- Build 10 diag (temporary): name every
                     -- radio start entry.
                     if self.streamRingPush then
@@ -324,7 +324,7 @@ function M.install(options)
                         log:warn("PlaybackFence: radio start fenced during music")
                         return false
                     end
-                    local ok = original(instance, station, reconnect)
+                    local ok = original(instance, station, reconnect, offset)
                     if ok and markerPresent() then
                         self.radioOwns = instance.ownsPlayback == true
                         if self.radioOwns then self:adapterHold() end
@@ -1201,11 +1201,14 @@ function M.install(options)
             or type(Framework.addActionListener) ~= "function" then
             return nil, "no_action_api"
         end
+        -- Jive consumes nil listener results. Let the owning player handle the key.
+        local events = {}
+        Framework.constants(events)
         local function onAction(action)
             return function()
                 -- Silenced layers observe only: a single live
                 -- instance emits pause frames.
-                if not self.timerOk then return end
+                if not self.timerOk then return events.EVENT_UNUSED end
                 self.lastAction = action
                 self.lastActionAt = self.clock()
                 if action == "pause" and gated() then
@@ -1218,6 +1221,7 @@ function M.install(options)
                         playbackType = localPlayerType() })
                 end
                 self:writeStatus()
+                return events.EVENT_UNUSED
             end
         end
         -- Priority -50 runs before Radio's consuming -100 media

@@ -46,7 +46,23 @@ local function webPort()
     for line in f:lines() do local p=line:match("^port=(%d+)$"); if p then f:close(); return tonumber(p) or 80 end end
     f:close(); return 80
 end
+-- The shipped web server accepts a fixed list of remote gestures.
+local podcastHandler
+function setPodcastHandler(handler)
+    podcastHandler=handler
+end
 local function dispatch(control,phase)
+    if podcastHandler and phase=="short" and control=="pause" then
+        local ok,handled=pcall(podcastHandler,"pause")
+        if ok and handled then return end
+    end
+    if podcastHandler and phase=="long" then
+        local delta=({play=15000,encoder_press=30000,back=0})[control]
+        if delta then
+            local ok,handled=pcall(podcastHandler,delta)
+            if ok and handled then return end
+        end
+    end
     local x,y=control:match("^touch_(%d+)_(%d+)$")
     if x and platform.name=="fab4" then
         x,y=tonumber(x),tonumber(y)

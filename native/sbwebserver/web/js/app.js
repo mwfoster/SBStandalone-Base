@@ -729,19 +729,72 @@ function vinFile(cfg,id) {
     const library = rows.find(s=>s.description==='[VINdication library]' && s.streamUrl.endsWith('/'));
     return single?.streamUrl || (library ? library.streamUrl+id+'.mp3' : '');
 }
+let vinTransfer;
+const vinPhoneFiles = () => new Promise((resolve,reject)=>{
+    const request=indexedDB.open('vin-recordings',1);
+    request.onupgradeneeded=()=>request.result.createObjectStore('files');
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error);
+});
+async function vinStored(mode,operation){
+    const db=await vinPhoneFiles();
+    try{
+        return await new Promise((resolve,reject)=>{
+            const tx=db.transaction('files',mode);
+            const request=operation(tx.objectStore('files'));
+            tx.oncomplete=()=>resolve(request.result);
+            tx.onabort=tx.onerror=()=>reject(tx.error||request.error);
+        });
+    }finally{db.close()}
+}
+async function vinPlayFile(file,id,status){
+    if(!file.size||file.size>2147483648)throw Error('Choose an MP3 smaller than 2 GB.');
+    const token=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+    const relay='http://'+location.hostname+':18924';
+    const stream=relay+'/r/'+token+'/'+file.size+'.mp3';
+    if(location.protocol!=='http:'||!vinLAN(stream))throw Error('Open the paired Radio page using its local HTTP address.');
+    await sendEpisode({episodeUrl:stream,trackName:'VINdication '+id,episodeFileExtension:'mp3'});
+    vinTransfer=token;
+    let position=0,lastProgress=Date.now(),waiting=true;
+    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    status.textContent='Waiting for the Radio. Keep this page open.';
+    while(vinTransfer===token && position<file.size){
+        if(Date.now()-lastProgress>90000)throw Error('The Radio stopped requesting audio. Enable phone sharing on the Radio, then tap Play again.');
+        if(waiting){
+            const state=await fetch(relay+'/q/'+token+'/position',{cache:'no-store',credentials:'omit'});
+            if(state.status===404){await pause(500);continue}
+            if(!state.ok)throw Error('Could not contact the Radio.');
+            position=Number(await state.text());
+            waiting=false;
+        }
+        const end=Math.min(position+65536,file.size);
+        const response=await fetch(relay+'/w/'+token+'/'+position,{method:'POST',credentials:'omit',body:file.slice(position,end,'text/plain')});
+        if(response.status===404){waiting=true;await pause(500);continue}
+        if(!response.ok && response.status!==409)throw Error('Transfer interrupted. Tap Play to retry.');
+        const next=Number(await response.text());
+        if(!Number.isSafeInteger(next)||next<0||next>file.size)throw Error('Unexpected playback position.');
+        if(next===position){await pause(250);continue}
+        position=next;lastProgress=Date.now();
+        status.textContent='Sending '+id+' · '+Math.floor(100*position/file.size)+'% · Keep this page open.';
+    }
+    if(vinTransfer===token)status.textContent='Recording sent to the Radio.';
+}
+
 function vinPage() {
     const old=radioConfig.stations.find(s=>s.description==='[VINdication library]');
     const years=[...new Set(vinDates.map(id=>id.slice(0,4)))];
     app.innerHTML='<section class="card"><h2>VINdication</h2><p>Vin Scelsa · '+vinDates.length+' listings across '+years.length+' years</p>'+
-        '<form id="vin-library"><label>My MP3 library on the local network<input required type="url" name="folder" placeholder="http://192.168.1.20:8000/Vin/"></label>'+
+        '<p>Tap Play and choose your MP3 the first time. Keep this page open while the Radio plays.</p><details><summary>Existing network library</summary><form id="vin-library"><label>My MP3 library on the local network<input required type="url" name="folder" placeholder="http://192.168.1.20:8000/Vin/"></label>'+
         '<p>Use a private IPv4 address and a folder containing your recordings. Use the filenames shown below. This catalog contains dates only.</p>'+
-        '<button>Save library</button> <button type="button" id="vin-back">Back to stations</button></form>'+
+        '<button>Save library</button> <button type="button" id="vin-back">Back to stations</button></form></details>'+
         '<p><label>Broadcast year <select id="vin-year">'+years.map(y=>'<option>'+y+'</option>').join('')+'</select></label></p>'+
         '<p role="status"></p><div id="vin-shows"></div></section>';
     const form=app.querySelector('form'), year=app.querySelector('#vin-year');
     const status=app.querySelector('[role=status]'),list=app.querySelector('#vin-shows');
     form.elements.folder.value=old?.streamUrl || '';
     app.querySelector('#vin-back').onclick=stations;
+    const remembered=new Set();
+    vinStored('readonly',store=>store.getAllKeys()).then(keys=>keys.forEach(key=>remembered.add(key))).catch(()=>{});
     const render=()=>{
         list.replaceChildren();
         for (const id of vinDates.filter(x=>x.startsWith(year.value+'-'))) {
@@ -749,10 +802,27 @@ function vinPage() {
             const media=vinFile(radioConfig,id);
             row.textContent=(id==='2014-07-30'?'July 30–31 · ':'')+id+'.mp3 ';
             button.textContent='Play on Radio';
-            button.disabled=!media;
+            button.disabled=false;
+            const picker=document.createElement('input');
+            picker.type='file';picker.accept='.mp3,audio/mpeg';picker.hidden=true;
+            picker.onchange=async()=>{
+                const file=picker.files[0];if(!file)return;
+                try{
+                    try{await vinStored('readwrite',store=>store.put(file,id));remembered.add(id)}catch{}
+                    await vinPlayFile(file,id,status);
+                }catch(e){status.textContent=e.message}
+                picker.value='';
+            };
+            row.append(picker);
             button.onclick=async()=>{
                 button.disabled=true;
                 try {
+                    if(remembered.has(id)){
+                        const file=await vinStored('readonly',store=>store.get(id));
+                        if(file){await vinPlayFile(file,id,status);return;}
+                        remembered.delete(id);
+                    }
+                    if(!media){picker.click();return;}
                     await sendEpisode({episodeUrl:media,trackName:'VINdication '+id,episodeFileExtension:'mp3'});
                     status.textContent='Sent '+id+'. Enable phone sharing in Podcasts for automatic playback.';
                 } catch(e) {status.textContent=e.message;}
@@ -783,6 +853,237 @@ function vinPage() {
         } catch(err) {status.textContent=err.message;}
     };
     render();
+}
+
+const podcastShelves = [{"title": "Sound Opinions", "url": "https://feeds.simplecast.com/Nn6fjnB0", "cover": "pod-d6b560b7b9a357", "image": "https://image.simplecastcdn.com/images/2cf6a02f-0d83-47c7-a772-7eb4e1c50adb/d182c7bb-4d58-486e-a96c-aa81c821150b/3000x3000/a68a13e373ec132f337c6262692a9e70592305965f2778c37bdd164c3e1906b4c4e9d0e23dd8b799a022c5079924ea399a2dd748b2eebeddf2f8d783ffaca98a.jpeg?aid=rss_feed"}, {"title": "The Proteomics Show", "url": "https://anchor.fm/s/ce210650/podcast/rss", "cover": "pod-7af5636e7fc107", "image": "https://d3t3ozftmdmh3i.cloudfront.net/production/podcast_uploaded_nologo/34482708/34482708-1668797192978-8ca4407d29cd6.jpg"}];
+
+// Public show snapshots are also usable when a feed host blocks cross-origin requests.
+async function podcastShelf(preferredFeed) {
+    const cfg = await load(url.stations);
+    const shows=cfg.stations.filter(row=>row.enabled && (row.type==='opml' || podcastShelves.some(s=>s.url===row.streamUrl))).map(row=>({
+        ...podcastShelves.find(s=>s.url===row.streamUrl),title:row.name||podcastShelves.find(s=>s.url===row.streamUrl)?.title,
+        url:row.streamUrl,id:row.id
+    }));
+    const client = 'podcast_'+Array.from(crypto.getRandomValues(new Uint8Array(10)), b=>b.toString(16).padStart(2,'0')).join('');
+    let sequence=0, busy=false;
+    const artwork = (id, fallback) => {
+        const img = document.createElement('img');
+        img.alt=''; img.loading='lazy'; img.referrerPolicy='no-referrer';
+        if(id) img.src='/podart/'+id+'-200.jpg'; else if(/^https:/.test(fallback)) img.src=fallback; else img.hidden=true;
+        img.onerror=()=>{img.onerror=null; if(/^https:/.test(fallback)) img.src=fallback; else img.hidden=true;};
+        return img;
+    };
+    app.innerHTML=`<section id="pod-library">
+    <style>
+    #pod-library{max-width:760px;margin:auto;--ink:#142e36;--accent:#006755;color:var(--ink);background:#f8f8f3;border-radius:18px;padding:clamp(12px,3vw,24px)}
+    #pod-library button{cursor:pointer;min-height:44px;white-space:normal;line-height:1.3;font:inherit}
+    #pod-library .shelf{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+    #pod-library .shelf button{border:2px solid transparent;text-align:left;background:white;color:var(--ink);padding:7px;border-radius:14px;font-weight:650}
+    #pod-library .shelf button[aria-pressed=true]{border-color:var(--accent);background:#e1f2ec}
+    #pod-library img{aspect-ratio:1;object-fit:cover;border-radius:9px}
+    #pod-library .shelf img{display:block;width:100%;margin-bottom:8px}
+    #pod-library .episode{display:grid;grid-template-columns:54px 1fr 46px;align-items:center;width:100%;gap:12px;padding:12px 0;background:transparent;border:none;border-top:1px solid #d4ded9;border-radius:0;text-align:left;color:var(--ink)}
+    #pod-library .episode img{width:54px}
+    #pod-library .episode small{display:block;color:#466065;margin-top:4px}
+    #pod-library .episode b{border-radius:50%;background:var(--accent);color:white;text-align:center;line-height:42px;width:42px}
+    #pod-library .keys{display:flex;gap:6px;flex-wrap:wrap;position:sticky;top:0;z-index:2;background:#f8f8f3;padding:10px 0}
+    #pod-library .keys button{flex:auto;background:var(--ink);color:white;padding:6px;border-radius:10px}
+    #pod-library h2,#pod-library h3{color:var(--ink);margin:12px 0}
+    #pod-library p{font-size:14px;color:#365258}
+    #pod-library a{color:var(--accent);font-weight:bold}
+    </style>
+    <h2>Podcasts</h2><button class="open-vin">VINdication recordings</button><details><summary>Add podcast</summary>
+    <form class="feed-form"><p><label>Show name <input name="showName" required maxlength="256"></label></p>
+    <p><label>Podcast RSS feed URL <input name="feed" type="url" required maxlength="8192" placeholder="https://"></label></p>
+    <button type="submit">Save podcast</button><p class="feed-message" role="alert"></p></form></details>
+    <div class="shelf"></div><div class="subscriptions"></div>
+    <section class="deck">
+    <style>
+    #pod-library .deck{margin:14px 0;padding:16px;background:#102f35;color:#f6f6eb;border-radius:20px;box-sizing:border-box}
+    #pod-library .deck.big{position:fixed;inset:0;margin:0;z-index:9999;border-radius:0;overflow:auto;padding:max(18px,env(safe-area-inset-top)) 20px max(18px,env(safe-area-inset-bottom));background:linear-gradient(#1f5053,#0c252e)}
+    #pod-library .deck>div,#pod-library .deck>p{max-width:460px;margin:auto}
+    #pod-library .deck .keys{display:grid;grid-template-columns:1fr 1fr;gap:9px;background:none;position:static;padding:14px 0}
+    #pod-library .deck button{background:#285058;color:white;font-weight:600;border:0;border-radius:14px;touch-action:manipulation;padding:10px}
+    #pod-library .deck button:disabled{opacity:.45}
+    #pod-library .deck button:active{background:#437277}
+    #pod-library .deck .primary{background:#9cead3;color:#103339}
+    #pod-library .big .keys button{min-height:clamp(52px,8dvh,76px);font-size:21px}
+    #pod-library .deck p{color:#b6ddd6;min-height:22px;text-align:center}
+    #pod-library .deck img{width:76px}
+    #pod-library .deck.big img{width:min(58vw,29dvh,260px);box-shadow:0 12px 30px #0016}
+    #pod-library .big .display>div{flex-direction:column;text-align:center}
+    #pod-library .big .display small+div{font-size:clamp(21px,3dvh,28px)!important;line-height:1.18}
+    #pod-library .display small{color:#9cead3}
+    #pod-library .display span{font-variant-numeric:tabular-nums;font-size:18px}
+    </style>
+    <div style="display:flex;justify-content:space-between;align-items:center"><strong>Squeezebox</strong><button class="expand">Full player ↗</button></div>
+    <div class="keys"><button class="primary" data-key="play">Play</button><button class="primary" data-key="pause">Pause</button>
+    <button data-key="play" data-skip="15" disabled>+15 s</button><button data-key="encoder_press" data-skip="30" disabled>+30 s</button>
+    <button data-key="volume_down" aria-label="Volume down">Vol −</button><button data-key="volume_up" aria-label="Volume up">Vol +</button></div>
+    <p role="status"></p></section>
+    <a href="/remote">Live Radio screen &amp; controls →</a>
+    <p>On the Radio, choose Podcasts → Enable phone sharing once. Tap an episode to send it.</p>
+    <h3></h3><div class="episodes"></div></section>`;
+    const root=app.querySelector('#pod-library'), notice=root.querySelector('[role=status]');
+
+    root.querySelector('.open-vin').onclick=()=>{history.replaceState(null,'','#vin');show('vin')};
+    const feedForm=root.querySelector('.feed-form');
+    feedForm.onsubmit=async event=>{
+        event.preventDefault();
+        const button=feedForm.querySelector('button'), message=feedForm.querySelector('.feed-message');
+        if(button.disabled)return;
+        button.disabled=true;
+        try{
+            const feed=new URL(feedForm.elements.feed.value.trim());
+            if(!['https:','http:'].includes(feed.protocol))throw Error('Enter an HTTP or HTTPS feed URL.');
+            const name=feedForm.elements.showName.value.trim();
+            if(!name)throw Error('Enter a show name.');
+            const latest=await load(url.stations,{cache:'no-store'});
+            if(latest.stations.some(row=>row.streamUrl===feed.href))throw Error('This feed already exists. You can manage it under Standalone Radio.');
+            const row={type:'opml',name,description:'',streamUrl:feed.href,logoUrl:'',logoFile:'',codec:'auto',enabled:true,order:(latest.stations.length+1)*10};
+            await write(url.stations,{method:'POST',headers:radioHeaders(),body:JSON.stringify({...row,expectedRevision:latest.revision})});
+            await podcastShelf(feed.href);
+            return;
+        }catch(error){message.textContent=error.message}
+        finally{button.disabled=false}
+    };
+    const panel=document.createElement('div');
+    panel.className='display';
+    root.querySelector('.keys').before(panel);
+    const deck=root.querySelector('.deck'), expand=deck.querySelector('.expand');
+    function enlarge(big){
+        deck.classList.toggle('big',big);
+        expand.textContent=big?'↓ Library':'Full player ↗';
+        expand.setAttribute('aria-expanded',String(big));
+    }
+    enlarge(location.hash==='#player');
+    expand.onclick=()=>{enlarge(!deck.classList.contains('big'));history.replaceState(null,'',deck.classList.contains('big')?'#player':'#podcasts')};
+    const stamp=ms=>Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0');
+    let current, last;
+    function paint() {
+        deck.querySelectorAll('[data-skip]').forEach(b=>b.disabled=!current?.seekable || !['PAUSED','PLAYING','SAVED'].includes(current.state));
+        deck.querySelector('.primary').textContent=current?.state==='SAVED'?'Resume':'Play';
+        if(!current || !current.title || current.state==='STOPPED'){panel.textContent='Choose an episode in the library.';last=null;return;}
+        const elapsed=current.state==='PLAYING'?Math.max(0,Math.min(90000,Date.now()-current.stamp*1000)):0;
+        const pos=Math.min(current.duration||Infinity,Math.max(0,current.position+elapsed));
+        const key=JSON.stringify([current.title,current.state,current.cover]);
+        if(last!==key){
+            last=key;
+            panel.innerHTML='<div style="display:flex;align-items:center;gap:14px;margin-top:18px"><div><small></small><div style="font-size:17px;font-weight:bold;margin:5px 0"></div><span></span></div></div><progress style="width:100%;accent-color:#9cead3;height:10px"></progress>';
+            const art=artwork(current.cover);
+            art.loading='eager';
+            panel.firstChild.prepend(art);
+            panel.querySelector('small').textContent=current.state+' · '+(current.show||'Podcast');
+            panel.querySelector('small + div').textContent=current.title;
+        }
+        panel.querySelector('span').textContent=stamp(pos)+(current.duration?' / '+stamp(current.duration):'');
+        const bar=panel.querySelector('progress');
+        bar.max=current.duration||1;bar.value=pos;bar.hidden=!current.duration;
+    }
+    async function poll(){
+        if(!root.isConnected)return;
+        if(!document.hidden){
+            try{
+                const data=await load('/api/podcasts/now.json',{cache:'no-store'});
+                current=data.state==='PLAYING' && Date.now()-data.stamp*1000>100000?null:data;
+                paint();
+            }catch{current=null;paint();}
+        }
+        if(root.isConnected)setTimeout(poll,4000);
+    }
+    const ticker=setInterval(()=>root.isConnected?paint():clearInterval(ticker),1000);
+    poll();
+
+    const post=(path,data)=>write('/api/remote/'+path,{method:'POST',headers:radioHeaders(),body:JSON.stringify(data)});
+    let leaseUntil=0, command=0;
+    root.querySelectorAll('[data-key]').forEach(b=>b.onclick=async()=>{
+        const id=++command, label=b.textContent, resume=label==='Resume';
+        notice.textContent=label+'…';
+        try {
+            if(Date.now()>=leaseUntil){
+                const lease=await post('session',{client,source:'fb0'});
+                if(lease.readonly) throw Error('Remote is read-only');
+                leaseUntil=Date.now()+10000;
+            }
+            await post('input',{client,control:resume?'back':b.dataset.key,phase:b.dataset.skip||resume?'long':'short',sequence:++sequence});
+            if(id!==command)return;
+            notice.textContent=label+' sent';
+            if(b.dataset.key==='pause'||b.dataset.skip||resume){
+                for(const delay of [400,700,1200,1800]){
+                    await new Promise(resolve=>setTimeout(resolve,delay));
+                    if(id!==command||!root.isConnected)return;
+                    const data=await load('/api/podcasts/now.json',{cache:'no-store'});
+                    if(id!==command)return;
+                    current=data;paint();
+                    if(b.dataset.key!=='pause')break;
+                    if(data.state==='PAUSED'){notice.textContent='Paused';return;}
+                }
+                if(b.dataset.key==='pause')notice.textContent='Pause not confirmed. Check the Radio.';
+            }
+        } catch(e){leaseUntil=0;if(id===command)notice.textContent=e.message;}
+    });
+    let selection=0;
+    async function select(show,selected,attempt=0) {
+        const version=++selection;
+        root.querySelectorAll('.shelf button').forEach(b=>b.setAttribute('aria-pressed',String(b===selected)));
+        root.querySelector('h3').textContent=show.title;
+        const list=root.querySelector('.episodes');
+        list.replaceChildren();
+        list.textContent='Loading episodes…';
+        let rows;
+        try{
+            if(show.id){
+                const catalog=await load('/api/podcasts/feed-'+encodeURIComponent(show.id)+'.json',{cache:'no-store'});
+                if(catalog.feed===show.url)rows=catalog.episodes;
+            }
+        }catch{}
+        if(!rows && show.cover){
+            try{rows=await load('/api/podcasts/'+show.cover+'.json',{cache:'no-store'})}catch{}
+        }
+        if(version!==selection || !root.isConnected)return;
+        if(!Array.isArray(rows)){
+            if(attempt>=12){list.textContent='The Radio could not read this feed yet. Check the RSS address and tap the show to retry.';return;}
+            list.textContent='Waiting for the Radio to read this RSS feed…';
+            setTimeout(()=>{if(version===selection && root.isConnected)select(show,selected,attempt+1)},10000);
+            return;
+        }
+        const episodes=rows.filter(e=>playableEpisode({...e,episodeFileExtension:'mp3'})).slice(0,10);
+        list.textContent=episodes.length?'':'This feed has no playable MP3 episodes.';
+        for (const e of episodes) {
+            const b=document.createElement('button'), text=document.createElement('span'), small=document.createElement('small'), icon=document.createElement('b');
+            b.className='episode'; b.setAttribute('aria-label','Play '+e.trackName);
+            text.textContent=e.trackName;
+            const date=new Date(e.date);
+            small.textContent=[isNaN(date)?'':date.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}),e.duration?Math.round(e.duration/60000)+' min':''].filter(Boolean).join(' · ');
+            icon.textContent='▶'; text.append(small);
+            const img=artwork(e.cover,e.image);
+            if(show.cover && e.cover===show.cover && e.image!==show.image && /^https:/.test(e.image)){img.onerror=()=>{img.onerror=null;img.src='/podart/'+show.cover+'-200.jpg'};img.src=e.image;}
+            b.append(img,text,icon);
+            b.onclick=async()=>{
+                if (busy) return;
+                busy=true; b.disabled=true; icon.textContent='…';
+                try {
+                    await sendEpisode({...e,episodeFileExtension:'mp3'});
+                    notice.textContent='Sent '+e.trackName+'. Check that phone sharing is enabled on the Radio.';
+                    icon.textContent='✓';
+                } catch(err){notice.textContent=err.message;icon.textContent='!';}
+                finally {busy=false;b.disabled=false;setTimeout(()=>icon.textContent='▶',3500);}
+            };
+            list.append(b);
+        }
+    }
+    for(const show of shows){
+        const b=document.createElement('button');
+        b.append(artwork(show.cover,show.image),show.title);
+        b.dataset.feed=show.url;
+        b.onclick=()=>select(show,b);
+        root.querySelector('.shelf').append(b);
+    }
+    if(shows.length){
+        const buttons=[...root.querySelectorAll('.shelf button')];
+        (buttons.find(b=>b.dataset.feed===preferredFeed)||buttons[0]).click();
+    }
+    else notice.textContent='No matching subscriptions. Open Standalone Radio to add a feed.';
 }
 
 async function stations() {
@@ -872,6 +1173,8 @@ async function show(p) {
             overview,
             settings,
             stations,
+            podcasts: podcastShelf,
+            vin: async()=>{radioConfig=await load(url.stations);vinPage()},
             applets,
             remote: window.remotePage,
             logs: window.logsPage,
@@ -891,13 +1194,14 @@ async function show(p) {
 async function initAuthenticated() {
     tabs.hidden = false;
     tabs.querySelector('[data-page="stations"]')?.remove();
+    tabs.querySelector('[data-page="podcasts"]')?.remove();
     const a = await load(url.installed);
-    if (a.some(x => x.id === 'standalone-radio' && x.installed && x.supported)) tabs.insertAdjacentHTML('beforeend', '<button data-page="stations">Standalone Radio</button>');
+    if (a.some(x => x.id === 'standalone-radio' && x.installed && x.supported)) tabs.insertAdjacentHTML('beforeend', '<button data-page="stations">Standalone Radio</button><button data-page="podcasts">Podcasts</button>');
     tabs.onclick = e => {
         const b = e.target.closest('button');
         if (b) {
             const p = b.dataset.page;
-            if (history.replaceState) history.replaceState(null, '', p === 'remote' ? '/remote' : '/');
+            if (history.replaceState) history.replaceState(null, '', p === 'remote' ? '/remote' : p === 'podcasts' ? '/#podcasts' : '/');
             show(p)
         }
     };
@@ -905,7 +1209,8 @@ async function initAuthenticated() {
         if (location.hash.startsWith('#episode=')) shareEpisodePage();
     };
     if (location.hash.startsWith('#episode=')) return shareEpisodePage();
-    show(location.hash === '#vpn' ? 'vpn' : location.pathname === '/remote' || location.hash === '#remote' ? 'remote' : 'overview')
+    if(location.hash==='#vin')return show('vin');
+    show(['#player','#podcasts'].includes(location.hash) ? 'podcasts' : location.hash === '#vpn' ? 'vpn' : location.pathname === '/remote' || location.hash === '#remote' ? 'remote' : 'overview')
 }
 
 async function init() {
